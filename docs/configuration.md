@@ -335,6 +335,14 @@ freely, so a non-interactive invocation never hangs.
 the live view; they write the run's `control_file` and the runner obeys it at
 each boundary. See [studio.md](studio.md).
 
+**Other drivers.** The control file has one writer beside its reader:
+`silisocs.simulation_engines.control.write_control_file(path, *, target=None,
+stopped=False)` atomically replaces the file with one command (`{"stopped": true}`,
+or `{"target": <int|null>}`), so a script drives a run exactly as Studio does.
+When the gate holds an episode the loop appends `{"kind": "held", "step": N}` to
+`run_events.jsonl`; the next `step_started` for that step marks the release, so an
+observer reads "paused" from the event feed instead of inferring it.
+
 Control acts at **episode boundaries** (an in-flight episode always finishes),
 and every paused loop still checkpoints per step, so a paused or stopped run is
 resume-stable if the process exits — resume it later with the normal checkpoint
@@ -356,7 +364,13 @@ while step < max_steps:
 ```
 
 It returns `True` immediately when no gate is attached, so a strategy that calls
-it costs nothing on a non-interactive run.
+it costs nothing on a non-interactive run, and it emits the `held` run event, so a
+custom loop keeps observers working too.
+
+A custom controller (`sim.engine.control.class_path`) receives the gate as its
+first positional argument plus its strict `params`; `path` and `poll_interval`
+(from the `control_file` / `poll_interval` siblings) are passed to a controller
+that declares them, and configuring either under `params` is an error.
 
 ### Per-GM action_mode and tool_calling overrides
 
@@ -1217,9 +1231,13 @@ legitimately be absent from the catalog); under `generic_action` or
 `tool_calling` — the catalog-bound resolvers — such a name can never match a
 real action, so it is a build-time `ValueError`. Per-flow filtering enforces; to also *hide* actions from a flow's prompt,
 give that flow its own `action_prompt` instance via `MultiFlowGameMaster`.
-Harness agents, which execute during `act` (before resolve), get the same
-filter: their Tool Bridge hides and refuses whatever the resolve component
-serving their flow forbids.
+`flow_action_filters` is owned by the game master, not by a particular resolver:
+the GM binds it to whichever resolve component fills the slot, so a custom
+`class_path` resolver gets the filter without declaring the param (it calls
+`self.action_allowed(agent, action)` before executing and answers a refusal with
+`self.reject_filtered_action(agent, action)`). Harness agents, which execute
+during `act` (before resolve), get the same filter: their Tool Bridge hides and
+refuses whatever the resolve component serving their flow forbids.
 
 | Backend | Common actions |
 |---------|----------------|
@@ -1233,10 +1251,11 @@ serving their flow forbids.
 [Harness Agents](harness_agents.md); OpenClaw is not runnable yet) need no special
 game-master components. Point a persona class at a harness agent
 (`class_path: silisocs.agents.harness.fake.FakeHarnessAgent` / `hermes.HermesAgent`,
-optional `params.probe_mode` = `model` default or `harness`) and run on the **default** GM. The default action-prompt binds the
-per-turn Tool Bridge for agents that want one, and the shared resolve base records the
-self-describing harness turn regardless of which resolve is configured — so harness and
-native agents mix freely in one GM.
+optional `params.probe_mode` = `model` default or `harness`) and run on the **default** GM. The game master
+itself binds the per-turn Tool Bridge onto the action spec of every agent that wants one
+(whatever `action_prompt` component is configured) and records the self-describing
+harness turn before any resolve component runs — so harness and native agents mix
+freely in one GM, including one with custom `action_prompt` / `resolve` components.
 
 ### Seed Posts
 
@@ -1362,8 +1381,8 @@ summarization call fails, the policy falls back to truncating the chunk and warn
 once, so a run never silently reinterprets itself as a `window` memory.
 
 A custom policy is `class_path` to a `MemoryPolicy` subclass (an ordinary
-[slot](#slots); `model` and `memory_history` are the framework kwargs the
-runtime injects, so they are the only names filtered out of `params`).
+[slot](#slots); `model` and `memory_history` are runtime kwargs: passed to a
+policy that declares them, and refused in `params`).
 Determinism:
 `window`/`retrieval` are deterministic; `summarizing` is only as reproducible as
 the model it calls (summarization runs at record/observe time, so its tokens are
@@ -1394,24 +1413,32 @@ env:
 
 Each component role is a [slot](#slots): `class_path` swaps in your own
 implementation, `params` are strict constructor arguments, and `params: null`
-clears an inherited params block. Observe components that explicitly accept
-`observation_params` can use `params` as forwarded observation settings.
+clears an inherited params block. An unknown `built_in` fails at build naming the
+slot (`env.gm.components.<role>.built_in`, or `...<role>.instances.<name>` for a
+multi-instance slot), and a `params` key that the runtime itself supplies to the
+role (`backend`, `context`, `agent_names`, ...) is refused rather than silently
+shadowing it. `fixed_order`'s `sequence` is an ordinary param (default: the GM
+roster order).
 
-!!! warning "`episode_observation_flows` (plural) vs `episode_observation_flow` (singular)"
+`app_observation` forwards its `params` to the backend's `observe(...)` (e.g.
+`limit` on `resource_market` / `virtual_space` / `messaging`) and checks them at
+build against the keyword params that method declares, so a typo fails loudly;
+a custom backend declares the observe params it reads in its `observe`
+signature.
 
-    The two observe built-ins spell this param differently, and `params` are
-    strict — the wrong spelling fails at build:
-
-    | Built-in | Param | Type |
-    |---|---|---|
-    | `timeline_every_turn` | `episode_observation_flows` | list of flow tags |
-    | `episode_only` | `episode_observation_flow` | a single flow tag (string) |
-
-    In both cases a matched agent receives the bare `EPISODE: <n>` observation —
-    under `timeline_every_turn` that replaces the timeline it would otherwise
-    get, and under `episode_only` an unmatched agent gets an empty observation.
-    This is how the `fixed_pre` broadcast flows in the bundled social scenarios
-    are wired (see `scenarios/*/conf/env.yaml`).
+**Episode-only agents and flows.** An agent class that follows a pre-scripted,
+episode-keyed plan declares `wants_episode_observation = True` (a class attribute
+on `silisocs.agents.base_agent.Agent`, default `False`; `FixedAgent` declares it).
+Every game master serves such an agent the bare `EPISODE: <n>` observation,
+whatever observe component (built-in or custom) its flow is routed to — no config
+needed. In addition, every observe component (built-in or a custom subclass of
+`silisocs.environments.gm.components.observe.ObservationComponent`) takes
+`episode_observation_flows` — a list of flow tags whose agents (of any class)
+receive that observation instead of the component's own. The list is empty by
+default: no flow is short-circuited by name. `episode_only` returns only that observation: to every agent routed
+to it when the list is unset, or to the listed flows only (others get an empty
+observation). The singular `episode_observation_flow: <flow>` is a deprecated
+alias (a `DeprecationWarning`), accepted by every observe component.
 
 `initialize: social_media`, `observe: timeline_every_turn`,
 `resolve: parsed_action`, and `update: social_recommendation` call
@@ -1852,6 +1879,12 @@ Tool-calling output style is automatically stripped from the base prompt when
 | Fixed count | `fixed_count` | Each agent gets N action turns per episode |
 | Open-ended | `open_ended` | Agent acts until outputting a done token |
 
+`open_ended` ends the turn when the resolve component reports the action was the
+finish signal (`ResolveReport.finished`; every built-in resolve reports it) or the
+agent emitted the policy's own `finished_action_signal`. A custom resolve that
+returns a plain string reports nothing, and the policy falls back to scanning the
+emitted action and the resolved text for a finish token.
+
 A turn policy that ends a turn on the agent's `FINISHED` control action declares
 the class attribute `uses_finish_action = True` (`open_ended` does). Any GM such a
 policy can drive — as the global policy, a `gm_turn_policies`/`flow_turn_policies`
@@ -1876,7 +1909,13 @@ sim:
         max_attempts: 0             # 0 -> 2*count (only used when count_committed)
 ```
 
-Loop, step, and turn policies are [slots](#slots).
+Loop, step, and turn policies are [slots](#slots). An unknown name fails naming
+the slot's config path (e.g. `sim.engine.step.params.flow_turn_policies['x'].built_in`).
+Runtime-injected constructor arguments (`sim_roles` for a participation policy)
+reach only a class that declares them and cannot be set in `params`.
+A custom turn policy's or step strategy's `run(...)` may omit the `verbose`
+keyword: the engine passes it only where the method declares it (it is ignored
+below the loop, and `engine.run_agent_step(...)` takes it as optional).
 `observe_before_act` controls whether repeated-action policies refresh the GM
 observation only before the first action, before every action, or never.
 Omit it to preserve the default `first` behavior.
@@ -2290,10 +2329,12 @@ keys (the fields shown above; `class_path`/`params` plus the declared keys for
 list of allowed keys, instead of being silently ignored.
 
 **Component tunables.** `set_component_params` is the extension seam for
-mid-run retuning: a component opts a parameter in by listing it in its
-class-level `runtime_tunable` frozenset (`BaseComponent.set_params` then routes
-each name through a `set_<name>()` setter when the component defines one,
-otherwise assigns the same-named attribute). The shipped social-media
+mid-run retuning, applied through the game master's
+`set_component_params(params, *, role=None) -> applied names`: a component opts a
+parameter in by listing it in its class-level `runtime_tunable` frozenset
+(`BaseComponent.set_params` then routes each name through a `set_<name>()` setter
+when the component defines one, otherwise assigns the same-named attribute). A
+`set_<name>()` method alone does not opt in. The shipped social-media
 components declare `recsys_type` + `timeline_mode` (observe) and
 `recsys_type` / `update_every_n_steps` / `lazy` / `max_posts` (update); a custom component —
 recsys or otherwise — declares its own names and is immediately addressable
@@ -2303,10 +2344,14 @@ are safe to reassign at a step boundary.
 **Turn policies, routers, and stateless components.** `set_turn_policy` rebuilds
 a turn policy from its `slot` and re-points the map the scheduler reads each step
 (global, per-`gm`, or per-`flow`); turn policies carry no checkpoint state, so
-the swap is replay-safe (per-`flow` scope needs a flow-aware step strategy —
-`flow`/`multi_gm*`). `set_router` similarly re-points a flow's branch `router` —
-also a stateless plain callable rebuilt from a slot — in the step strategy's flow
-chain (needs a `multi_gm*` strategy with a branch node in that flow's chain).
+the swap is replay-safe (per-`flow` scope calls the step strategy's
+`set_flow_turn_policy(flow, policy)`, which the flow-aware built-ins —
+`flow`/`multi_gm*` — define). `set_router` similarly re-points a flow's branch
+`router` — also a stateless plain callable rebuilt from a slot — through the step
+strategy's `set_branch_router(flow, router)` (the `multi_gm*` built-ins; the
+flow's chain needs a branch node). A custom step strategy opts into either by
+defining the method; without it the intervention fails with a clear error. Slot
+build errors name the intervention (`interventions[i].actions[j].slot`).
 `flow` targets on both are preflight-validated against the flows statically
 declared in config (class `flow_tag`s, `flow_order`, `agent_to_flow`,
 `flow_to_gms`), so a typo'd flow fails at config validation rather than mid-run;
@@ -2508,8 +2553,9 @@ freely), and `ctx` (`RouteInfo(flow, step, seed)` for a replay-stable decision),
 returns each agent's chosen GM. A router that asks many agents can pass
 `{name: thunk}` to `ctx.run_calls(...)`, which runs them concurrently within the
 step's worker limit (the built-in `agent_choice` router does). `class_path` may point at a plain function (config
-`params` are bound as keyword arguments) or a class (built with `params`, instances
-callable).
+`params` are bound as keyword arguments, checked against the function's signature
+at build — a key it does not declare, or one naming its `route(agents, gms, ctx)`
+arguments, fails) or a class (built with `params`, instances callable).
 
 **When it runs.** The engine runs the router when the flow's chain reaches the branch
 stage — after the flow's earlier hops have drained, so the router sees live backend

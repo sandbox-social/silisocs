@@ -16,7 +16,7 @@ import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
@@ -149,7 +149,12 @@ class FixedAgent(Agent):
     The output shape follows ``action_output_mode``; ``auto`` (default) writes the
     format the acting GM stamped into ``ActionSpec.extra_args[ACTION_FORMAT_KEY]``
     (tool calls for a tool-call spec; the ``parsed_action`` block when unstamped).
+
+    It declares ``wants_episode_observation``, so every game master observes it with
+    the bare ``EPISODE: <n>`` line its plan is keyed by.
     """
+
+    wants_episode_observation: ClassVar[bool] = True
 
     def __init__(
         self,

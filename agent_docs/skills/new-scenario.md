@@ -287,10 +287,13 @@ deliberate, and the alternatives fail at build):
 - `sim.yaml` seed posts use `provider: {built_in: agent}` (each agent writes its
   own opening post). Valid built-ins are `agent | csv | json | fallback | none`;
   a custom provider is a `class_path` subclassing `SeedPostProvider`.
-- `env.yaml`'s observe component is `timeline_every_turn` with
-  `episode_observation_flows: [fixed_pre]` — a **plural list**. The singular
-  `episode_observation_flow` belongs to the `episode_only` built-in and fails at
-  build here, because component params are strict.
+- `env.yaml`'s observe component is `timeline_every_turn` with only
+  `timeline_mode` set, so every agent sees a timeline. If you add a fixed or
+  pre-scripted flow (e.g. `fixed_pre`) that should see only `EPISODE: <n>`, list it
+  explicitly: `episode_observation_flows: [fixed_pre]` — a **plural list**, accepted
+  by every observe component. Nothing injects `fixed_pre` for you any more. The
+  singular `episode_observation_flow` is a deprecated alias (it warns); do not
+  write it.
 - `sim.yaml` sets `action_mode: generic` with `tool_calling.mode: multi`, and
   `env.yaml` pairs it with the `tool_calling` resolve component.
 

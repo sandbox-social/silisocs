@@ -79,13 +79,16 @@ class GameMasterRecord:
     """One game master as the run manifest records it (``game_masters[]``).
 
     ``database`` is resolved against the run directory (``None`` for a backend
-    without one); ``event_semantics`` is the vocabulary the backend declared when
+    without one); ``database_recorded`` is False only for a manifest written before
+    game masters recorded their database at all (key absent, not null);
+    ``event_semantics`` is the vocabulary the backend declared when
     the run was written. Consumers read these fields instead of the raw dict.
     """
 
     name: str
     backend_type: str
     database: Path | None = None
+    database_recorded: bool = True
     supports_checkpoint_branching: bool = False
     backend_class_path: str | None = None
     visualizer: Mapping[str, Any] | None = None
@@ -104,6 +107,7 @@ class GameMasterRecord:
             name=str(raw.get("name") or ""),
             backend_type=str(raw.get("backend_type") or "").strip(),
             database=db_path,
+            database_recorded="database" in raw,
             supports_checkpoint_branching=bool(raw.get("supports_checkpoint_branching")),
             backend_class_path=str(class_path) if class_path else None,
             visualizer=visualizer if isinstance(visualizer, Mapping) else None,
@@ -197,6 +201,10 @@ class RunArtifact:
     @property
     def llm_name(self) -> str | None:
         return self.manifest.get("llm_name")
+
+    @property
+    def llm_provider(self) -> str | None:
+        return self.manifest.get("llm_provider")
 
     @cached_property
     def game_masters(self) -> list[GameMasterRecord]:

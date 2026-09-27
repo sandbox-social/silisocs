@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
@@ -13,6 +15,7 @@ from silisocs.environments.gm.components.social_media.update import (
 class _FakeApp:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.state_lock = threading.RLock()
 
     def get_timeline_mode(
         self,

@@ -1,14 +1,23 @@
-"""Factory helpers for configurable GM components loaded from YAML."""
+"""Build GM components from their YAML slots: one role table, one build function.
+
+Every component role is a ``{built_in | class_path, params}`` slot (resolved by
+:func:`silisocs.runtime.class_loading.build_slot`). :data:`ROLE_SPECS` is the single
+place each role's built-ins, base class, default and runtime kwargs are written; the
+game master (construction and hot-swap) and the exported ``build_<role>_component``
+wrappers all go through :func:`build_component` / :func:`build_role_components`.
+"""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.base import (
     ActionPromptComponent,
+    BaseComponent,
     InitializeComponent,
     NextActingComponent,
     ObservationComponent,
@@ -16,355 +25,53 @@ from silisocs.environments.gm.components.base import (
     UpdateComponent,
 )
 from silisocs.environments.gm.context import GameMasterContext
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs,
-    slot_parts,
-    supported_kwargs,
-)
-from silisocs.runtime.class_loading import load_class as _load_class
-
-_INITIALIZE_BUILT_INS = {
-    "none": "silisocs.environments.gm.components.initialize.NoOpGameMasterInitializer",
-    "disabled": "silisocs.environments.gm.components.initialize.NoOpGameMasterInitializer",
-    "social_media": (
-        "silisocs.environments.gm.components.social_media.initialize."
-        "SocialMediaGameMasterInitializer"
-    ),
-    "app_initialize": (
-        "silisocs.environments.gm.components.initialize.AppInitializeGameMasterInitializer"
-    ),
-}
-
-_ACTION_PROMPT_BUILT_INS = {
-    "default": ("silisocs.environments.gm.components.action_prompt.DefaultActionPromptComponent"),
-}
-
-_OBSERVE_BUILT_INS = {
-    "app_observation": "silisocs.environments.gm.components.observe.AppObservationComponent",
-    "timeline_every_turn": (
-        "silisocs.environments.gm.components.social_media.observe.TimelineMakeObservation"
-    ),
-    "episode_only": "silisocs.environments.gm.components.observe.EpisodeObservation",
-}
-
-_RESOLVE_BUILT_INS = {
-    "parsed_action": (
-        "silisocs.environments.gm.components.social_media.resolve.ParsedActionResolveComponent"
-    ),
-    "generic_action": ("silisocs.environments.gm.components.resolve.GenericActionResolveComponent"),
-    "tool_calling": ("silisocs.environments.gm.components.resolve.ToolCallingResolveComponent"),
-}
-
-_NEXT_ACTING_BUILT_INS = {
-    "all_agents": "silisocs.environments.gm.components.next_acting.AllAgentsNextActing",
-    "fixed_order": "silisocs.environments.gm.components.next_acting.FixedOrderNextActing",
-}
-
-# Config-derived activity models moved from this (environment) slot to the sim
-# layer. A stale config naming them here gets a migration hint instead of a
-# generic unknown-built-in error.
-_MOVED_TO_PARTICIPATION = ("activity_markov", "activity_probability")
+from silisocs.runtime.class_loading import build_slot, slot_class, slot_parts
 
 
-def _reject_moved_next_acting(slot_cfg: Mapping[str, Any] | None) -> None:
-    built_in = str((dict(slot_cfg or {})).get("built_in") or "").strip()
-    if built_in in _MOVED_TO_PARTICIPATION:
-        raise ValueError(
-            f"env.gm.components.next_acting.built_in='{built_in}' has moved to the sim "
-            f"layer: set sim.engine.participation.built_in='{built_in}' (same params, "
-            "minus agent_names) and use next_acting 'all_agents' or 'fixed_order' here. "
-            "Participation filters the step roster before every GM's next_acting runs."
-        )
+@dataclass(frozen=True)
+class ComponentWiring:
+    """The live game-master wiring every role draws its runtime kwargs from."""
+
+    context: GameMasterContext | None
+    action_prompt_template: str = ""
+    enable_tool_calling: bool = False
+    tool_calling_mode: str = "single"
+    sim_roles: Mapping[str, str] = field(default_factory=dict)
+    action_mode: str = "custom"
+
+    @property
+    def backend(self) -> Any:
+        return self.context.backend if self.context is not None else None
 
 
-_UPDATE_BUILT_INS = {
-    "app_update": "silisocs.environments.gm.components.app_update.AppUpdateComponent",
-    "disabled": "silisocs.environments.gm.components.base.NoOpUpdateComponent",
-    "none": "silisocs.environments.gm.components.base.NoOpUpdateComponent",
-    "social_recommendation": (
-        "silisocs.environments.gm.components.social_media.update."
-        "SocialRecommendationUpdateComponent"
-    ),
-}
+@dataclass(frozen=True)
+class RoleSpec:
+    """One component role: its base class, built-ins, default and runtime kwargs.
 
-
-def component_built_ins() -> dict[str, tuple[str, ...]]:
-    """Return the canonical selectable names for every GM component slot."""
-    return {
-        role: tuple(sorted(values))
-        for role, values in {
-            "initialize": _INITIALIZE_BUILT_INS,
-            "action_prompt": _ACTION_PROMPT_BUILT_INS,
-            "observe": _OBSERVE_BUILT_INS,
-            "resolve": _RESOLVE_BUILT_INS,
-            "next_acting": _NEXT_ACTING_BUILT_INS,
-            "update": _UPDATE_BUILT_INS,
-        }.items()
-    }
-
-
-_MULTI_INSTANCE_RESERVED_KEYS = {
-    "built_in",
-    "class_path",
-    "params",
-    "instances",
-    "flow_map",
-}
-
-
-def _build_from_slot(
-    slot_cfg: Mapping[str, Any] | None,
-    *,
-    built_ins: Mapping[str, type[Any] | str],
-    default_built_in: str,
-    runtime_kwargs: Mapping[str, Any] | None = None,
-    expected_base: type[Any] | None = None,
-) -> Any:
-    """Build a component from a slot config, using class_path or a built-in name.
-
-    A ``class_path`` component must subclass ``expected_base`` (the slot's role ABC),
-    so naming the wrong kind of class fails loudly at build time — with the required
-    role named — instead of as a late ``AttributeError`` mid-run. Built-ins are trusted
-    and never re-checked.
+    ``runtime_kwargs(wiring)`` are framework-supplied (passed only where the class
+    declares them); ``params`` stay the user's strict constructor arguments.
+    ``owned_params`` are slot params the game master consumes itself — popped before
+    the build and handed to ``bind(component, owned, wiring)`` — so every class in the
+    role (custom ones too) gets that behaviour without declaring the param.
     """
-    cls = _slot_class(
-        slot_cfg,
-        built_ins=built_ins,
-        default_built_in=default_built_in,
-        expected_base=expected_base,
-    )
-    params = slot_parts(slot_cfg or {})[2]
-    all_kwargs = {**(runtime_kwargs or {}), **params}
-    return _instantiate_with_supported_kwargs(cls, all_kwargs, config_param_keys=params.keys())
+
+    base: type[BaseComponent]
+    built_ins: Mapping[str, str]
+    default: Callable[[ComponentWiring], str]
+    runtime_kwargs: Callable[[ComponentWiring], dict[str, Any]]
+    owned_params: frozenset[str] = frozenset()
+    bind: Callable[[Any, Mapping[str, Any], ComponentWiring], None] | None = None
+    # Built-in names that moved elsewhere -> the migration message.
+    retired_built_ins: Mapping[str, str] = field(default_factory=dict)
 
 
-def _slot_class(
-    slot_cfg: Mapping[str, Any] | None,
-    *,
-    built_ins: Mapping[str, type[Any] | str],
-    default_built_in: str,
-    expected_base: type[Any] | None = None,
-) -> type[Any]:
-    """Return the class a slot selects (``class_path`` wins over ``built_in``)."""
-    built_in, class_path, _ = slot_parts(slot_cfg or {})
-    if class_path:
-        cls = _load_class(class_path)
-        if expected_base is not None and not issubclass(cls, expected_base):
-            raise TypeError(
-                f"Component class_path '{class_path}' must subclass "
-                f"{expected_base.__name__} to fill this slot."
-            )
-        return cls
-    built_in = built_in or default_built_in
-    if built_in not in built_ins:
-        options = ", ".join(sorted(built_ins))
-        raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
-    target = built_ins[built_in]
-    return _load_class(target) if isinstance(target, str) else target
+_GM = "silisocs.environments.gm.components"
 
 
-def _instantiate_with_supported_kwargs(
-    cls: type[Any],
-    kwargs: Mapping[str, Any],
-    *,
-    config_param_keys: Any = (),
-) -> Any:
-    """Instantiate a class using only kwargs supported by its constructor.
-
-    Components declaring ``observation_params`` bundle their config into that one
-    mapping, so their individual keys are not checkable against the signature.
-    """
-    supported = supported_kwargs(cls)
-    if supported is not None and "observation_params" in supported:
-        config_param_keys = ()
-    return instantiate_with_supported_kwargs(cls, kwargs, strict_keys=config_param_keys)
-
-
-def _class_to_kebab_case(class_name: str) -> str:
-    """Convert ClassName to kebab-case.
-
-    Examples
-    --------
-        TimelineMakeObservation -> timeline_make_observation
-        EpisodeObservation -> episode_observation
-        ParsedActionResolveComponent -> parsed_action_resolve_component
-    """
-    kebab = re.sub(r"(?<!^)(?=[A-Z])", "_", class_name)
-    return kebab.lower()
-
-
-def _slot_instances_cfg(slot_cfg: Mapping[str, Any] | None) -> dict[str, Any]:
-    cfg = dict(slot_cfg or {})
-    if "instances" in cfg:
-        if not isinstance(cfg["instances"], Mapping):
-            raise TypeError("GM component `instances` must be a mapping.")
-        return {str(key): value for key, value in dict(cfg["instances"]).items()}
-    return {
-        str(key): value for key, value in cfg.items() if key not in _MULTI_INSTANCE_RESERVED_KEYS
-    }
-
-
-def _instance_key(role: str, instance_name: str, component: Any) -> str:
-    raw = str(instance_name or "").strip()
-    if raw:
-        return f"{role}__{raw}"
-    return f"{role}__{_class_to_kebab_case(component.__class__.__name__)}"
-
-
-def build_initialize_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-) -> InitializeComponent:
-    """Build one GM initialize component."""
-    return cast(
-        InitializeComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_INITIALIZE_BUILT_INS,
-            expected_base=InitializeComponent,
-            default_built_in="none",
-            runtime_kwargs={"context": context},
-        ),
-    )
-
-
-def build_initialize_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-) -> dict[str, InitializeComponent]:
-    """Build multiple initialize component instances."""
-    components: dict[str, InitializeComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_initialize_component(instance_config, context=context)
-        components[_instance_key("initialize", instance_name, component)] = component
-    return components
-
-
-def build_action_prompt_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-    action_prompt_template: str,
-    enable_tool_calling: bool,
-    tool_calling_mode: str = "single",
-) -> ActionPromptComponent:
-    """Build one action-prompt component."""
-    return cast(
-        ActionPromptComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_ACTION_PROMPT_BUILT_INS,
-            expected_base=ActionPromptComponent,
-            default_built_in="default",
-            runtime_kwargs={
-                "context": context,
-                "backend": context.backend if context is not None else None,
-                "action_prompt_template": action_prompt_template,
-                "enable_tool_calling": enable_tool_calling,
-                "tool_calling_mode": tool_calling_mode,
-            },
-        ),
-    )
-
-
-def build_action_prompt_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-    action_prompt_template: str,
-    enable_tool_calling: bool,
-    tool_calling_mode: str = "single",
-) -> dict[str, ActionPromptComponent]:
-    """Build multiple action-prompt component instances."""
-    components: dict[str, ActionPromptComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_action_prompt_component(
-            instance_config,
-            context=context,
-            action_prompt_template=action_prompt_template,
-            enable_tool_calling=enable_tool_calling,
-            tool_calling_mode=tool_calling_mode,
-        )
-        components[_instance_key("action_prompt", instance_name, component)] = component
-    return components
-
-
-def build_observe_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext,
-    episode_observation_flow: str = "fixed_pre",
-) -> dict[str, ObservationComponent]:
-    """Build multiple observe component instances from config.
-
-    Args:
-        slots_cfg: Dict of {instance_name: instance_config}.
-        Other args: Passed as runtime_kwargs to all instances.
-
-    Returns
-    -------
-        Dict of {component_key: component_instance} where keys are
-        "observe__{instance_name}".
-    """
-    components: dict[str, ObservationComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_observe_component(
-            instance_config,
-            context=context,
-            episode_observation_flow=episode_observation_flow,
-        )
-
-        components[_instance_key("observe", instance_name, component)] = component
-
-    return components
-
-
-def build_observe_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext,
-    episode_observation_flow: str = "fixed_pre",
-) -> ObservationComponent:
-    """Build a single observe component from slot config."""
-    episode_observation_flows = (
-        [episode_observation_flow]
-        if isinstance(episode_observation_flow, str)
-        else list(episode_observation_flow or [])
-    )
-    return cast(
-        ObservationComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_OBSERVE_BUILT_INS,
-            expected_base=ObservationComponent,
-            # The timeline default only makes sense for a backend that has one:
-            # it calls SocialBackendApp-only methods, so a config that omits this
-            # slot on a generic backend would otherwise crash mid-run. Social
-            # backends keep the long-standing default.
-            default_built_in=(
-                "timeline_every_turn"
-                if isinstance(context.backend, SocialBackendApp)
-                else "app_observation"
-            ),
-            runtime_kwargs={
-                "context": context,
-                "model": context.model,
-                "agent_names": list(context.agent_names),
-                "backend": context.backend,
-                "agent_flow_tags": dict(context.agent_flow_tags),
-                "episode_observation_flow": episode_observation_flow,
-                "episode_observation_flows": episode_observation_flows,
-                # ``or {}`` (not a get default): a slot may set ``params: null`` to
-                # clear params a merged config group supplied, and null is a
-                # present key.
-                "observation_params": dict(
-                    (slot_cfg or {}).get("params") or {} if isinstance(slot_cfg, Mapping) else {}
-                ),
-            },
-        ),
-    )
+def _default_observe(backend: Any) -> str:
+    """The observe built-in a slot naming none gets: a timeline only where one exists."""
+    backend_cls = backend if isinstance(backend, type) else type(backend)
+    return "timeline_every_turn" if issubclass(backend_cls, SocialBackendApp) else "app_observation"
 
 
 def default_resolve_built_in(backend: Any, *, action_mode: str = "custom") -> str:
@@ -383,6 +90,257 @@ def default_resolve_built_in(backend: Any, *, action_mode: str = "custom") -> st
     return "parsed_action" if issubclass(backend_cls, SocialBackendApp) else "generic_action"
 
 
+def _context_kwargs(wiring: ComponentWiring, *names: str) -> dict[str, Any]:
+    context = wiring.context
+    if context is None:
+        return {"context": None} if "context" in names else {}
+    values = {
+        "context": context,
+        "backend": context.backend,
+        "model": context.model,
+        "agent_names": list(context.agent_names),
+        "agent_flow_tags": dict(context.agent_flow_tags),
+        "agents_by_name": {agent.name: agent for agent in context.agents},
+    }
+    return {name: values[name] for name in names}
+
+
+def _bind_flow_action_filters(
+    component: ResolveComponent, owned: Mapping[str, Any], wiring: ComponentWiring
+) -> None:
+    if owned.get("flow_action_filters"):
+        component.set_flow_action_filters(
+            owned["flow_action_filters"],
+            backend=wiring.backend,
+            agent_flow_tags=wiring.context.agent_flow_tags if wiring.context else None,
+        )
+
+
+_NO_OP_INITIALIZE = f"{_GM}.initialize.NoOpGameMasterInitializer"
+_NO_OP_UPDATE = f"{_GM}.base.NoOpUpdateComponent"
+
+ROLE_SPECS: dict[str, RoleSpec] = {
+    "initialize": RoleSpec(
+        base=InitializeComponent,
+        built_ins={
+            "none": _NO_OP_INITIALIZE,
+            "disabled": _NO_OP_INITIALIZE,
+            "social_media": f"{_GM}.social_media.initialize.SocialMediaGameMasterInitializer",
+            "app_initialize": f"{_GM}.initialize.AppInitializeGameMasterInitializer",
+        },
+        default=lambda wiring: "none",
+        runtime_kwargs=lambda wiring: _context_kwargs(wiring, "context"),
+    ),
+    "next_acting": RoleSpec(
+        base=NextActingComponent,
+        built_ins={
+            "all_agents": f"{_GM}.next_acting.AllAgentsNextActing",
+            "fixed_order": f"{_GM}.next_acting.FixedOrderNextActing",
+        },
+        default=lambda wiring: "all_agents",
+        runtime_kwargs=lambda wiring: {
+            **_context_kwargs(wiring, "context", "agent_names"),
+            "sim_roles": dict(wiring.sim_roles),
+        },
+        # Config-derived activity models moved to the sim layer's participation slot.
+        retired_built_ins={
+            name: (
+                f"env.gm.components.next_acting.built_in='{name}' has moved to the sim "
+                f"layer: set sim.engine.participation.built_in='{name}' (same params, "
+                "minus agent_names) and use next_acting 'all_agents' or 'fixed_order' here. "
+                "Participation filters the step roster before every GM's next_acting runs."
+            )
+            for name in ("activity_markov", "activity_probability")
+        },
+    ),
+    "action_prompt": RoleSpec(
+        base=ActionPromptComponent,
+        built_ins={"default": f"{_GM}.action_prompt.DefaultActionPromptComponent"},
+        default=lambda wiring: "default",
+        runtime_kwargs=lambda wiring: {
+            **_context_kwargs(wiring, "context", "backend"),
+            "action_prompt_template": wiring.action_prompt_template,
+            "enable_tool_calling": wiring.enable_tool_calling,
+            "tool_calling_mode": wiring.tool_calling_mode,
+        },
+    ),
+    "observe": RoleSpec(
+        base=ObservationComponent,
+        built_ins={
+            "app_observation": f"{_GM}.observe.AppObservationComponent",
+            "timeline_every_turn": f"{_GM}.social_media.observe.TimelineMakeObservation",
+            "episode_only": f"{_GM}.observe.EpisodeObservation",
+        },
+        default=lambda wiring: _default_observe(wiring.backend),
+        runtime_kwargs=lambda wiring: _context_kwargs(
+            wiring, "context", "model", "agent_names", "backend", "agent_flow_tags"
+        ),
+    ),
+    "resolve": RoleSpec(
+        base=ResolveComponent,
+        built_ins={
+            "parsed_action": f"{_GM}.social_media.resolve.ParsedActionResolveComponent",
+            "generic_action": f"{_GM}.resolve.GenericActionResolveComponent",
+            "tool_calling": f"{_GM}.resolve.ToolCallingResolveComponent",
+        },
+        default=lambda wiring: default_resolve_built_in(
+            wiring.backend, action_mode=wiring.action_mode
+        ),
+        runtime_kwargs=lambda wiring: {
+            **_context_kwargs(
+                wiring, "context", "backend", "model", "agents_by_name", "agent_flow_tags"
+            ),
+            "action_prompt_template": wiring.action_prompt_template,
+        },
+        owned_params=frozenset({"flow_action_filters"}),
+        bind=_bind_flow_action_filters,
+    ),
+    "update": RoleSpec(
+        base=UpdateComponent,
+        built_ins={
+            "app_update": f"{_GM}.app_update.AppUpdateComponent",
+            "disabled": _NO_OP_UPDATE,
+            "none": _NO_OP_UPDATE,
+            "social_recommendation": (
+                f"{_GM}.social_media.update.SocialRecommendationUpdateComponent"
+            ),
+        },
+        default=lambda wiring: "none",
+        runtime_kwargs=lambda wiring: (
+            _context_kwargs(wiring, "context", "backend") if wiring.context is not None else {}
+        ),
+    ),
+}
+
+COMPONENT_ROLES: tuple[str, ...] = tuple(ROLE_SPECS)
+
+# Keys of a role slot that are not instance names (flat multi-instance form).
+_MULTI_INSTANCE_RESERVED_KEYS = frozenset(
+    {"built_in", "class_path", "params", "instances", "flow_map"}
+)
+
+
+def component_built_ins() -> dict[str, tuple[str, ...]]:
+    """Return the canonical selectable names for every GM component slot."""
+    return {role: tuple(sorted(spec.built_ins)) for role, spec in ROLE_SPECS.items()}
+
+
+def _config_path(role: str, config_path: str | None) -> str:
+    return config_path or f"env.gm.components.{role}"
+
+
+def build_component(
+    role: str,
+    slot_cfg: Mapping[str, Any] | None,
+    wiring: ComponentWiring,
+    *,
+    config_path: str | None = None,
+) -> Any:
+    """Build one ``role`` component from its slot with the GM's live ``wiring``."""
+    spec = ROLE_SPECS[role]
+    path = _config_path(role, config_path)
+    built_in, class_path, params = slot_parts(slot_cfg or {})
+    if built_in in spec.retired_built_ins:
+        raise ValueError(spec.retired_built_ins[built_in])
+    owned = {key: params.pop(key) for key in spec.owned_params if key in params}
+    component = build_slot(
+        {"built_in": built_in, "class_path": class_path, "params": params},
+        built_ins=spec.built_ins,
+        base=spec.base,
+        config_path=path,
+        default=spec.default(wiring),
+        runtime_kwargs=spec.runtime_kwargs(wiring),
+    )
+    if spec.bind is not None:
+        spec.bind(component, owned, wiring)
+    return component
+
+
+def _slot_instances_cfg(slot_cfg: Mapping[str, Any] | None) -> dict[str, Any]:
+    cfg = dict(slot_cfg or {})
+    if "instances" in cfg:
+        if not isinstance(cfg["instances"], Mapping):
+            raise TypeError("GM component `instances` must be a mapping.")
+        return {str(key): value for key, value in dict(cfg["instances"]).items()}
+    return {
+        str(key): value for key, value in cfg.items() if key not in _MULTI_INSTANCE_RESERVED_KEYS
+    }
+
+
+def _class_to_snake_case(class_name: str) -> str:
+    """``TimelineMakeObservation`` -> ``timeline_make_observation``."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", class_name).lower()
+
+
+def _instance_key(role: str, instance_name: str, component: Any) -> str:
+    raw = str(instance_name or "").strip()
+    return f"{role}__{raw or _class_to_snake_case(type(component).__name__)}"
+
+
+def build_role_components(
+    role: str,
+    slot_cfg: Mapping[str, Any] | None,
+    wiring: ComponentWiring,
+    *,
+    instances: bool = True,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Build a role's primary component (key ``role``) and, with ``instances``, each
+    named instance (key ``role__<name>``) of a multi-instance slot.
+    """
+    path = _config_path(role, config_path)
+    built = {role: build_component(role, slot_cfg, wiring, config_path=path)}
+    if not instances:
+        return built
+    nested = "instances" in dict(slot_cfg or {})
+    for name, instance_cfg in _slot_instances_cfg(slot_cfg).items():
+        instance_path = f"{path}.instances.{name}" if nested else f"{path}.{name}"
+        component = build_component(role, instance_cfg, wiring, config_path=instance_path)
+        built[_instance_key(role, name, component)] = component
+    return built
+
+
+# --------------------------------------------------------------------------- #
+# Per-role wrappers (public API kept for tests, docs and programmatic callers)
+# --------------------------------------------------------------------------- #
+
+
+def build_initialize_component(
+    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext | None = None
+) -> InitializeComponent:
+    """Build one GM initialize component."""
+    return cast(
+        InitializeComponent, build_component("initialize", slot_cfg, ComponentWiring(context))
+    )
+
+
+def build_action_prompt_component(
+    slot_cfg: Mapping[str, Any] | None = None,
+    *,
+    context: GameMasterContext | None = None,
+    action_prompt_template: str,
+    enable_tool_calling: bool,
+    tool_calling_mode: str = "single",
+) -> ActionPromptComponent:
+    """Build one action-prompt component."""
+    wiring = ComponentWiring(
+        context,
+        action_prompt_template=action_prompt_template,
+        enable_tool_calling=enable_tool_calling,
+        tool_calling_mode=tool_calling_mode,
+    )
+    return cast(ActionPromptComponent, build_component("action_prompt", slot_cfg, wiring))
+
+
+def build_observe_component(
+    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext
+) -> ObservationComponent:
+    """Build a single observe component from slot config."""
+    return cast(
+        ObservationComponent, build_component("observe", slot_cfg, ComponentWiring(context))
+    )
+
+
 def resolve_component_class(
     slot_cfg: Mapping[str, Any] | None,
     *,
@@ -396,13 +354,15 @@ def resolve_component_class(
     config validation ask the selected class for its declared capabilities
     (``consumes_tool_calls``) before any game master exists.
     """
+    spec = ROLE_SPECS["resolve"]
     return cast(
         type[ResolveComponent],
-        _slot_class(
-            slot_cfg,
-            built_ins=_RESOLVE_BUILT_INS,
-            default_built_in=default_resolve_built_in(backend, action_mode=action_mode),
-            expected_base=ResolveComponent,
+        slot_class(
+            slot_cfg or {},
+            built_ins=spec.built_ins,
+            base=spec.base,
+            config_path="env.gm.components.resolve",
+            default=default_resolve_built_in(backend, action_mode=action_mode),
         ),
     )
 
@@ -411,123 +371,32 @@ def build_resolve_component(
     slot_cfg: Mapping[str, Any] | None = None,
     *,
     context: GameMasterContext,
-    action_prompt_template: str,
-    agents_by_name: Mapping[str, Any] | None = None,
+    action_prompt_template: str = "",
+    action_mode: str = "custom",
 ) -> ResolveComponent:
     """Build resolve component from slot config."""
-    return cast(
-        ResolveComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_RESOLVE_BUILT_INS,
-            expected_base=ResolveComponent,
-            default_built_in=default_resolve_built_in(context.backend),
-            runtime_kwargs={
-                "context": context,
-                "backend": context.backend,
-                "model": context.model,
-                "action_prompt_template": action_prompt_template,
-                "agents_by_name": agents_by_name or {agent.name: agent for agent in context.agents},
-                "agent_flow_tags": dict(context.agent_flow_tags),
-            },
-        ),
+    wiring = ComponentWiring(
+        context, action_prompt_template=action_prompt_template, action_mode=action_mode
     )
+    return cast(ResolveComponent, build_component("resolve", slot_cfg, wiring))
 
 
 def build_next_acting_component(
     slot_cfg: Mapping[str, Any] | None = None,
     *,
-    context: GameMasterContext,
+    context: GameMasterContext | None,
     sim_roles: Mapping[str, str] | None = None,
 ) -> NextActingComponent:
     """Build next-acting component from slot config."""
-    _reject_moved_next_acting(slot_cfg)
-    return cast(
-        NextActingComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_NEXT_ACTING_BUILT_INS,
-            expected_base=NextActingComponent,
-            default_built_in="all_agents",
-            runtime_kwargs={
-                "context": context,
-                "agent_names": list(context.agent_names),
-                "sim_roles": dict(sim_roles or {}),
-                "sequence": list(context.agent_names),
-            },
-        ),
-    )
+    wiring = ComponentWiring(context, sim_roles=dict(sim_roles or {}))
+    return cast(NextActingComponent, build_component("next_acting", slot_cfg, wiring))
 
 
 def build_update_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
+    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext | None = None
 ) -> UpdateComponent:
     """Build update component from slot config."""
-    return cast(
-        UpdateComponent,
-        _build_from_slot(
-            slot_cfg,
-            built_ins=_UPDATE_BUILT_INS,
-            expected_base=UpdateComponent,
-            default_built_in="none",
-            runtime_kwargs=(
-                {"context": context, "backend": context.backend} if context is not None else {}
-            ),
-        ),
-    )
-
-
-def build_resolve_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext,
-    action_prompt_template: str,
-    agents_by_name: Mapping[str, Any] | None = None,
-) -> dict[str, ResolveComponent]:
-    """Build multiple resolve component instances."""
-    components: dict[str, ResolveComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_resolve_component(
-            instance_config,
-            context=context,
-            action_prompt_template=action_prompt_template,
-            agents_by_name=agents_by_name,
-        )
-        components[_instance_key("resolve", instance_name, component)] = component
-    return components
-
-
-def build_next_acting_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext,
-    sim_roles: Mapping[str, str] | None = None,
-) -> dict[str, NextActingComponent]:
-    """Build multiple next-acting component instances."""
-    components: dict[str, NextActingComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_next_acting_component(
-            instance_config,
-            context=context,
-            sim_roles=sim_roles,
-        )
-        components[_instance_key("next_acting", instance_name, component)] = component
-    return components
-
-
-def build_update_components(
-    slots_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-) -> dict[str, UpdateComponent]:
-    """Build multiple update component instances."""
-    components: dict[str, UpdateComponent] = {}
-    for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_update_component(instance_config, context=context)
-        components[_instance_key("update", instance_name, component)] = component
-    return components
+    return cast(UpdateComponent, build_component("update", slot_cfg, ComponentWiring(context)))
 
 
 def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none") -> dict[str, str]:
@@ -541,20 +410,15 @@ def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none")
     Config authors (Studio's composer) write these instead of restating the
     capability rules.
     """
-    backend_cls = backend if isinstance(backend, type) else type(backend)
     tool_calling = str(tool_calling_mode or "none").strip().lower() in {"single", "multi"}
     return {
         "initialize": "app_initialize",
-        "observe": (
-            "timeline_every_turn"
-            if issubclass(backend_cls, SocialBackendApp)
-            else "app_observation"
-        ),
+        "observe": _default_observe(backend),
         "update": "none",
         "action_prompt": "default",
         "resolve": (
             "tool_calling"
             if tool_calling
-            else default_resolve_built_in(backend_cls, action_mode="generic")
+            else default_resolve_built_in(backend, action_mode="generic")
         ),
     }

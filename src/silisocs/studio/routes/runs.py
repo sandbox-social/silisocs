@@ -36,7 +36,7 @@ from silisocs.studio.routes.params import panel_param_overrides
 from silisocs.studio.routes.projections import resolve_run_links, run_json
 from silisocs.studio.scenario_repository import ScenarioRepository
 from silisocs.studio.state import StudioState, studio_state
-from silisocs.studio.viewers import run_viewers
+from silisocs.studio.viewers import run_viewers, viewer_keys
 
 router = APIRouter()
 
@@ -399,13 +399,9 @@ def run_page(
             "lineage": record.artifact.lineage,
             "lineage_graph": lineage_graph,
             "parent_study": parent_study,
+            # Route keys: the backend type, or the GM name when several GMs share it.
             "viewer_backends": (
-                sorted(
-                    {
-                        viewer.backend_type
-                        for viewer in run_viewers(record.path, installed_backend_classes(state))
-                    }
-                )
+                sorted(set(viewer_keys(run_viewers(record.path, installed_backend_classes(state)))))
                 if active_tab == "platform"
                 else []
             ),

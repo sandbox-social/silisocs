@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from silisocs.evaluations.vocabulary import RunStatus
+from silisocs.runtime.execution.manifest import write_run_manifest
 from silisocs.studies.plan import (
     build_run_command,
     build_submitit_job_commands,
@@ -270,21 +272,24 @@ def test_study_schema_rejects_old_cases_name() -> None:
         validate_schema(study)
 
 
-def test_study_artifact_metadata_reads_current_effective_config(tmp_path: Path) -> None:
+def test_study_artifact_metadata_reads_the_run_manifest(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "effective_config.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "scenario_name": "resource_market",
-                "num_steps": 3,
-                "num_agents": 2,
-                "seed": 99,
-                "sim": {"llm": {"provider": "scripted", "name": "scripted"}},
-                "setting": {"name": "market test"},
-            }
-        ),
-        encoding="utf-8",
+        yaml.safe_dump({"setting": {"name": "market test"}}), encoding="utf-8"
+    )
+    # The run's identity comes from its manifest, as the session records it.
+    write_run_manifest(
+        output_dir=run_dir,
+        status=RunStatus.SUCCESS,
+        meta={
+            "scenario": "resource_market",
+            "num_steps": 3,
+            "num_agents": 2,
+            "seed": 99,
+            "llm_name": "scripted",
+            "llm_provider": "scripted",
+        },
     )
     command = ["python", "-m", "silisocs.runtime.runner", "seed=99", "run_name=a b"]
 

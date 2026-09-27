@@ -190,6 +190,39 @@ def test_a_custom_platform_backend_inherits_the_sqlite_lifecycle(tmp_path: Any) 
     dst.shutdown()  # idempotent
 
 
+class _NaturalForum(_Forum):
+    """The natural ordering: ``super().__init__()`` FIRST, then ``db_path``."""
+
+    def __init__(self, db_path: str) -> None:
+        PlatformBackedSocialApp.__init__(self)
+        self.db_path = db_path
+        self.topic = "general"
+
+
+def test_the_platform_opens_lazily_so_db_path_may_follow_super_init(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    app = _NaturalForum(str(tmp_path / "run" / "forum.db"))
+    app.action_logger = _Logger()
+    app._create_accounts(["Alice"], {})
+    payload = app.checkpoint_state()
+    app.shutdown()
+    assert (tmp_path / "run" / "forum.db").is_file()
+    assert list(cwd.iterdir()) == []  # no stray database from a premature open
+    assert payload["user_mapping"] == {"Alice": app._get_username("Alice")}
+
+    unused = _NaturalForum(str(tmp_path / "unused.db"))
+    unused.shutdown()  # never opens an engine it did not use
+    assert not (tmp_path / "unused.db").exists()
+
+    missing = _NaturalForum("")
+    with pytest.raises(ValueError, match="no db_path"):
+        missing._create_accounts(["Bob"], {})
+
+
 def test_a_platform_backend_without_platform_class_says_what_to_declare() -> None:
     class _Bare(PlatformBackedSocialApp):
         def name(self) -> str:

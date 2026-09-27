@@ -3,7 +3,6 @@
 __all__ = [
     "build_action_prompt_component",
     "build_initialize_component",
-    "build_initialize_components",
     "build_next_acting_component",
     "build_observe_component",
     "build_resolve_component",

@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from silisocs.evaluations.run_artifact import load_run
 from silisocs.evaluations.study_matrix import matrix_cell, study_workspace
 from silisocs.runtime.io.atomic import write_json_atomic, write_text_atomic
 from silisocs.studies.study_types import StudyConfigError, resolve_study_id
@@ -221,6 +222,11 @@ def create_relative_symlink(target: Path, link: Path, *, dry_run: bool = False) 
     link.symlink_to(rel_target)
 
 
+def _section(cfg: dict[str, Any], key: str) -> dict[str, Any]:
+    value = cfg.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def extract_run_metadata(source_dir: Path, command: list[str] | None = None) -> dict[str, Any]:
     """Extract reproducibility metadata from a run directory.
 
@@ -230,29 +236,24 @@ def extract_run_metadata(source_dir: Path, command: list[str] | None = None) -> 
     metadata: dict[str, Any] = {"source": str(source_dir)}
     if command:
         metadata["run_command"] = shlex.join(command)
-    effective_config = source_dir / "effective_config.yaml"
-    if not effective_config.is_file():
+    try:
+        run = load_run(source_dir)
+    except FileNotFoundError:  # the run never started far enough to write a manifest
         return metadata
-
-    with effective_config.open("r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
-
-    sim = cfg.get("sim", {})
-    llm = sim.get("llm", {}) if isinstance(sim, dict) else {}
-    metadata["model_name"] = llm.get("name")
-    metadata["model_config"] = llm.get("provider")
-
-    metadata["scenario"] = cfg.get("scenario_name")
-
-    setting = cfg.get("setting", {}) if isinstance(cfg.get("setting"), dict) else {}
-    event = cfg.get("event", {}) if isinstance(cfg.get("event"), dict) else {}
-    metadata["world_description"] = (
-        event.get("context") or setting.get("background") or setting.get("name")
+    cfg = run.effective_config or {}
+    setting = _section(cfg, "setting")
+    event = _section(cfg, "event")
+    metadata.update(
+        model_name=run.llm_name,
+        model_config=run.llm_provider,
+        scenario=run.scenario,
+        world_description=(
+            event.get("context") or setting.get("background") or setting.get("name")
+        ),
+        max_steps=run.num_steps,
+        num_agents=run.num_agents,
+        seed=run.seed,
     )
-
-    metadata["max_steps"] = cfg.get("num_steps")
-    metadata["num_agents"] = cfg.get("num_agents")
-    metadata["seed"] = cfg.get("seed")
     return metadata
 
 

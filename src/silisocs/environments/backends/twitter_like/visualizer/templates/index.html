@@ -151,27 +151,9 @@
 // ---------------------------------------------------------------------------
 let feedCursor = null;
 let feedLoading = false;
-const viewHistory = [];
-// esc, escAttr, getColor, timeSince and wireActions come from assets/viewer.js.
-
-// ---------------------------------------------------------------------------
-// View management
-// ---------------------------------------------------------------------------
-function showView(id, pushHistory=true) {
-    if(pushHistory) { const prev=document.querySelector('#view-stack > div.active'); if(prev) viewHistory.push(prev.id); }
-    document.querySelectorAll('#view-stack > div').forEach(v => v.classList.remove('active'));
-    const el = document.getElementById('view-'+id);
-    if(el) el.classList.add('active');
-}
-function goBack() {
-    const prev = viewHistory.pop();
-    if(prev) { document.querySelectorAll('#view-stack > div').forEach(v=>v.classList.remove('active')); document.getElementById(prev).classList.add('active'); }
-    else { showView('home',false); loadGlobalFeed(true); }
-}
-function activateNav(el) {
-    document.querySelectorAll('.viewer-layout > nav .nav-item').forEach(n=>n.classList.remove('active'));
-    el.classList.add('active');
-}
+// esc, escAttr, getColor, timeSince, wireActions and the view stack (showView,
+// goBack, activateNav) come from assets/viewer.js.
+setViewHome(() => loadGlobalFeed(true));
 
 // ---------------------------------------------------------------------------
 // Post card renderer

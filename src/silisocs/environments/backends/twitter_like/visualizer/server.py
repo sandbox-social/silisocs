@@ -17,8 +17,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from silisocs.environments.backends._viewer_common import build_viewer_app, run_standalone
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
+from silisocs.environments.backends.viewer import ViewerSource, build_viewer_app, run_standalone
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _POST_COLUMNS = [
@@ -36,12 +36,12 @@ _POST_COLUMNS = [
 ]
 
 
-def create_viewer_app(db_path: str | Path) -> FastAPI:  # noqa: C901, PLR0915 - a viewer is a flat list of read-only routes
+def create_viewer_app(source: ViewerSource) -> FastAPI:  # noqa: C901, PLR0915 - a viewer is a flat list of read-only routes
     """Build an isolated read-only viewer over one run database."""
     # Read-only: viewing a run never creates, migrates, or indexes its database.
-    platform = TwitterLikePlatform(str(db_path), read_only=True)
+    platform = TwitterLikePlatform(str(source.require_database()), read_only=True)
 
-    def register_routes(app: FastAPI, platform: TwitterLikePlatform) -> None:  # noqa: C901, PLR0915
+    def register_routes(app: FastAPI) -> None:  # noqa: C901, PLR0915
         # -------------------------------------------------------------------
         # Feed APIs
         # -------------------------------------------------------------------
@@ -280,17 +280,14 @@ def create_viewer_app(db_path: str | Path) -> FastAPI:  # noqa: C901, PLR0915 - 
                 }
 
     return build_viewer_app(
-        platform,
         title="Twitter-like Simulation Visualizer",
         template_dir=_TEMPLATE_DIR,
         register_routes=register_routes,
+        on_close=platform.shutdown,
     )
 
 
 if __name__ == "__main__":
-    run_standalone(
-        create_viewer_app,
-        db_env_var="TWITTER_LIKE_DB",
-        default_db="twitter_like.db",
-        default_port=8002,
-    )
+    from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+
+    run_standalone(TwitterLikeApp.visualizer)

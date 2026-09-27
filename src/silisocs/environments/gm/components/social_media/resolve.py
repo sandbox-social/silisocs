@@ -15,11 +15,12 @@ from typing import ClassVar
 
 from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.backends.social.app import SocialBackendApp
+from silisocs.environments.gm.components.base import is_finish_token
 from silisocs.environments.gm.components.resolve import (
     _BaseResolveComponent,
     _record_parse_failure,
 )
-from silisocs.runtime.types import ActionFormat, ActionOutput
+from silisocs.runtime.types import ActionFormat, ActionOutput, ResolveReport
 
 _ACTION_BLOCK_PATTERN = re.compile(
     r"(?ims)^\s*(?P<label>ACTION TYPE|TARGET ID|CONTENT|REASONING)\s*:\s*"
@@ -90,7 +91,7 @@ class ParsedActionResolveComponent(_BaseResolveComponent):
     required_backend = SocialBackendApp
     # Filters may name a verb literally (matched with a warning when the backend
     # declares no such verb or action).
-    _literal_filter_tokens: ClassVar[bool] = True
+    literal_filter_tokens: ClassVar[bool] = True
     action_format: ClassVar[ActionFormat | None] = ActionFormat.PARSED_ACTION
 
     def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
@@ -98,15 +99,15 @@ class ParsedActionResolveComponent(_BaseResolveComponent):
         action_text = action.text if isinstance(action, ActionOutput) else str(action)
         action_data = find_and_parse_action_data(action_text, self.backend.verb_needs_target)
         if action_data is None:
-            _record_parse_failure(active_agent, action_text, "no ACTION TYPE block found")
-            return ""
+            return _record_parse_failure(active_agent, action_text, "no ACTION TYPE block found")
         action_type = action_data["action_type"].strip().lower()
         if not self.action_allowed(active_agent, action_type):
-            return self._reject_filtered_action(active_agent, action_type)
+            return self.reject_filtered_action(active_agent, action_type)
         # The backend validates the target, dispatches through its invoke path
         # (rejection handling, logging) and reports the outcome; the agent observes
         # the message text either way. The state lock (re-entrant) is held here too,
         # so a backend that overrides parse_and_resolve_action stays race-free.
         with self.backend.state_lock:
             result = self.backend.parse_and_resolve_action(active_agent, action_data)
-        return result.message if isinstance(result, ActionResult) else result
+        message = result.message if isinstance(result, ActionResult) else result
+        return ResolveReport(message, finished=is_finish_token(action_type))

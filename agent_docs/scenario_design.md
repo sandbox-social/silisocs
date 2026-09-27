@@ -565,12 +565,17 @@ gm:
   components:
     observe:
       # Create two separate Observe components
-      timeline:
-        built_in: timeline_every_turn
-        params: {}
-      episode:
-        built_in: episode_only
-        params: {}
+      instances:
+        timeline:
+          built_in: timeline_every_turn
+          params: {}
+        episode:
+          built_in: episode_only   # every agent routed here sees only "EPISODE: <n>"
+          params: {}
+      flow_map:
+        default: timeline
+        active: timeline
+        lurkers: episode
 ```
 
 Then route agents by `flow_tag`:

@@ -148,7 +148,7 @@ def test_build_participation_policy_skips_injection_for_custom_class() -> None:
 
 
 def test_build_participation_policy_rejects_unknown_built_in() -> None:
-    with pytest.raises(ValueError, match="Unknown built_in"):
+    with pytest.raises(ValueError, match=r"Unknown sim\.engine\.participation\.built_in 'nope'"):
         build_participation_policy({"built_in": "nope"})
 
 
@@ -206,7 +206,7 @@ class _CapturingStrategy:
     def __init__(self) -> None:
         self.rosters: list[list[str]] = []
 
-    def run(self, *, engine, step_index, game_masters, agents, verbose) -> StepResult:
+    def run(self, *, engine, step_index, game_masters, agents, verbose=False) -> StepResult:
         del engine, step_index, game_masters, verbose
         self.rosters.append([agent.name for agent in agents])
         return StepResult()

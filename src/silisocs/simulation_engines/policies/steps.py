@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from silisocs.agents.base_agent import Agent
@@ -60,7 +60,7 @@ class BaseStepStrategy(StepStrategy):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         del step_index, verbose
         if not game_masters:
@@ -84,7 +84,7 @@ class SequentialStepStrategy(StepStrategy):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         del step_index, verbose
         if not game_masters:
@@ -111,6 +111,10 @@ class FlowStepStrategy(StepStrategy):
     name: str = "flow"
     flow_turn_policies: Mapping[str, TurnPolicy] = field(default_factory=dict)
 
+    def set_flow_turn_policy(self, flow: str, policy: TurnPolicy) -> None:
+        """Run ``flow``'s batches under ``policy`` from the next step (``set_turn_policy``)."""
+        self.flow_turn_policies = {**self.flow_turn_policies, str(flow): policy}
+
     def run(
         self,
         *,
@@ -118,7 +122,7 @@ class FlowStepStrategy(StepStrategy):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         del step_index, verbose
         if not game_masters:
@@ -187,6 +191,28 @@ class MultiGMStepStrategy(StepStrategy):
     # decisions from it (with the flow name, step index, and agent name).
     seed: int = 0
 
+    def set_flow_turn_policy(self, flow: str, policy: TurnPolicy) -> None:
+        """Run ``flow``'s hops under ``policy`` from the next step (``set_turn_policy``)."""
+        self.flow_turn_policies = {**self.flow_turn_policies, str(flow): policy}
+
+    def set_branch_router(self, flow: str, router: Any) -> None:
+        """Re-point the router of ``flow``'s branch node (``set_router``).
+
+        Stateless routers make the swap replay-safe; it takes effect at the next
+        step's branch stage.
+        """
+        if flow not in self.flow_chains:
+            raise ValueError(
+                f"set_router: no branch chain for flow '{flow}' on step strategy "
+                f"'{self.name}' (chains: {sorted(self.flow_chains)})."
+            )
+        chain = list(self.flow_chains[flow])
+        index = next((i for i, entry in enumerate(chain) if isinstance(entry, BranchSpec)), None)
+        if index is None:
+            raise ValueError(f"set_router: flow '{flow}' has no branch node to re-point.")
+        chain[index] = replace(chain[index], router=router)
+        self.flow_chains = {**self.flow_chains, flow: chain}
+
     def run(
         self,
         *,
@@ -194,7 +220,7 @@ class MultiGMStepStrategy(StepStrategy):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         del verbose
         if not game_masters:

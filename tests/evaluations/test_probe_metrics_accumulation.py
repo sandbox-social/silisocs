@@ -17,6 +17,7 @@ from silisocs.evaluations.probe_scoring import (
     accumulate_probe_rows,
     build_probe_metrics_with_context,
 )
+from tests.evaluations._runs import index_run
 
 _EVENTS = [
     {
@@ -45,7 +46,7 @@ _EVENTS = [
 
 
 def _run_dir():
-    return pathlib.Path(tempfile.mkdtemp())
+    return index_run(pathlib.Path(tempfile.mkdtemp()))
 
 
 def test_accumulate_probe_rows_counts_by_dimension() -> None:

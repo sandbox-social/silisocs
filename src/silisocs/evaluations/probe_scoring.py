@@ -21,14 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from silisocs.evaluations.normalize import metric_slugs, safe_int
 from silisocs.evaluations.probes.types import (
     PROBE_ANALYSIS_KINDS,
     iter_probe_configs,
     probe_analysis_kind,
 )
+from silisocs.evaluations.run_artifact import load_run
 from silisocs.runtime.class_loading import load_class
 from silisocs.runtime.text import normalize_binary, parse_number
 
@@ -51,16 +50,9 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def _probes_config(run_dir: Path) -> dict[str, Any]:
-    """The run's ``eval.probes`` block from ``effective_config.yaml`` (``{}`` if absent)."""
-    cfg_path = run_dir / "effective_config.yaml"
-    if not cfg_path.is_file():
-        return {}
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    evaluations = (
-        cfg.get("eval", cfg.get("evals", cfg.get("evaluations"))) if isinstance(cfg, dict) else {}
-    )
-    probes = evaluations.get("probes") if isinstance(evaluations, dict) else None
-    return probes if isinstance(probes, dict) else {}
+    """The run's ``eval.probes`` block from its effective config (``{}`` if absent)."""
+    config = load_run(run_dir).effective_config or {}
+    return _mapping(_mapping(config.get("eval")).get("probes"))
 
 
 def load_probe_type_map(run_dir: Path) -> dict[str, str]:

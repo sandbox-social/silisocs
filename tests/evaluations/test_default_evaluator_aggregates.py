@@ -15,6 +15,7 @@ import yaml
 
 from silisocs.evaluations.default_evaluators import _build_payload
 from silisocs.evaluations.run_artifact import iter_jsonl
+from tests.evaluations._runs import index_run
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -118,7 +119,7 @@ def _probe_run_dir(tmp_path: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    return run_dir
+    return index_run(run_dir)
 
 
 def test_probe_metrics_emit_aggregated_shares_and_means(tmp_path: Path) -> None:

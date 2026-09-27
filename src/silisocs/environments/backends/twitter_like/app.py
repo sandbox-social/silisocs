@@ -72,7 +72,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     )
     app_description: str = "TwitterLikeApp"
     db_path: str = "twitter_like.db"
-    _platform: TwitterLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
 
     # ------------------------------------------------------------------ #
     # SocialBackendApp required interface

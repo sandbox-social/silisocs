@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from silisocs.environments.backends.social.app import SocialBackendApp
@@ -35,26 +34,29 @@ class TimelineMakeObservation(ObservationComponent):
     # is replay-safe.
     runtime_tunable = frozenset({"recsys_type", "timeline_mode"})
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one config-backed component slot
         self,
         *,
-        model: Any,
-        agent_names: Sequence[str],
         backend: Any,
-        agent_flow_tags: dict[str, str] | None = None,
+        model: Any = None,
+        agent_names: Sequence[str] = (),
+        agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
+        episode_observation_flow: str | None = None,
         timeline_mode: str | None = None,
         recsys_type: str | None = None,
         timeline_posts: int = 10,
         timeline_config: dict[str, Any] | None = None,
         log_exposures: bool = True,
     ):
-        super().__init__(model=model, agent_names=agent_names, components=())
-        self._backend = backend
-        self._agent_flow_tags = dict(agent_flow_tags or {})
-        self._episode_observation_flows = {
-            str(flow).strip() for flow in (episode_observation_flows or ()) if str(flow).strip()
-        }
+        super().__init__(
+            backend=backend,
+            agent_flow_tags=agent_flow_tags,
+            episode_observation_flows=episode_observation_flows,
+            episode_observation_flow=episode_observation_flow,
+            model=model,
+            agent_names=agent_names,
+        )
         self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
         self._default_recsys_type = str(recsys_type or "").strip() or None
         self._timeline_posts = int(timeline_posts)
@@ -70,15 +72,12 @@ class TimelineMakeObservation(ObservationComponent):
         """Swap the timeline composition mode (mid-run ``set_component_params``)."""
         self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
 
-    def make_observation(self, agent_name: str) -> str:
-        active_agent_name = self._agent_name(agent_name)
-        flow_type = self._agent_flow_tags.get(active_agent_name, "default")
-        if flow_type in self._episode_observation_flows:
-            return f"EPISODE: {self._backend.current_episode()}"
-
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        del flow
+        active_agent_name = agent_name
         # Under the backend's state lock, like every action and generic observe(),
         # so a custom in-memory social backend needs no locking of its own.
-        with getattr(self._backend, "state_lock", None) or contextlib.nullcontext():
+        with self._backend.state_lock:
             timeline = self._backend.get_timeline_mode(
                 self._timeline_mode,
                 active_agent_name,

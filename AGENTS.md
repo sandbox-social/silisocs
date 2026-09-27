@@ -48,6 +48,28 @@ Core runtime layers:
   - `resolve.py` — Parse agent output into backend actions
   - `app_update.py` — Schedule backend/recommendation updates
 - To add custom component: implement `Component` interface, set in `env.gm.components.{role}.class_path`
+- **One role table, one build path.** `components/factory.py::ROLE_SPECS` names each
+  role's base class, built-ins, default and runtime kwargs; every role builds through
+  `build_component` / `build_role_components` on `runtime.class_loading.build_slot`
+  (errors name the slot path, e.g. `env.gm.components.observe`, or the GM's
+  `components_path` in multi-GM). The plain `ComponentGameMaster` is the flow-routing
+  GM with `routes_flows = False`; `MultiFlowGameMaster` only flips it.
+- **The GM owns what every component shares**, so a custom component stays thin: it
+  stamps the resolve `action_format` and a harness agent's Tool Bridge onto the
+  action spec, short-circuits `harness_turn` payloads before resolve, and binds the
+  slot's `flow_action_filters` onto the public `ResolveComponent` base
+  (`set_flow_action_filters` / `action_allowed` / `reject_filtered_action`, backed by
+  `components/action_filter.py::FlowActionFilter`). A resolver reports the
+  turn-ending signal as `ResolveReport(..., finished=...)` (`FINISH_TOKENS` in
+  `runtime/types.py`); turn policies read it and fall back to scanning the text only
+  for a plain-string custom resolve.
+- **Observe components share one base** (`observe.py::ObservationComponent`: backend,
+  flow tags, the `episode_observation_flows` short-circuit). No flow name is
+  special: an agent class declaring `wants_episode_observation = True` (FixedAgent)
+  gets `EPISODE: <n>` from the game master whatever observe component serves it;
+  other flows get it only when listed in `episode_observation_flows`.
+  Backend-specific observe params are declared by the backend's own
+  `BackendApp.observe(...)` signature and validated against it at build.
 
 ### 4. Engine Layer (Execution Policies)
 - `src/silisocs/simulation_engines/base_engines.py` — `RuntimeEngine`, the single
@@ -131,6 +153,27 @@ Core runtime layers:
   `effective_config.yaml` (both copies), the Hydra `configs/` snapshot, and checkpoint
   object params, so a run directory stays shareable; nothing reads credentials back
   from it.
+- **Run lifecycle records.** The manifest's artifact index comes from
+  `evaluations.action_events.RUN_ARTIFACT_FILES` / `EVENT_STREAMS` (add a run file
+  there, not in the writer); `build_run_manifest` rejects a status outside
+  `RunStatus`; a supervisor whose run process died calls
+  `runtime.execution.manifest.mark_run_failed(output_dir, reason)`.
+- **Interactive control** (`simulation_engines/control.py`): the `control_file`
+  channel has one writer, `write_control_file(path, *, target=None, stopped=False)`
+  (Studio uses it), beside its one reader, `ControlFileController`. When the step gate
+  blocks, the loop emits a `held` row to `run_events.jsonl`; readers key on it rather
+  than inferring a pause.
+- **Backend viewers** are declared data plus one public module. A backend class sets
+  `visualizer = VisualizerSpec(...)` (every field optional; `requires_database=False`
+  lets an in-memory backend render from `run_dir`); its `app_factory` receives a
+  `ViewerSource` (`run_dir`, `game_master`, `backend_type`, `database`; call
+  `source.require_database()` when you read one) and builds the app with
+  `silisocs.environments.backends.viewer.build_viewer_app`; `run_standalone(spec)`
+  serves it via `python -m`. `ViewerSource`/`load_viewer_factory` live in the
+  dependency-free `viewer_source` module; a declared factory that cannot load
+  raises `ViewerFactoryError` (never a silent fallback). Studio keys viewers by
+  backend type, or by GM name when several GMs share a type. See
+  [docs/studio.md](docs/studio.md) → "Optional platform visualizer".
 
 ## 3) Configuration Model
 
@@ -238,7 +281,10 @@ What a contributor needs to know beyond the config reference:
   it runs, locking (the router call runs UNLOCKED; the follow-up per-chosen-GM
   turn selection runs under that GM's lock), and validating the returned
   assignment. Everything else — reading `gms[...].backend`, calling
-  `agent.act(...)`, deciding from `ctx.seed` — the router does itself.
+  `agent.act(...)`, deciding from `ctx.seed` — the router does itself. A router
+  that asks agents wraps each `agent.act(...)` in `model_turn_context(agent,
+  phase=..., episode_idx=ctx.step)` (`runtime/language_models/base.py`,
+  re-exported from `routers.py`) so its model calls reach usage/retry telemetry.
 - **Router fallbacks are counted, never silent.** `agent_choice`'s `on_invalid`
   path (including a routing call that RAISES) increments the `routing_fallbacks`
   run-health counter, so it surfaces in the degraded-run warning,
@@ -281,17 +327,25 @@ The invariants a contributor must preserve:
   component) and `inject_post` is sugar over it — it asks the GM's backend for
   `post_action(author, text, **args)` (and `ensure_account` for a non-agent
   author), so it names no backend action; `set_component_params` is the
-  retuning language (a component opts a parameter in via its class-level
-  `runtime_tunable` frozenset, and `BaseComponent.set_params` routes each name
-  through `set_<name>()` or the same-named attribute) and `set_recsys` is sugar
-  over it. Prefer sugar over a new kind.
+  retuning language (it calls `gm.set_component_params(params, *, role=None)`; a
+  component opts a parameter in ONLY via its class-level `runtime_tunable`
+  frozenset — a bare `set_<name>()` no longer opts in — and
+  `BaseComponent.set_params` routes each declared name through `set_<name>()` or
+  the same-named attribute) and `set_recsys` is sugar over it. Prefer sugar over a
+  new kind.
+- **Handlers retune through seams, never private state.** `set_turn_policy`
+  (flow scope) and `set_router` call the active step strategy's
+  `set_flow_turn_policy(flow, policy)` / `set_branch_router(flow, router)`; a
+  custom step strategy opts in by defining them (absent -> a clear error).
 - **`swap_component` only accepts stateless components** — refused when the
   outgoing OR incoming component has non-empty `get_state()`. `resolve` /
   `action_prompt` / `initialize` are out of scope.
 - **Adding a kind:** subclass `InterventionHandler` (declare `kind`,
   `persistent`, `allowed_keys`, `validate`, `apply`; `retired_keys` maps a removed
-  key to its migration hint) and reference it via `kind: custom`. Action keys are
-  strict: an undeclared key fails validation.
+  key to its migration hint) and reference it via `kind: custom` (loaded through
+  `build_slot`; a class that is not an `InterventionHandler` raises `TypeError`).
+  Action keys are strict: an undeclared key fails validation. `ctx.config_path`
+  names the action being applied, so a handler's build errors point at it.
 - **Custom loops drive interventions through the helpers.** A custom
   `LoopStrategy` calls `prepare_interventions` / `apply_due_interventions`
   (`simulation_engines/policies/loops.py`); a non-empty schedule that no loop
@@ -542,8 +596,9 @@ design is deliberately thin at the edges:
   Bridge refuses (not in the offered tools, bad arguments, reserved/flow-filtered) count
   toward `harness_tool_failures`; a well-formed call the backend declines is recorded,
   not counted. The surface adds only the harness
-  concerns: the resolve component's per-flow filter (bound by the action-prompt
-  component via `bind_action_filter`), injecting the actor argument (via
+  concerns: the resolve component's per-flow filter (the public
+  `ResolveComponent.action_allowed`, which the GM hands the surface), injecting the
+  actor argument (via
   `backend.action_accepts_param`, shared with the resolve components), and recording
   `harness_events.jsonl`. It is the single seam every adapter consumes, so harness
   agents are backend-agnostic by construction. Any spec without a Tool Bridge is a
@@ -553,14 +608,15 @@ design is deliberately thin at the edges:
   `run_turn` (optionally `run_turn_async`/`run_probe`/`snapshot`/`restore`/
   `bind_model_proxy`). `FakeHarnessAdapter`/`FakeHarnessAgent` are the deterministic,
   dependency-free reference (and the contract-test subject).
-- **Zero GM config (self-describing).** No `harness` GM built-ins exist. The default
-  action-prompt component binds the Tool Bridge into `ActionSpec.extra_args['tool_surface']`
-  for any acting agent that declares `wants_tool_surface` (harness agents do; native
-  agents don't, so non-harness runs are unchanged). A harness turn's `ActionOutput`
-  carries a `harness_turn` structured payload, so the shared `_BaseResolveComponent.resolve_action`
-  records it uniformly — ANY resolve (`parsed_action`/`tool_calling`/…) handles harness
-  output, and one GM hosts mixed native+harness populations with no special config or
-  validation.
+- **Zero GM config (self-describing).** No `harness` GM built-ins exist. The game
+  master (`ComponentGameMaster.action_prompt`), not any component, binds the Tool Bridge
+  into `ActionSpec.extra_args['tool_surface']` on the spec of ANY action-prompt
+  component (built-in or custom) for an acting agent that declares `wants_tool_surface`
+  (harness agents do; native agents don't, so non-harness runs are unchanged). A harness
+  turn's `ActionOutput` carries a `harness_turn` structured payload, which
+  `ComponentGameMaster.resolve_action` records before the resolve component is called —
+  so ANY resolve (built-in or custom) serves harness agents, and one GM hosts mixed
+  native+harness populations with no special config or validation.
 - **One model plane — the Model Proxy (`agents/harness/proxy.py`).** A loopback
   OpenAI-compatible server the runtime starts when any harness class is configured
   (`setup_harness_proxy` in `agents/harness/runtime.py`, stopped in the session
@@ -650,7 +706,8 @@ mirror beside `get_state()` (the backend's OWN state only) under the reserved
 Episode stamping is `backend.set_episode_index(step)` over the class's
 `episode_loggers`; reads use `current_episode()` / `episode_index`, never a
 logger attribute. `PlatformBackedSocialApp` owns the SQLite lifecycle: a
-subclass declares `platform_class` (+ `db_path`) and gets opening, snapshot
+subclass declares `platform_class` (+ `db_path`) and gets lazy opening (on first
+`self._platform` use, so `db_path` may follow `super().__init__()`), snapshot
 checkpoints and shutdown, with `_extra_state()` / `_apply_extra_state()` for its
 own additions.
 
@@ -699,7 +756,9 @@ backend `db_path` to resolve inside the child's output directory and the child's
 `effective_config.yaml` to match the parent's except launcher-owned paths and
 `sim.checkpoint.branch.override_keys`. Interventions before the checkpoint step are
 immutable in a branch. Branch logic lives in `runtime/execution/branching.py`; Studio
-(`studio/branches.py`) only reconstructs the launch command and queues ordinary runs.
+(`studio/branches.py`) only reconstructs the launch command — the parent argv minus
+`BranchPlan.replaced_keys`, plus `BranchPlan.launch_overrides(...)` — and queues
+ordinary runs.
 
 **Save layout** (`sim.checkpoint.save`, mirroring the restore slot): the payload
 always comes from `make_checkpoint_data` and `load_checkpoint_file` reassembles a

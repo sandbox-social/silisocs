@@ -171,7 +171,14 @@ class MessagingApp(BackendApp):
 
     # ---- observation ----------------------------------------------------
 
-    def observe(self, actor_name: str, **kwargs: Any) -> str:
+    def observe(
+        self,
+        actor_name: str,
+        *,
+        step: int | None = None,
+        flow_tag: str = "default",
+        limit: int | None = None,
+    ) -> str:
         """Render the actor's mailbox: their private threads and all broadcasts.
 
         The observe component's ``limit`` param (``observe: params: {limit: N}``,
@@ -179,8 +186,8 @@ class MessagingApp(BackendApp):
         When the current round is given as ``step`` (the framework always passes
         it), others' messages from this round are withheld until the next one.
         """
-        window = int(kwargs.get("limit") or self.history_window or 0)
-        step = kwargs.get("step")
+        del flow_tag
+        window = int(limit or self.history_window or 0)
         others = [name for name in self._participants if name != actor_name]
         header = (
             "MESSAGES\n"

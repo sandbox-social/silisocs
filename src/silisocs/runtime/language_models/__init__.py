@@ -13,6 +13,7 @@ from silisocs.runtime.language_models.base import (
     InvalidResponseError,
     LanguageModel,
     NoLanguageModel,
+    model_turn_context,
 )
 from silisocs.runtime.language_models.catalog import OPENAI_COMPATIBLE_PRESETS
 from silisocs.runtime.language_models.telemetry import ModelTelemetry
@@ -61,5 +62,6 @@ __all__ = [
     "OpenAICompatibleLanguageModel",
     "OpenAILanguageModel",
     "ScriptedLanguageModel",
+    "model_turn_context",
     "select_large_language_model",
 ]

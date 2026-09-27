@@ -69,9 +69,12 @@ env:
         params: {}
 ```
 
-This is the standard [slot](configuration.md#slots) shape. Observe
-components that explicitly accept `observation_params` may use `params` as a
-forwarded observation-settings bag.
+This is the standard [slot](configuration.md#slots) shape. Every role is one
+entry of the role table in `gm/components/factory.py` (`ROLE_SPECS`: built-ins,
+base class, default, runtime kwargs), built by one function (`build_component`)
+for construction, multi-instance slots and hot-swap alike. `app_observation`
+forwards its `params` to `BackendApp.observe(...)`, checked at build against the
+keyword params the backend's `observe` declares.
 
 ### Built-in Next-Acting Components
 
@@ -117,8 +120,18 @@ Fixed-action directive handling:
 - Fixed-action agents should emit standard action text directly (for example,
   the existing `ACTION TYPE / TARGET ID / CONTENT / REASONING` format), so
   no resolve-component modification is required.
-- GM observe components can branch by agent flow type and return specialized
-  observations (for example `EPISODE: <n>`).
+- An agent class declaring `wants_episode_observation = True` (`FixedAgent`
+  does) receives the bare `EPISODE: <n>` observation from the game master
+  whatever observe component serves it; every observe component also returns it
+  to agents of the flows listed in its `episode_observation_flows` param (empty
+  by default).
+
+Every built-in resolver returns a `ResolveReport` (a `str`) whose `finished` flag
+is the turn-ending signal a multi-action turn policy reads: True when the
+resolved action was the finish signal (`runtime.types.FINISH_TOKENS`, the
+backend's `FINISHED` control action) or a completed harness turn, False for any
+other action, `None` when a resolver cannot tell (policies then fall back to
+scanning the text).
 
 ### Initialization Components
 
@@ -193,7 +206,27 @@ uv run silisocs env.gm.components.next_acting.built_in=all_agents
 Each component can be swapped via `class_path`. Component constructors should
 use explicit keyword parameters. The factory injects common runtime values
 such as `backend`, `model`, `agent_names`, `sim_roles`, and `agent_flow_tags`
-when the constructor accepts them.
+when the constructor accepts them; a `params` key naming one of them is refused.
+
+The game master owns what every component shares, so a custom component
+subclassing only the public ABC gets it for free:
+
+- **Harness agents.** For an acting agent that declares `wants_tool_surface`,
+  the GM binds the per-turn Tool Bridge onto whatever spec the `action_prompt`
+  component returns, and records the agent's self-describing harness turn
+  before the `resolve` component is called.
+- **Per-flow action filters.** The resolve slot's `flow_action_filters` param is
+  consumed by the GM and bound to the component (`ResolveComponent.
+  set_flow_action_filters`); a custom resolver checks
+  `self.action_allowed(agent, action)` and answers a refusal with
+  `self.reject_filtered_action(agent, action)`. Harness Tool Bridges apply the
+  same check.
+- **Episode-only flows.** Subclass
+  `silisocs.environments.gm.components.observe.ObservationComponent` and
+  implement `observe_agent(agent_name, flow)`; the base stores the backend and
+  flow tags and applies the `episode_observation_flows` short-circuit.
+- **Retuning.** `ComponentGameMaster.set_component_params(params, *, role=None)`
+  applies each name to the components declaring it in `runtime_tunable`.
 
 - Initialize component: subclass `InitializeComponent` and implement
   `initialize(*, agents, gm_context, context) -> None`.
@@ -204,9 +237,11 @@ when the constructor accepts them.
 - Action-prompt component: subclass `ActionPromptComponent` and implement
   `action_prompt(agent_name) -> ActionSpec`.
 - Observe component: subclass `ObservationComponent` and implement
-  `make_observation(agent_name) -> str`.
+  `make_observation(agent_name) -> str` (or the native observe base's
+  `observe_agent(agent_name, flow)`, see above).
 - Resolve component: subclass `ResolveComponent` and implement
-  `resolve_action(agent_name, action) -> str`.
+  `resolve_action(agent_name, action) -> str` (return a `ResolveReport` with
+  `finished=` to signal the end of a multi-action turn).
 - Update component: subclass `UpdateComponent` and implement
   `update(*, step, agents, context=None) -> None`.
 
@@ -251,7 +286,12 @@ intervention). It rebuilds the component from its slot config with the GM's live
 wiring, then re-points both the typed slot attribute and the component registry.
 Only STATELESS components (empty `get_state()`) are swappable — a component that
 carries state (e.g. the recsys updater) is refused, and should
-be retuned via `set_params` / the `set_component_params` intervention instead.
+be retuned via `gm.set_component_params(...)` / the `set_component_params`
+intervention instead. Step strategies expose the matching seams for the
+`set_turn_policy` (flow scope) and `set_router` interventions:
+`set_flow_turn_policy(flow, policy)` on the flow-aware built-ins and
+`set_branch_router(flow, router)` on the `multi_gm*` built-ins; a custom step
+strategy opts in by defining them.
 The v1 whitelist is `observe` / `next_acting` / `update`; `resolve` and
 `action_prompt` are excluded because they are validated as a pair against the
 GM's tool-calling mode.
@@ -366,8 +406,10 @@ Flow routing notes:
 - Add one-off overrides with `sim.engine.step.params.agent_to_flow` when a
   specific agent should move to a different phase. Override keys must match
   final Agent names.
-- Use `env.gm.components.observe.params.episode_observation_flows` for flows
-  that should receive episode-index observations instead of timeline content.
+- Agents declaring `wants_episode_observation` (FixedAgent) receive
+  episode-index observations automatically; use
+  `env.gm.components.observe.params.episode_observation_flows` for other flows
+  that should receive them instead of timeline content.
 - In `multi_gm` mode, every configured GM runs `update(...)` once at the start
   of the episode step, before flow routing and actor selection. Flow chains only
   route selected agent turns through GMs.

@@ -53,6 +53,24 @@ EVAL_PRESETS: Mapping[str, dict[str, Any]] = MappingProxyType(_EVAL_PRESETS)
 BUILTIN_EVAL_PRESETS = EVAL_PRESETS
 
 
+#: The evaluator-entry keys a preset may set (the ``EvalSpec`` fields a study reads;
+#: ``id``/``preset`` belong to the study entry itself).
+EVAL_PRESET_KEYS: frozenset[str] = frozenset(
+    {
+        "command",
+        "enabled",
+        "input_mode",
+        "output_arg",
+        "run_dir_arg",
+        "static_args",
+        "explicit_args",
+        "include_run_dir_in_explicit",
+        "output_subpath",
+        "manage_io_args",
+    }
+)
+
+
 def register_eval_preset(name: str, spec: Mapping[str, Any]) -> None:
     """Register an evaluator preset a study can select with ``preset: <name>``.
 
@@ -60,12 +78,22 @@ def register_eval_preset(name: str, spec: Mapping[str, Any]) -> None:
     may start with :data:`PYTHON_TOKEN`), usually ``input_mode``/``run_dir_arg``/
     ``output_arg``/``output_subpath``; a study's own keys override it. A
     :func:`silisocs.evaluations.cli.run_evaluator` script fits the ``run_dir``
-    contract as-is. Re-registering a name with a different spec raises.
+    contract as-is. A key outside :data:`EVAL_PRESET_KEYS` raises (a typo would
+    otherwise be ignored by every study using the preset). Re-registering a name
+    with a different spec raises.
     """
     key = str(name).strip()
     if not key:
         raise ValueError("Evaluation preset name must be a non-empty string.")
-    command = spec.get("command") if isinstance(spec, Mapping) else None
+    if not isinstance(spec, Mapping):
+        raise TypeError(f"Evaluation preset {key!r} spec must be a mapping.")
+    unknown = sorted(str(k) for k in spec if k not in EVAL_PRESET_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Evaluation preset {key!r} has unknown key(s) {unknown}; allowed: "
+            f"{sorted(EVAL_PRESET_KEYS)}."
+        )
+    command = spec.get("command")
     if not isinstance(command, (list, tuple)) or not command:
         raise ValueError(f"Evaluation preset {key!r} needs a non-empty 'command' list.")
     normalized = {**dict(spec), "command": [str(token) for token in command]}

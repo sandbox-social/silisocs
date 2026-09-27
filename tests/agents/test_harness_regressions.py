@@ -22,7 +22,7 @@ from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.agents.harness.proxy import HarnessModelProxy
 from silisocs.agents.harness.runtime import setup_harness_proxy
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
-from silisocs.environments.gm.components.action_prompt import DefaultActionPromptComponent
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.language_models import ScriptedLanguageModel
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ActionSpec, OutputType
@@ -106,18 +106,26 @@ def test_flow_filter_hides_and_refuses_actions(twitter: Any) -> None:
     assert (call.ok, call.error) == (False, "flow-filtered")
 
 
-def test_action_prompt_binds_the_resolve_filter_into_the_surface(twitter: Any) -> None:
+def test_game_master_binds_the_resolve_filter_into_the_surface(twitter: Any) -> None:
     agent = FakeHarnessAgent(ScriptedLanguageModel(), name="Alice")
-
-    class _Ctx:
-        backend = twitter
-        agents = [agent]
-        agent_flow_tags = {"Alice": "default"}
-
-    component = DefaultActionPromptComponent(backend=twitter, context=_Ctx(), action_prompt="Go")
-    component.bind_action_filter(lambda name, action: action == "create_tweet")
-    surface = component.action_prompt("Alice").extra_args["tool_surface"]
-    assert surface.tool_names() == ["create_tweet"]
+    gm = ComponentGameMaster(
+        name="g",
+        backend=twitter,
+        backend_type="twitter_like",
+        agents=[agent],
+        components={
+            "initialize": {"built_in": "none"},
+            "resolve": {
+                "built_in": "tool_calling",
+                "params": {
+                    "flow_action_filters": {"default": {"enabled_actions": ["create_tweet"]}}
+                },
+            },
+        },
+    )
+    surface = gm.action_prompt("Alice").extra_args["tool_surface"]
+    # FINISHED is never filtered, so a restricted flow can always end its turn.
+    assert surface.tool_names() == ["create_tweet", "FINISHED"]
 
 
 # --------------------------------------------------------------------------- #

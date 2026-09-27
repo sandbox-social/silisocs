@@ -220,8 +220,10 @@ in `scheduling.py::_resolve_branch`. The engine owns only *when* the router runs
 *locking* (the router call runs unlocked; only the follow-up per-chosen-GM
 `selected_turns` is locked per-GM via `_gm_lock`), and *validation* of the returned
 assignment (every agent covered, every GM a real choice). Everything else — reading
-`gms[...].backend`, asking an agent via a self-built `ActionSpec` — the router does
-itself; there are no capability flags or context facades. A `class_path` may be a
+`gms[...].backend`, asking an agent via a self-built `ActionSpec` (wrapped in
+`model_turn_context(agent, phase="routing", episode_idx=ctx.step)` so the call is
+telemetered) — the router does itself; there are no capability flags or context
+facades. A `class_path` may be a
 function (config `params` bound as kwargs) or a class (built with `params`).
 Built-ins: `random` (weighted, deterministic per `(seed, flow, step, agent)`) and
 `agent_choice` (asks each agent via a CHOICE probe; `prompt` / `on_invalid` params;

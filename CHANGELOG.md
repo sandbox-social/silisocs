@@ -20,15 +20,29 @@
 - **probes**: rows are self-describing (`probe_class`, `analysis_kind`, `choices`); `probe_<kind>` presets select by `analysis_kind` (custom classes included); entries accept `class_path:`; the detailed payload's `filter_probe_type` is `filter_analysis_kind`; `deploy_probes` takes built probes
 - **checkpoints**: restore strategies take one `RestoreContext` (`restore(self, context)`); the old keyword signature is refused when the class is defined
 - **backends**: `PlatformBackedSocialApp` owns the SQLite lifecycle (subclasses declare `platform_class`; one that builds `_platform` by hand must declare it or override `get_state`/`set_state`); a backend's `get_state` must not return the reserved `committed_events` key
-- **runs**: `RunArtifact.game_masters` returns typed `GameMasterRecord`s; event semantics resolve per game master, manifest first (`RunArtifact.semantics_for`); `Panel.requires` names outside `EVENT_STREAMS` raise; Studio viewers come only from manifest-declared databases; analysis rendering assets moved to `silisocs/analysis/assets/`
+- **runs**: `RunArtifact.game_masters` returns typed `GameMasterRecord`s; event semantics resolve per game master, manifest first (`RunArtifact.semantics_for`); `Panel.requires` names outside `EVENT_STREAMS` raise; Studio viewers come from manifest-declared databases (a manifest predating the `database` key falls back to `<backend_type>.db` only); analysis rendering assets moved to `silisocs/analysis/assets/`
 - **slots**: every slot resolves through `runtime.class_loading.build_slot`; a `params` key that shadows a runtime-injected argument raises
 - **agents**: FixedAgent reads `ActionSpec.extra_args["action_format"]` instead of sniffing prompts, emits plan verbs verbatim (no built-in social aliases), fills tool arguments from the offered schema, and rejects plan entries without `action_type`; the scripted model is domain-neutral (first offered all-string tool; neutral text default)
 - **analysis**: `exposure_action_join` loads through `load_run`; `scenario_gen` backend type is `twitter_like | reddit_like`
 - **evaluations**: action metrics and agent-facing panels count agent actions only — `system` rows (seed posts, setup, scheduled updates) no longer inflate `num_active_agents`, `actions_<label>` or per-agent counts
+- **gm**: observe components no longer get `fixed_pre` injected; agents declaring `Agent.wants_episode_observation` (FixedAgent) get `EPISODE: <n>` from the game master under any observe component, other flows list `episode_observation_flows`; `episode_only` with no flows serves every routed agent; singular `episode_observation_flow` is a deprecated alias; `observation_params=` raises (backends declare observe params in their `observe` signature, validated at build)
+- **gm**: the GM binds the harness Tool Bridge on any action-prompt spec, records `harness_turn` before resolve, and binds `flow_action_filters` onto the public `ResolveComponent` base (`action_allowed`); `bind_action_filter` removed, `_literal_filter_tokens` → `literal_filter_tokens`; component build errors name the slot path
+- **interventions**: `set_component_params` retunes only `runtime_tunable` names (a bare `set_<name>` no longer opts in); flow-scoped `set_turn_policy` / `set_router` need the step strategy's `set_flow_turn_policy` / `set_branch_router`; a custom kind that is not an `InterventionHandler` raises `TypeError`
+- **engine**: policy, participation, router, probe-schedule, memory and controller slots build through `build_slot` (params may not shadow `sim_roles`, `model`/`memory_history`, `path`/`poll_interval`)
+- **viewers**: `VisualizerSpec.app_factory` receives a `ViewerSource` (was a database path; now in the dependency-free `backends.viewer_source`, re-exported from `backends.viewer`); `_viewer_common` removed in favour of `silisocs.environments.backends.viewer`; a declared `app_factory` that cannot load raises `ViewerFactoryError` (Studio answers 500) instead of falling back; standalone viewers derive the game master from the run manifest and serve `requires_database=False` viewers from `SILISOCS_VIEWER_RUN_DIR`; Studio keys viewers by GM name when two GMs share a backend type
+- **gm**: `BaseComponent.__init__` takes no parameters (a component without its own `__init__` refuses every `params` key at build); the observe base's `components=` argument and the plural `build_<role>_components` builders are removed; a harness turn's FINISHED call no longer counts as a committed/attempted action
+- **engine**: plain-function router `params` are validated against the function at build
+- **studies**: `register_eval_preset` rejects spec keys outside `EVAL_PRESET_KEYS`
+- **backends**: `PlatformBackedSocialApp` opens its platform lazily on first `self._platform` use (so `db_path` may be set after `super().__init__()`; `_platform` is a property, dataclass subclasses must not redeclare it)
+- **runs**: probe scoring and study metadata read runs through `load_run` (`run_manifest.json` required; `evals`/`evaluations` config aliases gone); `build_run_manifest` rejects statuses outside `RunStatus`
 - See [docs/upgrading.md](docs/upgrading.md) → "0.4.0 to 0.5.0" for migrations
 
 ### ✨ Features
 
+- **viewers**: public `silisocs.environments.backends.viewer` (`ViewerSource`, `build_viewer_app`, `run_standalone`, `load_viewer_factory`); `VisualizerSpec` fields optional and `requires_database=False` gives in-memory backends a Platform viewer
+- **runtime**: `model_turn_context` telemetry bracket for custom routers/policies; `write_control_file` and a `held` run event; `mark_run_failed`; `BranchPlan.replaced_keys`/`launch_overrides`; `provider_api_key_env` (providers may declare `api_key_env`); `RunArtifact.llm_provider`
+- **gm**: `ResolveReport.finished` / `FINISH_TOKENS` end turns from the resolver's verdict; `ComponentGameMaster.set_component_params(params, *, role=None)`
+- **studies**: `silisocs-study` loads plugin entry points before planning
 - **evaluations**: `silisocs.evaluations.cli.run_evaluator(evaluate)` — an evaluator is one function of a `RunArtifact`; `register_eval_preset(name, spec)` / `EVAL_PRESETS` for custom presets
 - **interventions**: `inject_post` can post as any account; a name no agent has posts from a backend-only account (the optional backend `ensure_account` hook)
 - **runtime,studio**: checkpoint branching from any saved step (`sim.checkpoint.source_step`), per-agent/per-flow action prompt templates, and the `reproduce` agent workflow
@@ -44,6 +58,11 @@
 - **scenarios,studies**: bundled misinformation demo view, CTA study, and HTTP e2e
 
 ### 🐛🚑️ Fixes
+
+- **agents**: FixedAgent (any class declaring `Agent.wants_episode_observation`) observes `EPISODE: <n>` again under every observe component — without it, `fixed_pre` agents got the timeline and drifted off their episode-keyed plans
+- **engine**: a custom `TurnPolicy.run` / `StepStrategy.run` without a `verbose` parameter no longer fails every turn (`verbose` is passed only where declared)
+- **runtime,studio**: resume truncation and Studio's run-cache fingerprint cover every registered event stream (`EVENT_STREAMS`); Studio ignores a previous attempt's stale `held` row when a run resumes
+- **backends**: a `PlatformBackedSocialApp` subclass that sets `db_path` after `super().__init__()` no longer writes a stray database in the working directory
 
 - **runs**: two `type: custom` backends in one run no longer share event semantics; the style_diversity example's probe diversity was always empty and picked its latest checkpoint by string sort
 - **agents**: under the `parsed_action` format a fixed action whose args the text cannot carry (anything but `content`/`target_id`/`reasoning`) raises instead of running with empty CONTENT; Hermes' default model id comes from the model's chat endpoint (`gpt-4o-mini` for offline models)
@@ -91,6 +110,7 @@
 
 ### ♻️  Refactorings
 
+- **architecture (wave 4, part 2)**: one GM component role table (`ROLE_SPECS`, `build_component`/`build_role_components`); the plain `ComponentGameMaster` is the flow-routing GM with an empty flow map (`routes_flows`); one observe base; per-flow filters in `components/action_filter.py::FlowActionFilter`; manifest artifact index from `RUN_ARTIFACT_FILES`/`EVENT_STREAMS`; Studio builds branch commands from `BranchPlan` and loads pages via `load_entry_points`; shared viewer view-stack JS in `design/components/viewer.js`; `build_slot(args=...)`; `verbose` optional on `run_agent_step`/`run_step`
 - **architecture (wave 4)**: one checkpoint wrapper for the committed-events mirror (`checkpoint_state`/`restore_checkpoint_state`), `set_episode_index`/`episode_loggers`, public `log_event`; `build_slot`/`slot_class`; `runtime.io.write_json_atomic`/`write_text_atomic`/`open_atomic` and `runtime.plugins.load_entry_points` replace copies; ActionSpec `extra_args` key constants; `EVENT_STREAMS`/`RUN_ARTIFACT_FILES` layout registry with `RunArtifact.artifact_path`/`event_files`/`effective_config`/`is_complete`/`backend_types`; `RunStatus`; `matrix_cells`; `generic_component_defaults` used by Studio; Studio loads `silisocs.plugins` at warm-up
 - **architecture**: social vocabulary out of generic layers — per-backend post/recsys/replay/text-key tables replaced by capabilities declared on `SocialBackendApp`; accounts and recsys wiring folded into `PlatformBackedSocialApp`; GM initializers moved into `environments.gm.components` (two import-linter exemptions removed); follow-graph validation owned by the social initializer; backends log their own `initialize` row; Studio hides classes declaring `unavailable_reason` (OpenClaw)
 - **backends**: SocialBackendApp is a pure interface again

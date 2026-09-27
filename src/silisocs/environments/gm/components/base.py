@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
-from silisocs.runtime.types import ActionOutput, ActionSpec
+from silisocs.environments.gm.components.action_filter import FlowActionFilter
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from silisocs.runtime.types import FINISH_TOKENS, ActionOutput, ActionSpec, ResolveReport
+
+_LOGGER = logging.getLogger(__name__)
+
+ACTION_FLOW_FILTERED_COUNTER = "action_flow_filtered"
+# One completed harness turn recorded by the game master (see ComponentGameMaster).
+HARNESS_TURNS_COUNTER = "harness_turns"
 
 ComponentState = Mapping[str, Any]
 
@@ -49,8 +58,12 @@ class BaseComponent:
                 stacklevel=2,
             )
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    def __init__(self) -> None:
+        """Take no parameters, so a subclass's own ``__init__`` signature is its contract.
+
+        A component without an ``__init__`` therefore accepts NO ``params``: the
+        slot's strict check refuses any key at build instead of swallowing it.
+        """
 
     def set_params(self, params: Mapping[str, Any]) -> set[str]:
         """Apply runtime-tunable parameters; return the names actually applied."""
@@ -129,8 +142,22 @@ class ObservationComponent(BaseComponent, ABC):
         """Return an observation for one agent."""
 
 
+def is_finish_token(text: Any) -> bool:
+    """Whether ``text`` (an action name or a bare agent output) is the finish signal."""
+    return str(text or "").strip().upper().rstrip(".!") in FINISH_TOKENS
+
+
 class ResolveComponent(BaseComponent, ABC):
-    """Base class for components that resolve one agent action."""
+    """Base class for components that resolve one agent action.
+
+    The game master owns what every resolver shares: it short-circuits a completed
+    harness turn before :meth:`resolve_action` is called, and binds the slot's
+    ``flow_action_filters`` param (see :meth:`set_flow_action_filters`) so
+    :meth:`action_allowed` — also applied by harness Tool Bridges — filters per flow
+    for a custom resolver too. A resolver calls :meth:`action_allowed` before
+    executing and answers a refusal with :meth:`reject_filtered_action`; it reports
+    the turn-ending signal via ``ResolveReport(..., finished=...)``.
+    """
 
     # True when this resolver consumes typed tool calls (``OutputType.TOOL_CALLS``).
     # Config validation keeps it aligned with the GM's tool-calling mode: a
@@ -138,9 +165,51 @@ class ResolveComponent(BaseComponent, ABC):
     # one that does not.
     consumes_tool_calls: ClassVar[bool] = False
 
+    # Whether filter names outside the backend catalog are legitimate literal verbs
+    # (warned) rather than config typos (refused at build).
+    literal_filter_tokens: ClassVar[bool] = False
+
+    # The per-flow filter bound by set_flow_action_filters (None: no filtering).
+    action_filter: FlowActionFilter | None = None
+
     @abstractmethod
     def resolve_action(self, agent_name: str, action: ActionOutput) -> str:
         """Resolve one action through the backend."""
+
+    def set_flow_action_filters(
+        self, raw: Any, *, backend: Any, agent_flow_tags: Mapping[str, str] | None
+    ) -> None:
+        """Bind ``{flow_tag: {enabled_actions, excluded_actions}}`` (falsy: no filter)."""
+        self.action_filter = (
+            FlowActionFilter(
+                raw,
+                backend=backend,
+                agent_flow_tags=agent_flow_tags,
+                literal_tokens=type(self).literal_filter_tokens,
+            )
+            if raw
+            else None
+        )
+
+    def action_allowed(self, agent_name: str, action_name: str) -> bool:
+        """Return whether ``agent_name``'s flow permits ``action_name``."""
+        return self.action_filter is None or self.action_filter.allows(agent_name, action_name)
+
+    def reject_filtered_action(self, agent_name: str, action_name: str) -> ResolveReport:
+        """Count and log a flow-filtered action; return the message the agent observes."""
+        SimMetricsCollector.get().increment_counter(ACTION_FLOW_FILTERED_COUNTER)
+        flow = self.action_filter.flow_of(agent_name) if self.action_filter else "default"
+        _LOGGER.warning(
+            "Agent '%s' (flow '%s') attempted disallowed action '%s'; blocked by per-flow filter.",
+            agent_name,
+            flow,
+            action_name,
+        )
+        return ResolveReport(
+            f"Action '{action_name}' is not permitted for your role in this scenario. "
+            "Choose a different action from your available options.",
+            finished=False,
+        )
 
 
 class UpdateComponent(BaseComponent, ABC):

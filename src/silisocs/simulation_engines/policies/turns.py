@@ -17,7 +17,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
-from silisocs.runtime.types import ActionOutput, OutputType
+from silisocs.runtime.types import FINISH_TOKENS, ActionOutput, OutputType
 
 # One policy drive: yields observe_before_action per agent step, receives the
 # engine's AgentStepResult, and returns the policy's final action.
@@ -31,7 +31,7 @@ def _drive_policy(
     game_master: Any,
     agent: Any,
     action_spec: Any,
-    verbose: bool,
+    verbose: bool = False,
 ) -> Any:
     """Execute one policy drive synchronously via ``engine.run_agent_step``."""
     try:
@@ -56,7 +56,7 @@ async def _drive_policy_async(
     game_master: Any,
     agent: Any,
     action_spec: Any,
-    verbose: bool,
+    verbose: bool = False,
 ) -> Any:
     """Execute one policy drive on the event loop via ``engine.run_agent_step_async``."""
     try:
@@ -75,12 +75,6 @@ async def _drive_policy_async(
 
 
 ObserveBeforeAct = Literal["first", "always", "never"]
-
-_FINISH_ACTION_ALIASES = {
-    "FINISHED",
-    "FINISH",
-    "FINISH_ACTION_EPISODE",
-}
 
 
 def _normalize_observe_before_act(value: str) -> ObserveBeforeAct:
@@ -132,29 +126,34 @@ def _count_structured_actions(raw_action: ActionOutput | str) -> int:
     return 1 if str(raw_action or "").strip() else 0
 
 
+def _names_finish(raw_action: ActionOutput | str, tokens: set[str]) -> bool:
+    """Whether the emitted action itself names one of ``tokens`` (upper-cased)."""
+    if any(name.strip().upper() in tokens for name in _extract_structured_action_names(raw_action)):
+        return True
+    return str(raw_action or "").strip().upper() in tokens
+
+
 def _is_finished_event(
     *, raw_action: ActionOutput | str, resolved_result: str, finished_signal: str
 ) -> bool:
+    """Whether this action ended the turn with the finish control action.
+
+    The resolve component's verdict (``ResolveReport.finished``) is authoritative.
+    The policy's configured ``finished_action_signal`` also ends the turn when the
+    agent emitted it, since resolve knows only the shipped finish tokens. A resolve
+    that reports nothing (``None`` — a custom resolve returning a plain string)
+    falls back to scanning the emitted action and the resolved text.
+    """
     signal = str(finished_signal or "").strip().upper() or "FINISHED"
-    aliases = set(_FINISH_ACTION_ALIASES)
-    aliases.add(signal)
-
-    for action_name in _extract_structured_action_names(raw_action):
-        if action_name.strip().upper() in aliases:
-            return True
-
-    raw_upper = str(raw_action or "").strip().upper()
-    if raw_upper in aliases:
+    finished = getattr(resolved_result, "finished", None)
+    if finished is not None:
+        return bool(finished) or _names_finish(raw_action, {signal})
+    if _names_finish(raw_action, {*FINISH_TOKENS, signal}):
         return True
-
-    resolved_lines = [line.strip().upper() for line in str(resolved_result or "").splitlines()]
-    for line in resolved_lines:
-        if line.startswith("FINISHED ACTION EPISODE"):
-            return True
-        if line.startswith("FINISHED:"):
-            return True
-
-    return False
+    return any(
+        line.strip().upper().startswith(("FINISHED ACTION EPISODE", "FINISHED:"))
+        for line in str(resolved_result or "").splitlines()
+    )
 
 
 class _DrivenTurnPolicy:
@@ -184,7 +183,7 @@ class _DrivenTurnPolicy:
         game_master: Any,
         agent: Any,
         action_spec: Any,
-        verbose: bool,
+        verbose: bool = False,
     ) -> str:
         return _drive_policy(
             self._drive(),
@@ -202,7 +201,7 @@ class _DrivenTurnPolicy:
         game_master: Any,
         agent: Any,
         action_spec: Any,
-        verbose: bool,
+        verbose: bool = False,
     ) -> str:
         return await _drive_policy_async(
             self._drive(),

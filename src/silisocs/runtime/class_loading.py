@@ -15,6 +15,7 @@ It is a leaf: it imports only the standard library and the bottom-layer
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import typing
@@ -129,6 +130,34 @@ def supported_kwargs(target: Any) -> set[str] | None:
         for name, param in params.items()
         if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
+
+
+@functools.lru_cache(maxsize=512)
+def _declared_kwargs(function: Any) -> frozenset[str] | None:
+    supported = supported_kwargs(function)
+    return None if supported is None else frozenset(supported)
+
+
+def drop_undeclared_optional(
+    target: Any, kwargs: Mapping[str, Any], optional: Collection[str]
+) -> dict[str, Any]:
+    """``kwargs`` minus the ``optional`` names ``target`` does not declare.
+
+    For framework-supplied arguments a contract lists but an implementation may
+    omit (e.g. ``verbose`` on a custom ``TurnPolicy.run``): they are passed only
+    where declared, so the omission never fails the call. Every other key is kept,
+    so a genuinely missing parameter still fails loudly. The signature lookup is
+    cached per underlying function (bound methods of one class share it).
+    """
+    function = getattr(target, "__func__", target)
+    try:
+        declared = _declared_kwargs(function)
+    except TypeError:  # unhashable callable: introspect uncached
+        supported = supported_kwargs(function)
+        declared = None if supported is None else frozenset(supported)
+    if declared is None:
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key not in optional or key in declared}
 
 
 def describe_target(target: Any) -> str:
@@ -293,6 +322,7 @@ def build_slot(
     default: str | None = None,
     aliases: Mapping[str, str] | None = None,
     runtime_kwargs: Mapping[str, Any] | None = None,
+    args: Sequence[Any] = (),
 ) -> Any:
     """Resolve and instantiate a ``{built_in | class_path, params}`` slot.
 
@@ -303,6 +333,8 @@ def build_slot(
     with a runtime kwarg is refused rather than silently shadowing it. A class may
     declare ``retired_params: ClassVar[Mapping[str, str]]`` (removed param -> migration
     hint); configuring one fails with that hint instead of the generic error.
+    ``args`` are positional arguments the slot's contract fixes (e.g. a controller's
+    gate), passed before any keyword.
     """
     cls = slot_class(
         slot,
@@ -325,5 +357,9 @@ def build_slot(
             f"{params_path} {clashes} are supplied by the runtime and cannot be configured."
         )
     return instantiate_with_supported_kwargs(
-        cls, {**injected, **params}, strict_keys=params.keys(), config_path=params_path
+        cls,
+        {**injected, **params},
+        args=args,
+        strict_keys=params.keys(),
+        config_path=params_path,
     )

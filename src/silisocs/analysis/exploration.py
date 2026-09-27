@@ -321,10 +321,15 @@ def _recorded_streams(artifact: RunArtifact) -> tuple[str, ...]:
 
 
 def _viewer_backends(artifact: RunArtifact) -> tuple[str, ...]:
-    found = [
-        gm.backend_type
+    """Viewer route keys: the backend type, or the GM name when several GMs share it."""
+    viewable = [
+        gm
         for gm in artifact.game_masters
         if gm.backend_type and gm.visualizer is not None and gm.database and gm.database.is_file()
+    ]
+    counts = Counter(gm.backend_type for gm in viewable)
+    found = [
+        gm.name if counts[gm.backend_type] > 1 and gm.name else gm.backend_type for gm in viewable
     ]
     return tuple(dict.fromkeys(found))
 

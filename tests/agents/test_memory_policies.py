@@ -224,7 +224,7 @@ def test_build_memory_policy_selects_built_ins() -> None:
 def test_build_memory_policy_rejects_bad_config() -> None:
     with pytest.raises(ValueError, match="Unknown sim.memory.built_in"):
         build_memory_policy({"built_in": "bogus"})
-    with pytest.raises(ValueError, match="must subclass MemoryPolicy"):
+    with pytest.raises(TypeError, match="must subclass MemoryPolicy"):
         build_memory_policy({"class_path": "builtins.dict"})
 
 

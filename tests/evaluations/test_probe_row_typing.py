@@ -43,6 +43,7 @@ from silisocs.evaluations.probes.types import (
 )
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS
+from tests.evaluations._runs import index_run
 
 
 class YesNoPoll(BinaryProbe):
@@ -150,7 +151,7 @@ def test_stamped_rows_are_scored_without_reading_the_run_config(tmp_path: Path) 
     )
     choice = ChoiceProbe({"choices": ["A", "B"]})
     events = [_row("pick", "A", **_stamped(choice)), _row("score", "7", analysis_kind="numeric")]
-    payload = build_probe_metrics_with_context(events, tmp_path)
+    payload = build_probe_metrics_with_context(events, index_run(tmp_path))
     assert payload["aggregated"]["probe_pick_share_a"] == 1.0
     assert payload["aggregated"]["probe_pick_share_b"] == 0.0  # vocabulary from the row
     assert payload["aggregated"]["probe_score_mean"] == 7.0
@@ -164,7 +165,7 @@ def test_unstamped_rows_of_older_runs_fall_back_to_the_config(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
-    payload = build_probe_metrics_with_context([_row("p", "Yes")], tmp_path, "binary")
+    payload = build_probe_metrics_with_context([_row("p", "Yes")], index_run(tmp_path), "binary")
     assert payload["filtered_probe_events"] == 1
     assert payload["per_type"]["YesNoPoll"]["answer_Yes"] == 1
 
@@ -179,7 +180,9 @@ def test_carry_forward_keeps_the_typing_fields() -> None:
 
 def test_a_row_with_an_unknown_analysis_kind_fails_loudly(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="analysis_kind 'vibes'"):
-        build_probe_metrics_with_context([_row("p", "x", analysis_kind="vibes")], tmp_path)
+        build_probe_metrics_with_context(
+            [_row("p", "x", analysis_kind="vibes")], index_run(tmp_path)
+        )
 
 
 # --- 3.5b: filters and handlers are per kind -----------------------------------
@@ -192,7 +195,7 @@ def test_probe_binary_keeps_custom_probes_that_declare_binary(tmp_path: Path) ->
         _row("rating", "4", analysis_kind="numeric"),
     ]
     payload = build_probe_metrics_with_context(
-        events, tmp_path, PROBE_FILTER_BY_MODE["probe_binary"]
+        events, index_run(tmp_path), PROBE_FILTER_BY_MODE["probe_binary"]
     )
     assert payload["filtered_probe_events"] == 2
     assert payload["filtered_out_probe_events"] == 1
@@ -219,7 +222,7 @@ def test_modes_presets_and_plotters_are_generated_from_the_kinds() -> None:
 
 def test_an_unknown_kind_filter_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Unknown probe analysis kind"):
-        build_probe_metrics_with_context([], tmp_path, "BinaryProbe")
+        build_probe_metrics_with_context([], index_run(tmp_path), "BinaryProbe")
 
 
 # --- 4.10: one config reader, build_probe, class_path, qualified registry ------
@@ -289,11 +292,9 @@ def _run_with_probes(run_dir: Path, rows: list[dict[str, Any]], hold: bool) -> P
     (run_dir / "probe_events.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
-    manifest = {"status": "success", "artifacts": {"probe_events": ["probe_events.jsonl"]}}
-    (run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     config = {"eval": {"probes": {"deployment": {"hold_last_response": hold}}}}
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    return run_dir
+    return index_run(run_dir)
 
 
 @pytest.mark.parametrize(("hold", "episode_two_mean"), [(True, 7.0), (False, 5.0)])
@@ -319,7 +320,7 @@ def test_unconfigured_unstamped_rows_keep_the_inferred_class_names(tmp_path: Pat
     (the pre-stamping output), while probe_type_by_label still says "inferred".
     """
     rows = [_row("mystery", "yes"), _row("mystery", "7", episode=2), _row("blank", None)]
-    payload = build_probe_metrics_with_context(rows, tmp_path, None)
+    payload = build_probe_metrics_with_context(rows, index_run(tmp_path), None)
     assert set(payload["per_type"]) == {"BinaryProbe", "NumericRatingProbe", "Unknown"}
     assert payload["probe_type_by_label"] == {"blank": "inferred", "mystery": "inferred"}
 
@@ -390,7 +391,7 @@ def test_unstamped_rows_import_their_class_path_to_find_the_kind(
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     _class_path_config(tmp_path, f"{module}.FreshPoll")
-    payload = build_probe_metrics_with_context([_row("p", "Yes")], tmp_path, "binary")
+    payload = build_probe_metrics_with_context([_row("p", "Yes")], index_run(tmp_path), "binary")
     assert payload["filtered_probe_events"] == 1
     assert payload["per_type"]["FreshPoll"]["answer_Yes"] == 1  # not the inferred BinaryProbe
     assert payload["probe_type_by_label"] == {"p": "FreshPoll"}
@@ -399,4 +400,4 @@ def test_unstamped_rows_import_their_class_path_to_find_the_kind(
 def test_an_unimportable_class_path_fails_loudly_when_scoring(tmp_path: Path) -> None:
     _class_path_config(tmp_path, "_no_such_probe_module_anywhere.Poll")
     with pytest.raises(ImportError, match="probe class_path"):
-        build_probe_metrics_with_context([_row("p", "Yes")], tmp_path, None)
+        build_probe_metrics_with_context([_row("p", "Yes")], index_run(tmp_path), None)

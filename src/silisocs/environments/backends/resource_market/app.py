@@ -194,8 +194,16 @@ class ResourceMarketApp(BackendApp):
         self._events = [str(event) for event in state.get("events", [])]
         self._next_listing_id = int(state.get("next_listing_id", 1))
 
-    def observe(self, actor_name: str, **kwargs: Any) -> str:
-        limit = int(kwargs.get("limit", self.recent_event_limit) or self.recent_event_limit)
+    def observe(
+        self,
+        actor_name: str,
+        *,
+        step: int | None = None,
+        flow_tag: str = "default",
+        limit: int | None = None,
+    ) -> str:
+        del step, flow_tag
+        limit = int(limit or self.recent_event_limit)
         inventory = self._inventory.get(actor_name, {})
         inventory_text = ", ".join(
             f"{resource}: {quantity}" for resource, quantity in sorted(inventory.items())

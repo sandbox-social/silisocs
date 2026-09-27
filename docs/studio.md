@@ -140,36 +140,88 @@ continues to resolve.
 
 ### Optional platform visualizer
 
-A backend can publish a read-only platform viewer without a Studio code change:
+A backend can publish a read-only platform viewer without a Studio code change.
+Declare it on the backend class and write one factory with the public helpers in
+`silisocs.environments.backends.viewer`:
 
 ```python
-from silisocs.environments.backends.base import VisualizerSpec
-from silisocs.environments.backends.social.app import SocialBackendApp
+# my_world/app.py
+from silisocs.environments.backends.base import BackendApp, VisualizerSpec
 
 
-class MyWorld(SocialBackendApp):
+class MyWorld(BackendApp):
     visualizer = VisualizerSpec(
-        env_var="MY_WORLD_DB",
-        module="my_world.viewer",
-        default_port=8100,
-        port_env="MY_WORLD_PORT",
-        # An ASGI app factory: Studio mounts it in-process.
-        app_factory="my_world.viewer:create_viewer_app",
+        app_factory="my_world.viewer:create_viewer_app",  # Studio mounts it in-process
+        env_var="MY_WORLD_DB",  # optional: the standalone server's database variable
+        default_port=8100,  # optional: its port (override with SILISOCS_VIEWER_PORT)
     )
 ```
 
-`app_factory` names `module:function`, where the function takes a database path
-and returns an ASGI app. Studio mounts it inside its own process under
-`/viewers/`, so the Platform tab opens immediately: no
-subprocess, no port to allocate, no waiting for a second copy of the web stack to
-import. Its pages must address their own assets **relatively** (`assets/x.css`,
-`fetch('api/...')`) so they resolve both standalone and under the mount prefix.
+```python
+# my_world/viewer.py
+from pathlib import Path
 
-`module` remains the standalone `python -m` server, and Studio falls back to
-launching it as a subprocess for a viewer that is not an ASGI app; the page then
-polls `/api/viewers/<run id>/<backend>/status`, which reports `starting` until
-the port actually accepts connections and `failed` (with the exit code) if the
-process dies.
+from fastapi import FastAPI
+
+from silisocs.environments.backends.viewer import ViewerSource, build_viewer_app, run_standalone
+
+
+def create_viewer_app(source: ViewerSource) -> FastAPI:
+    store = MyStore(source.require_database(), read_only=True)
+
+    def routes(app: FastAPI) -> None:
+        @app.get("/api/stats")
+        def stats():  # plain `def`: blocking reads run off Studio's event loop
+            return store.stats()
+
+    return build_viewer_app(
+        title="My world",
+        template_dir=Path(__file__).parent / "templates",  # holds index.html
+        register_routes=routes,
+        on_close=store.close,
+    )
+
+
+if __name__ == "__main__":  # MY_WORLD_DB=run/my_world.db python -m my_world.viewer
+    from my_world.app import MyWorld
+
+    run_standalone(MyWorld.visualizer)
+```
+
+The factory receives a `ViewerSource`: the run directory, the game master's name
+and backend type, and its recorded database (checked to lie inside the run), so
+one viewer instance shows one game master. Studio mounts the app inside its own
+process under `/viewers/`, so the Platform tab opens immediately: no subprocess,
+no port to allocate, no waiting for a second copy of the web stack to import.
+`build_viewer_app` serves `index.html` at `/` plus the shared
+`assets/design.css`, `assets/viewer.js`, and `assets/manrope.woff2`. The page must
+address them — and its own API (`fetch('api/...')`) — **relatively**, so it
+resolves both standalone and under the mount prefix. `viewer.js` provides the
+theme bootstrap, the `esc`/`escAttr`/`timeSince`/`viewerIcon` helpers,
+`wireActions` click delegation, and the view stack: `showView(name)` activates
+`#view-stack > #view-<name>`, `goBack()` returns to the previous pane (or home,
+running the reload registered with `setViewHome(fn)`), and `activateNav(el)`
+highlights a sidebar `.nav-item`.
+
+A backend with **no database** (an in-memory backend that snapshots its state)
+declares `VisualizerSpec(app_factory=..., requires_database=False)` and renders
+from `source.run_dir` instead: its checkpoints or event logs, read through
+`silisocs.evaluations.run_artifact.load_run(source.run_dir)`. `source.database`
+is then `None`; a viewer that does need one calls `source.require_database()`,
+which fails with the reason.
+
+`run_standalone(spec)` serves the same factory without Studio: it opens the
+database named by `spec.env_var` (the run directory and game master come from
+the run manifest beside it; a `requires_database=False` viewer reads
+`SILISOCS_VIEWER_RUN_DIR`, plus `SILISOCS_VIEWER_GAME_MASTER` when the run has
+several game masters) and listens on `spec.port_env` (default
+`SILISOCS_VIEWER_PORT`), else `spec.default_port`, bound to loopback unless
+`SILISOCS_VIEWER_HOST` says otherwise. `VisualizerSpec.module` names a
+`python -m` server; Studio launches it as a subprocess only for a viewer that
+declares no `app_factory`, and the page then polls
+`/api/viewers/<run id>/<backend or game master>/status`, which reports `starting` until the port
+actually accepts connections and `failed` (with the exit code) if the process
+dies.
 
 The visualizer is always read from a backend **class** the operator installed —
 a built-in type, or a class discovered in a connected project repository (see
@@ -457,7 +509,10 @@ the server answers as soon as it binds. The warm-up first imports installed
 `silisocs.plugins` entry points (`silisocs.runtime.plugins.load_plugins`), so the
 panels, event semantics, providers and evaluator presets a plugin registers
 appear in Studio exactly as they do in a run; a broken plugin warns and is
-skipped. While the warm-up is in flight, browser
+skipped. Known limitation: API requests are not held during warm-up, so one that
+arrives before the plugins finish importing (the first second or so after
+startup) may not yet see a plugin's registrations; reload once `/api/ready`
+reports ready. While the warm-up is in flight, browser
 navigations (`GET` requests that accept `text/html`, outside `/api`) get a
 self-contained warming screen that shows the current phase, polls `/api/ready`,
 and reloads when it turns ready. Everything else is served normally: API

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.backends.twitter_like.visualizer.server import create_viewer_app
+from silisocs.environments.backends.viewer import ViewerSource
 from silisocs.studio import viewers as viewers_module
 from silisocs.studio.app import create_app
 from tests.studio._client import studio_client
@@ -30,6 +31,10 @@ def _seed_twitter_db(path, usernames):
     finally:
         platform.shutdown()
     return path
+
+
+def _source(database):
+    return ViewerSource(run_dir=database.parent, backend_type="twitter_like", database=database)
 
 
 def _make_run(root, name="demo/run-1", usernames=("alice",)):
@@ -56,8 +61,8 @@ def _make_run(root, name="demo/run-1", usernames=("alice",)):
 
 def test_viewer_factory_isolates_apps_per_database(tmp_path):
     """Each app reads only the database it was built for."""
-    first = create_viewer_app(_seed_twitter_db(tmp_path / "a.db", ["alice", "bob"]))
-    second = create_viewer_app(_seed_twitter_db(tmp_path / "b.db", ["carol"]))
+    first = create_viewer_app(_source(_seed_twitter_db(tmp_path / "a.db", ["alice", "bob"])))
+    second = create_viewer_app(_source(_seed_twitter_db(tmp_path / "b.db", ["carol"])))
 
     with TestClient(first) as client:
         assert client.get("/api/stats").json()["user_count"] == 2
@@ -71,7 +76,7 @@ def test_viewer_factory_lifespan_closes_the_database(tmp_path, monkeypatch):
     closed = []
     monkeypatch.setattr(TwitterLikePlatform, "shutdown", lambda self: closed.append(True))
 
-    with TestClient(create_viewer_app(db)) as client:
+    with TestClient(create_viewer_app(_source(db))) as client:
         client.get("/api/stats")
     # The standalone server relies on lifespan to release the connection.
     assert closed == [True]
@@ -139,7 +144,7 @@ def test_an_unknown_capability_does_no_work_at_all(tmp_path, monkeypatch):
         raise AssertionError("resolved a viewer for an unminted capability")
 
     monkeypatch.setattr(viewers_module, "run_viewers", forbidden)
-    monkeypatch.setattr(viewers_module, "viewer_app_factory", forbidden)
+    monkeypatch.setattr(viewers_module, "load_viewer_factory", forbidden)
     anonymous = TestClient(_app(tmp_path), base_url="http://127.0.0.1")
 
     for path in ("/viewers/deadbeef/demo/run-1/twitter_like/", "/viewers/x/", "/viewers/"):
@@ -165,19 +170,19 @@ def test_starting_a_viewer_404s_for_unknown_run_or_backend(tmp_path):
 def test_studio_builds_each_viewer_once_and_closes_it_on_shutdown(tmp_path, monkeypatch):
     _make_run(tmp_path)
     built = []
-    resolve_factory = viewers_module.viewer_app_factory  # before patching the name
+    resolve_factory = viewers_module.load_viewer_factory  # before patching the name
 
     def counting_factory(spec):
         factory = resolve_factory(spec)
         assert factory is not None
 
-        def build(db_path):
-            built.append(db_path)
-            return factory(db_path)
+        def build(source):
+            built.append(source)
+            return factory(source)
 
         return build
 
-    monkeypatch.setattr(viewers_module, "viewer_app_factory", counting_factory)
+    monkeypatch.setattr(viewers_module, "load_viewer_factory", counting_factory)
     app = _app(tmp_path)
     closed = []
     with studio_client(app) as c:
@@ -270,3 +275,92 @@ def test_viewer_status_reports_an_exited_process(tmp_path):
         status = c.get("/api/viewers/demo/run-1/twitter_like/status").json()
     assert status["state"] == "failed"
     assert "code 1" in status["detail"]
+
+
+def _two_gm_run(root):
+    run = root / "demo" / "run-3"
+    for gm, users in (("north", ["ann"]), ("south", ["sam", "sue"])):
+        (run / gm).mkdir(parents=True)
+        _seed_twitter_db(run / gm / "twitter_like.db", users)
+    (run / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "scenario": "demo",
+                "game_masters": [
+                    {
+                        "name": gm,
+                        "backend_type": "twitter_like",
+                        "database": f"{gm}/twitter_like.db",
+                    }
+                    for gm in ("north", "south")
+                ],
+            }
+        )
+    )
+    return run
+
+
+def test_two_game_masters_of_one_backend_type_are_each_reachable(tmp_path):
+    """Viewers are keyed by GM name when a backend type is shared (not the type)."""
+    from silisocs.studio.viewers import find_viewer, run_viewers, viewer_keys
+
+    run = _two_gm_run(tmp_path)
+    viewers = run_viewers(run)
+    assert viewer_keys(viewers) == ["north", "south"]
+    assert find_viewer(viewers, "twitter_like") is None  # ambiguous, never a guess
+    with studio_client(_app(tmp_path)) as c:
+        south = c.get(_mount(c, "demo/run-3", "south") + "api/stats").json()
+        north = c.get(_mount(c, "demo/run-3", "north") + "api/stats").json()
+        assert c.post("/api/viewers/demo/run-3/twitter_like").status_code == 404
+    assert (north["user_count"], south["user_count"]) == (1, 2)
+
+
+def test_a_declared_viewer_factory_that_cannot_load_is_a_500_not_a_fallback(tmp_path, monkeypatch):
+    from silisocs.environments.backends.base import VisualizerSpec
+    from silisocs.environments.backends.viewer_source import (
+        ViewerFactoryError,
+        load_viewer_factory,
+    )
+
+    assert load_viewer_factory(VisualizerSpec(module="x")) is None  # none declared: quiet
+    for bad in ("no_colon", "silisocs_nope_module:create", "json:nope", "json:__name__"):
+        with pytest.raises(ViewerFactoryError, match=bad.split(":")[0]):
+            load_viewer_factory(VisualizerSpec(app_factory=bad))
+
+    (tmp_path / "broken_world.py").write_text(
+        "from silisocs.environments.backends.base import BackendApp, VisualizerSpec\n"
+        "class World(BackendApp):\n"
+        "    visualizer = VisualizerSpec(\n"
+        "        'BROKEN_DB', 'broken.viewer', 9098, app_factory='broken_viewer_mod:create'\n"
+        "    )\n"
+        "    def name(self): return 'world'\n"
+        "    def description(self): return 'world'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    run = tmp_path / "demo" / "run-4"
+    run.mkdir(parents=True)
+    (run / "state.sqlite").write_bytes(b"")
+    (run / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "scenario": "demo",
+                "game_masters": [
+                    {
+                        "name": "world",
+                        "backend_type": "broken_world",
+                        "backend_class_path": "broken_world.World",
+                        "database": "state.sqlite",
+                    }
+                ],
+            }
+        )
+    )
+    app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
+    with studio_client(app) as c:
+        response = c.post("/api/viewers/demo/run-4/broken_world")
+    assert response.status_code == 500
+    assert "broken_viewer_mod:create" in response.text
+    assert [job for job in app.state.studio.jobs.store.list() if job.kind == "viewer"] == []

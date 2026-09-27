@@ -118,7 +118,6 @@ class RedditLikeApp(PlatformBackedSocialApp):
     )
     app_description: str = "RedditLikeApp"
     db_path: str = "reddit_like.db"
-    _platform: RedditLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
     _default_subreddit: str = dataclasses.field(default="general", init=False)
 
     # ------------------------------------------------------------------ #

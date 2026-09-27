@@ -52,6 +52,11 @@ class RuntimeObjects:
         return sorted(self.game_masters, key=lambda gm: (_gm_sequence(gm), gm.name))
 
 
+# Keys construction adds to every game master's params for its own bookkeeping
+# (error-message paths); a custom GM class need not declare them.
+_GM_FRAMEWORK_KWARGS = frozenset({"components_path"})
+
+
 def _constructor_params(spec: RuntimeSpec) -> dict[str, Any]:
     """Spec params minus the framework directives ``model`` and ``lenient_params``.
 
@@ -190,9 +195,12 @@ def add_game_master(
             builder_cls=cls, spec=spec, model=model, agents=runtime.agents
         )
     else:
+        gm_kwargs = {"model": model, "agents": runtime.agents, **_constructor_params(spec)}
         built = instantiate_with_supported_kwargs(
             cls,
-            {"model": model, "agents": runtime.agents, **_constructor_params(spec)},
+            gm_kwargs,
+            # Framework-supplied: a GM that does not declare it simply does not get it.
+            strict_keys=set(gm_kwargs) - _GM_FRAMEWORK_KWARGS,
             config_path=f"env.gm params for game master '{name}'",
         )
         missing = [method for method in _GM_METHODS if not callable(getattr(built, method, None))]

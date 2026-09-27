@@ -36,7 +36,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from silisocs.environments.backends.social.app import backend_post_call
 from silisocs.environments.gm.components.base import HOT_SWAPPABLE_ROLES
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class
+from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.policies.factory import (
@@ -45,7 +45,6 @@ from silisocs.simulation_engines.policies.factory import (
     build_turn_policy,
 )
 from silisocs.simulation_engines.policies.participation import ParticipationPolicy
-from silisocs.simulation_engines.policies.routers import BranchSpec
 from silisocs.simulation_engines.runtime_base import set_gm_episode_index
 
 logger = logging.getLogger(__name__)
@@ -100,6 +99,9 @@ class InterventionContext:
     agents: Sequence[Any]
     sim_roles: Mapping[str, str]
     step: int
+    # Config path of the action being applied (``interventions[i].actions[j]``), so a
+    # handler's build errors name the intervention that caused them.
+    config_path: str = "interventions"
 
     def stamp_episode(self, game_master: Any) -> None:
         """Stamp this intervention's step on the GM backend's event loggers.
@@ -203,35 +205,27 @@ def _require_name_list(action: Mapping[str, Any], key: str, kind: str) -> None:
         raise ValueError(f"{kind} requires a non-empty '{key}' list of agent names.")
 
 
-def _gm_components(gm: Any) -> list[Any]:
-    """Deduplicated component instances registered on a game master."""
-    registry = getattr(gm, "components", {}) or {}
-    seen: dict[int, Any] = {}
-    for component in registry.values():
-        seen.setdefault(id(component), component)
-    return list(seen.values())
+def _apply_component_params(gm: Any, params: Mapping[str, Any], *, kind: str) -> set[str]:
+    """Retune ``gm``'s components through its ``set_component_params`` seam."""
+    set_component_params = getattr(gm, "set_component_params", None)
+    if not callable(set_component_params):
+        raise ValueError(
+            f"{kind}: game master '{getattr(gm, 'name', '')}' does not support runtime "
+            "component retuning (no set_component_params method)."
+        )
+    return set(set_component_params(dict(params)))
 
 
-def _apply_component_params(gm: Any, params: Mapping[str, Any]) -> set[str]:
-    """Dispatch runtime parameters across a GM's components; return applied names.
-
-    The contract is ``component.set_params(params) -> applied names`` —
-    ``BaseComponent`` implements it over the component's declared
-    ``runtime_tunable`` set. A plain (non-``BaseComponent``) component
-    participates by exposing ``set_<name>`` setters directly.
-    """
-    applied: set[str] = set()
-    for component in _gm_components(gm):
-        set_params = getattr(component, "set_params", None)
-        if callable(set_params):
-            applied.update(set_params(params))
-            continue
-        for name, value in params.items():
-            setter = getattr(component, f"set_{name}", None)
-            if callable(setter):
-                setter(value)
-                applied.add(name)
-    return applied
+def _step_strategy_setter(ctx: InterventionContext, name: str, *, kind: str, needs: str) -> Any:
+    """The active step strategy's ``name`` setter, or a clear error naming what is needed."""
+    strategy = getattr(ctx.engine, "step_strategy", None)
+    setter = getattr(strategy, name, None)
+    if not callable(setter):
+        raise ValueError(
+            f"{kind}: the active step strategy '{getattr(strategy, 'name', '?')}' has no "
+            f"{name}() ({needs}); a custom step strategy opts in by defining it."
+        )
+    return setter
 
 
 def _ensure_ban_wrapper(engine: Any) -> BanFilterParticipation:
@@ -340,12 +334,12 @@ class _SetComponentParams(InterventionHandler):
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
         gm = _resolve_gm(action, ctx)
         params = dict(action["params"])
-        missing = sorted(set(params) - _apply_component_params(gm, params))
+        missing = sorted(set(params) - _apply_component_params(gm, params, kind=self.kind))
         if missing:
             raise ValueError(
                 f"set_component_params: no component of game master "
                 f"'{getattr(gm, 'name', '')}' accepts parameter(s) {missing}; components "
-                "declare mid-run tunables via 'runtime_tunable' (or a set_<name> setter)."
+                "declare mid-run tunables via 'runtime_tunable'."
             )
 
 
@@ -370,7 +364,7 @@ class _SetRecsys(InterventionHandler):
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
         gm = _resolve_gm(action, ctx)
         recsys_type = str(action["recsys_type"]).strip()
-        if not _apply_component_params(gm, {"recsys_type": recsys_type}):
+        if not _apply_component_params(gm, {"recsys_type": recsys_type}, kind=self.kind):
             raise ValueError(
                 f"set_recsys: game master '{getattr(gm, 'name', '')}' has no recsys-aware "
                 "components (none accepts a 'recsys_type' runtime parameter)."
@@ -410,18 +404,16 @@ class _SetTurnPolicy(InterventionHandler):
         _validate_flow_target(action, flow_names)
 
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
-        policy = build_turn_policy(dict(action["slot"]))
+        policy = build_turn_policy(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
         flow = action.get("flow")
         if flow is not None:
-            strategy = getattr(ctx.engine, "step_strategy", None)
-            policies = getattr(strategy, "flow_turn_policies", None)
-            if policies is None:
-                raise ValueError(
-                    "set_turn_policy 'flow' scope needs a flow-aware step strategy "
-                    "(sim.engine.step.built_in of flow/multi_gm*); the active strategy "
-                    f"'{getattr(strategy, 'name', '?')}' has no per-flow turn policies."
-                )
-            policies[str(flow).strip()] = policy
+            set_flow_turn_policy = _step_strategy_setter(
+                ctx,
+                "set_flow_turn_policy",
+                kind=self.kind,
+                needs="'flow' scope needs a flow-aware step strategy: flow or multi_gm*",
+            )
+            set_flow_turn_policy(str(flow).strip(), policy)
         elif action.get("gm") is not None:
             ctx.engine.gm_turn_policies[str(_resolve_gm(action, ctx).name)] = policy
         else:
@@ -462,22 +454,11 @@ class _SetRouter(InterventionHandler):
         _validate_flow_target(action, flow_names)
 
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
-        flow = str(action["flow"]).strip()
-        strategy = getattr(ctx.engine, "step_strategy", None)
-        chains = getattr(strategy, "flow_chains", None)
-        if not isinstance(chains, Mapping) or flow not in chains:
-            raise ValueError(
-                f"set_router: no branch chain for flow '{flow}' on the active step strategy "
-                f"'{getattr(strategy, 'name', '?')}' (branches need a multi_gm* strategy)."
-            )
-        chain = chains[flow]  # the resolved chain: a mutable list built by build_engine
-        branch_index = next(
-            (i for i, entry in enumerate(chain) if isinstance(entry, BranchSpec)), None
+        set_branch_router = _step_strategy_setter(
+            ctx, "set_branch_router", kind=self.kind, needs="branches need a multi_gm* strategy"
         )
-        if branch_index is None:
-            raise ValueError(f"set_router: flow '{flow}' has no branch node to re-point.")
-        router = build_router(dict(action["slot"]))
-        chain[branch_index] = replace(chain[branch_index], router=router)
+        router = build_router(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
+        set_branch_router(str(action["flow"]).strip(), router)
 
 
 class _SwapComponent(InterventionHandler):
@@ -689,15 +670,13 @@ def _resolve_handler(
         class_path = str(action.get("class_path") or "").strip()
         if not class_path:
             raise ValueError(f"{where}: intervention kind 'custom' requires a 'class_path'.")
-        cls = load_class(class_path)
-        if not (isinstance(cls, type) and issubclass(cls, InterventionHandler)):
-            raise ValueError(
-                f"custom intervention '{class_path}' must subclass InterventionHandler."
-            )
         return cast(
             InterventionHandler,
-            instantiate_with_supported_kwargs(
-                cls, dict(action.get("params") or {}), config_path=f"{where}.params"
+            build_slot(
+                {"class_path": class_path, "params": action.get("params")},
+                built_ins={},
+                base=InterventionHandler,
+                config_path=where,
             ),
         )
     if kind not in _BUILTIN_HANDLERS:
@@ -718,6 +697,7 @@ def _resolve_handler(
 class _Action:
     handler: InterventionHandler
     config: Mapping[str, Any]
+    where: str = "interventions"
 
 
 @dataclass(frozen=True)
@@ -758,7 +738,7 @@ def _parse_action(raw: Any, *, where: str) -> _Action:
         )
     allowed = common | handler.allowed_keys | {*handler.agent_keys, *handler.account_keys}
     _reject_unknown_keys(raw, allowed, what=f"intervention kind {kind!r}", where=where)
-    return _Action(handler=handler, config=dict(raw))
+    return _Action(handler=handler, config=dict(raw), where=where)
 
 
 def _parse_interventions(raw: Any) -> list[_Intervention]:
@@ -954,7 +934,7 @@ class InterventionSchedule:
             for action in intervention.actions:
                 if persistent_only and not action.handler.persistent:
                     continue
-                action.handler.apply(action.config, ctx)
+                action.handler.apply(action.config, replace(ctx, config_path=action.where))
                 self._record(step=intervention.at_step, kind=action.handler.kind, replayed=replayed)
 
     def _record(self, *, step: int, kind: str, replayed: bool) -> None:

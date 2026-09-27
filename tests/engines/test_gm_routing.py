@@ -97,6 +97,17 @@ def test_build_router_function_with_params_binds_them() -> None:
     assert out == {"Alice": "rd"}  # bound kwarg honored
 
 
+def test_build_router_function_params_are_strict() -> None:
+    """A typo'd param fails at build (like every slot), not at the first route call."""
+    from silisocs.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="favourite"):
+        build_router({"class_path": f"{__name__}._favorite_router", "params": {"favourite": "rd"}})
+    # The route(agents, gms, ctx) arguments belong to the engine, whatever their names.
+    with pytest.raises(ConfigurationError, match="gms"):
+        build_router({"class_path": f"{__name__}._favorite_router", "params": {"gms": {}}})
+
+
 # ------------------------------------------------------------------- config parsing
 
 

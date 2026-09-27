@@ -37,7 +37,7 @@ from silisocs.agents.harness.runtime import (
 )
 from silisocs.agents.memory import build_memory_policy
 from silisocs.evaluations.probes.deployment import DefaultProbeRunner
-from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
+from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, RunStatus
 from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.agents import build_agent_initializer
 from silisocs.initialization.context import InitializationContext
@@ -465,7 +465,7 @@ class _RunRecord:
         with open(self.run_stats_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
-    def write_manifest(self, status: str, error: str = "") -> Path | None:
+    def write_manifest(self, status: RunStatus, error: str = "") -> Path | None:
         snapshot = self.metrics.to_dict()
         return write_run_manifest(
             output_dir=self.output_dir,
@@ -484,25 +484,25 @@ class _RunRecord:
         try:
             yield
         except KeyboardInterrupt:
-            self._finish("interrupted", "interrupted")
+            self._finish(RunStatus.INTERRUPTED, "interrupted")
             raise
         except BaseException as exc:
             self.logger.exception("Simulation execution failed before completion marker.")
-            self._finish("failed", str(exc) or type(exc).__name__)
+            self._finish(RunStatus.FAILED, str(exc) or type(exc).__name__)
             raise
-        self._finish("success")
+        self._finish(RunStatus.SUCCESS)
 
-    def _finish(self, status: str, error: str = "") -> None:
+    def _finish(self, status: RunStatus, error: str = "") -> None:
         with _sigterm_deferred():
             self._write_final_record(status, error)
 
-    def _write_final_record(self, status: str, error: str) -> None:
+    def _write_final_record(self, status: RunStatus, error: str) -> None:
         self.metrics.mark_sim_end()
         _record_llm_usage_summary(self.cfg, models=self.models, metrics=self.metrics)
         self.metrics.write_json(self.output_dir)
 
         completion_line = (
-            f"Simulation complete: status={status} episodes={self.cfg.num_steps} "
+            f"Simulation complete: status={status.value} episodes={self.cfg.num_steps} "
             f"output_dir={self.output_dir}" + (f" error={error}" if error else "")
         )
         self.logger.info(completion_line)
@@ -512,7 +512,7 @@ class _RunRecord:
             f.write(completion_line + "\n")
 
         if self.run_events is not None:
-            self.run_events.emit("status", status=status, error=error or None)
+            self.run_events.emit("status", status=status.value, error=error or None)
         # Self-describing run index (never raises; see manifest module docstring).
         manifest_path = self.write_manifest(status, error)
         if manifest_path is not None:
@@ -642,7 +642,7 @@ def _build_and_run(
     # A fresh (non-resumed) run truncates a previous run's stale feed.
     run.run_events = RunEventLog(output_dir, fresh_start=start_step <= 0)
     sim_engine.run_event_log = run.run_events
-    run.run_events.emit("status", status="running")
+    run.run_events.emit("status", status=RunStatus.RUNNING.value)
 
     t0 = time.time()
     with metrics.phase("engine_initialize"):
@@ -661,7 +661,7 @@ def _build_and_run(
     # instead of trusting this snapshot's artifact list — and the final
     # write at teardown overwrites it with the completed record.
     run.game_masters = runtime.objects.game_masters_by_sequence()
-    run.write_manifest("running")
+    run.write_manifest(RunStatus.RUNNING)
 
     _run_episode_loop(cfg, run, sim_engine, runtime.objects, start_step=start_step)
 

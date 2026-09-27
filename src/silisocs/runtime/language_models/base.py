@@ -1,12 +1,13 @@
 """Language-model contracts used by agents and runtime components."""
 
 import asyncio
+import contextlib
 import contextvars
 import os
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, TypeVar
 
@@ -426,6 +427,39 @@ class LanguageModel(ABC):
         """
         turn = self._turn_context
         return {attr: getattr(turn, attr) for attr in _TURN_FIELDS if hasattr(turn, attr)}
+
+
+@contextlib.contextmanager
+def model_turn_context(
+    agent: Any,
+    *,
+    phase: str,
+    episode_idx: int | None = None,
+    action_tag: str | None = None,
+) -> Iterator[None]:
+    """Stamp ``agent``'s model with one call's telemetry context, then clear it.
+
+    The one bracket around every framework-initiated model call (the engine's action
+    turn, a router's routing ask), so usage and retry telemetry attribute the call to
+    ``(agent, episode, phase, tag)``. A custom router or policy that calls
+    ``agent.act(...)`` itself wraps the call the same way::
+
+        with model_turn_context(agent, phase="routing", episode_idx=ctx.step):
+            answer = agent.act(spec)
+
+    Duck-typed: an agent without a ``model``, or a model without
+    ``set_runtime_context``/``clear_runtime_context``, is a no-op.
+    """
+    model = getattr(agent, "model", None)
+    set_ctx = getattr(model, "set_runtime_context", None)
+    clear_ctx = getattr(model, "clear_runtime_context", None)
+    if callable(set_ctx):
+        set_ctx(agent_name=agent.name, episode_idx=episode_idx, phase=phase, action_tag=action_tag)
+    try:
+        yield
+    finally:
+        if callable(clear_ctx):
+            clear_ctx()
 
 
 class NoLanguageModel(LanguageModel):

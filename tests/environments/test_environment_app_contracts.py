@@ -105,7 +105,7 @@ def test_app_observation_component_delegates_to_environment_observe() -> None:
         agent_names=("Alice",),
         backend=app,
         agent_flow_tags={"Alice": "market"},
-        observation_params={"limit": 4},
+        limit=4,
     )
 
     result = component.make_observation("Alice")

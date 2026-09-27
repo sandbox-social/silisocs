@@ -140,6 +140,9 @@ class TurnPolicy(Protocol):
     A policy that ends a turn on the agent's FINISHED control action MAY declare
     the class attribute ``uses_finish_action = True`` so FINISHED stays in the
     catalog of every GM it can drive; absent means False.
+
+    ``verbose`` is optional: the scheduler passes it only to a ``run`` /
+    ``run_async`` that declares it, so a custom policy may omit the parameter.
     """
 
     name: str
@@ -151,12 +154,15 @@ class TurnPolicy(Protocol):
         game_master: Any,
         agent: Any,
         action_spec: ActionSpec,
-        verbose: bool,
+        verbose: bool = False,
     ) -> str: ...
 
 
 class StepStrategy(Protocol):
-    """Strategy for one episode step."""
+    """Strategy for one episode step.
+
+    ``verbose`` is optional: the engine passes it only to a ``run`` that declares it.
+    """
 
     name: str
 
@@ -167,7 +173,7 @@ class StepStrategy(Protocol):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult: ...
 
 
@@ -260,10 +266,14 @@ class RuntimeEngineBase:
         game_master: Any,
         agent: Any,
         action_spec: ActionSpec,
-        verbose: bool,
+        verbose: bool = False,
         observe_before_action: bool = True,
     ) -> AgentStepResult:
-        """Run one observe/act/resolve agent step."""
+        """Run one observe/act/resolve agent step.
+
+        ``verbose`` is optional and ignored below the loop (kept so existing callers
+        that pass it keep working); a custom policy or strategy may omit it.
+        """
         raise NotImplementedError
 
     def run_step(
@@ -272,7 +282,7 @@ class RuntimeEngineBase:
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         """Run one episode step."""
         raise NotImplementedError

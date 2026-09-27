@@ -32,9 +32,9 @@ from silisocs.agents.harness.fake import FakeHarnessAdapter, FakeHarnessAgent
 from silisocs.agents.harness.types import HarnessTurnResult
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
-from silisocs.environments.gm.components.factory import build_action_prompt_component
 from silisocs.environments.gm.components.resolve import HARNESS_TURNS_COUNTER
 from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
 
@@ -64,15 +64,16 @@ class _CaptureLogger:
         self.rows.append(dict(row))
 
 
-class _Ctx:
-    """Lightweight GameMasterContext stand-in for factory builds."""
-
-    def __init__(self, backend: Any, agents: list[Any], flow_tags: dict[str, str]) -> None:
-        self.backend = backend
-        self.agents = agents
-        self.agent_names = [a.name for a in agents]
-        self.model = _NoModel()
-        self.agent_flow_tags = dict(flow_tags)
+def _gm(backend: Any, agents: list[Any], *, template: str = "") -> Any:
+    """A default-component game master over ``backend`` (the zero-config harness path)."""
+    return ComponentGameMaster(
+        name="g",
+        backend=backend,
+        backend_type=type(backend).__name__,
+        agents=agents,
+        components={"initialize": {"built_in": "none"}},
+        action_prompt_template=template,
+    )
 
 
 @pytest.fixture
@@ -212,21 +213,23 @@ def test_harness_agent_auto_post_fills_first_string_param(twitter: Any) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Self-describing resolve: ANY resolve records harness turns; native output is
-# handled normally by the same component (zero-config, no harness resolve built-in).
+# Self-describing output: the GAME MASTER records harness turns before any resolve
+# runs; native output is handled normally by the resolve component (zero-config, no
+# harness resolve built-in).
 # --------------------------------------------------------------------------- #
 
 
-def test_any_resolve_records_harness_turn(twitter: Any) -> None:
+def test_game_master_records_harness_turn(twitter: Any) -> None:
     twitter.harness_logger = _CaptureLogger()
-    resolver = ParsedActionResolveComponent(backend=twitter)  # the DEFAULT resolve
+    gm = _gm(twitter, [FakeHarnessAgent(_NoModel(), name="Alice")])  # DEFAULT resolve
     output = ActionOutput(
         output_type=OutputType.TEXT,
         text="did stuff",
         structured={HARNESS_TURN_KEY: {"final_text": "did stuff", "tool_calls": 2, "failures": 0}},
     )
-    resolved = resolver.resolve_action("Alice", output)
+    resolved = gm.resolve_action("Alice", output)
     assert "FINISHED" in resolved
+    assert (resolved.finished, resolved.committed, resolved.attempted) == (True, 2, 2)
     assert SimMetricsCollector.get().counter(HARNESS_TURNS_COUNTER) == 1
     assert twitter.harness_logger.rows[-1]["kind"] == "turn_completed"
 
@@ -289,47 +292,29 @@ def test_harness_agent_state_roundtrip(twitter: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_default_action_prompt_binds_surface_for_harness_agent(twitter: Any) -> None:
+def test_game_master_binds_surface_for_harness_agent(twitter: Any) -> None:
     agent = FakeHarnessAgent(_NoModel(), name="Alice")
-    ctx = _Ctx(twitter, [agent], {"Alice": "default"})
-    component = build_action_prompt_component(
-        {}, context=ctx, action_prompt_template="Hello {name}", enable_tool_calling=False
-    )
-    spec = component.action_prompt("Alice")
+    spec = _gm(twitter, [agent], template="Hello {name}").action_prompt("Alice")
     assert spec.prompt == "Hello Alice"
+    assert spec.output_type == OutputType.TEXT
     assert isinstance(spec.extra_args.get("tool_surface"), ToolSurface)
     assert spec.extra_args["tool_surface"].agent_name == "Alice"
 
 
-def test_default_action_prompt_gives_native_agent_no_surface(twitter: Any) -> None:
+def test_game_master_gives_native_agent_no_surface(twitter: Any) -> None:
     class _Native:
         name = "Bob"
 
-    ctx = _Ctx(twitter, [_Native()], {})
-    component = build_action_prompt_component(
-        {}, context=ctx, action_prompt_template="hi", enable_tool_calling=False
-    )
-    assert component.action_prompt("Bob").extra_args.get("tool_surface") is None
+    gm = _gm(twitter, [_Native()], template="hi")
+    assert gm.action_prompt("Bob").extra_args.get("tool_surface") is None
 
 
 def test_surface_rebinds_per_backend(twitter: Any, reddit: Any) -> None:
-    # A harness agent hopping GMs in a multi-GM chain acts on each backend: the default
-    # action_prompt rebuilds the surface from ITS backend each turn.
+    # A harness agent hopping GMs in a multi-GM chain acts on each backend: each game
+    # master builds the surface from ITS backend each turn.
     agent = FakeHarnessAgent(_NoModel(), name="Alice")
-    tw_component = build_action_prompt_component(
-        {},
-        context=_Ctx(twitter, [agent], {"Alice": "default"}),
-        action_prompt_template="",
-        enable_tool_calling=False,
-    )
-    rd_component = build_action_prompt_component(
-        {},
-        context=_Ctx(reddit, [agent], {"Alice": "default"}),
-        action_prompt_template="",
-        enable_tool_calling=False,
-    )
-    tw_surface = tw_component.action_prompt("Alice").extra_args["tool_surface"]
-    rd_surface = rd_component.action_prompt("Alice").extra_args["tool_surface"]
+    tw_surface = _gm(twitter, [agent]).action_prompt("Alice").extra_args["tool_surface"]
+    rd_surface = _gm(reddit, [agent]).action_prompt("Alice").extra_args["tool_surface"]
     assert "create_tweet" in tw_surface.tool_names()
     assert "create_reddit_post" in rd_surface.tool_names()
 

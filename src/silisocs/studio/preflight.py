@@ -166,14 +166,10 @@ def _check_llm_key(llm: dict[str, Any], findings: list[dict[str, str]]) -> None:
     if not provider or llm.get("disabled") or llm.get("api_key"):
         return
     from silisocs.runtime.language_models.catalog import (  # noqa: PLC0415
-        OPENAI_COMPATIBLE_PRESETS,
+        provider_api_key_env,
     )
 
-    key_env = (
-        "OPENAI_API_KEY"
-        if provider == "openai"
-        else OPENAI_COMPATIBLE_PRESETS.get(provider, ("", None))[1]
-    )
+    key_env = provider_api_key_env(provider)
     if key_env and not os.environ.get(key_env):
         findings.append(
             {

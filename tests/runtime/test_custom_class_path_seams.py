@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.environments.gm.components.base import NextActingComponent, ResolveComponent
-from silisocs.environments.gm.components.factory import _build_from_slot
+from silisocs.environments.gm.components.base import NextActingComponent
+from silisocs.environments.gm.components.factory import ComponentWiring, build_component
 from silisocs.runtime.checkpointing import register_replay_mapper
 from silisocs.runtime.checkpointing.restore import _map_event_for_gm
 from silisocs.runtime.checkpointing.save import CheckpointSaveStrategy as _SaveBase
@@ -40,11 +40,10 @@ class _CustomNextActing(NextActingComponent):
 
 
 def test_custom_component_correct_base_builds() -> None:
-    component = _build_from_slot(
+    component = build_component(
+        "next_acting",
         {"class_path": f"{__name__}._CustomNextActing", "params": {"only": "alice"}},
-        built_ins={},
-        default_built_in="all_agents",
-        expected_base=NextActingComponent,
+        ComponentWiring(None),
     )
     assert isinstance(component, NextActingComponent)
     assert component.acting_agent_names() == ["alice"]
@@ -54,25 +53,19 @@ def test_custom_component_wrong_base_rejected_at_build_time() -> None:
     # A ResolveComponent named in the next_acting slot fails loudly with the role,
     # instead of building and dying as an AttributeError when scheduled.
     with pytest.raises(TypeError, match="must subclass NextActingComponent"):
-        _build_from_slot(
+        build_component(
+            "next_acting",
             {
                 "class_path": "silisocs.environments.gm.components.resolve.GenericActionResolveComponent"
             },
-            built_ins={},
-            default_built_in="all_agents",
-            expected_base=NextActingComponent,
+            ComponentWiring(None),
         )
 
 
 def test_wrong_base_check_names_the_class_path() -> None:
     bad_path = "silisocs.environments.gm.components.next_acting.AllAgentsNextActing"
     with pytest.raises(TypeError, match="must subclass ResolveComponent"):
-        _build_from_slot(
-            {"class_path": bad_path},
-            built_ins={},
-            default_built_in="parsed_action",
-            expected_base=ResolveComponent,
-        )
+        build_component("resolve", {"class_path": bad_path}, ComponentWiring(None))
 
 
 class _FakeGM:

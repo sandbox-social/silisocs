@@ -108,3 +108,44 @@ function wireActions(handlers) {
         if (handler) handler(el.dataset, el, event);
     });
 }
+
+// --- View stack ---
+// A viewer page is a `#view-stack` of `<div id="view-<name>">` panes, one of them
+// `.active`, plus sidebar `.nav-item`s under `.viewer-layout > nav`. showView()
+// switches pane (remembering the previous one), goBack() returns to it, and an
+// empty history goes home: showView('home') plus the page's own reload, which
+// it registers once with setViewHome(fn).
+const viewHistory = [];
+let viewHome = () => {};
+
+function setViewHome(reload) {
+    viewHome = reload;
+}
+
+function activateView(id) {
+    document.querySelectorAll('#view-stack > div').forEach((pane) => pane.classList.remove('active'));
+    document.getElementById(id)?.classList.add('active');
+}
+
+function showView(name, pushHistory = true) {
+    if (pushHistory) {
+        const previous = document.querySelector('#view-stack > div.active');
+        if (previous) viewHistory.push(previous.id);
+    }
+    activateView(`view-${name}`);
+}
+
+function goBack() {
+    const previous = viewHistory.pop();
+    if (previous) {
+        activateView(previous);
+        return;
+    }
+    showView('home', false);
+    viewHome();
+}
+
+function activateNav(item) {
+    document.querySelectorAll('.viewer-layout > nav .nav-item').forEach((n) => n.classList.remove('active'));
+    item.classList.add('active');
+}

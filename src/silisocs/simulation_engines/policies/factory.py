@@ -9,18 +9,15 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
+from silisocs.exceptions import ConfigurationError
 from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs as _instantiate_with_supported_kwargs,
-)
-from silisocs.runtime.class_loading import (
-    load_attr as _load_attr,
-)
-from silisocs.runtime.class_loading import (
-    load_class as _load_class,
-)
-from silisocs.runtime.class_loading import slot_parts
-from silisocs.runtime.class_loading import (
-    supported_kwargs as _supported_kwargs,
+    build_slot,
+    instantiate_with_supported_kwargs,
+    load_attr,
+    reject_unsupported_kwargs,
+    slot_class,
+    slot_parts,
+    supported_kwargs,
 )
 from silisocs.simulation_engines.policies.participation import (
     ActivityMarkovParticipation,
@@ -75,73 +72,73 @@ def policy_built_ins() -> dict[str, tuple[str, ...]]:
     return {role: tuple(sorted(values)) for role, values in catalogs.items()}
 
 
-def _policy_class(
-    slot_cfg: Mapping[str, Any] | None,
-    *,
-    built_ins: Mapping[str, type[Any]],
-    default_built_in: str,
+def turn_policy_class(
+    slot_cfg: Mapping[str, Any] | None = None, *, config_path: str = "sim.engine.turn_policy"
 ) -> type[Any]:
-    """The class a slot names (``class_path`` wins over ``built_in``), not instantiated."""
-    built_in, class_path, _ = slot_parts(slot_cfg or {})
-    if class_path:
-        return _load_class(class_path)
-    built_in = built_in or default_built_in
-    if built_in not in built_ins:
-        options = ", ".join(sorted(built_ins))
-        raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
-    return built_ins[built_in]
-
-
-def _build_policy(
-    slot_cfg: Mapping[str, Any] | None,
-    *,
-    built_ins: Mapping[str, type[Any]],
-    default_built_in: str,
-    runtime_kwargs: Mapping[str, Any] | None = None,
-    config_path: str | None = None,
-) -> Any:
-    """Build a policy from a slot config, using class_path or a built-in name.
-
-    ``runtime_kwargs`` are construction-time injections (e.g. ``sim_roles``): each
-    is passed only when the resolved class's constructor accepts it and the slot's
-    explicit ``params`` don't already set it, so custom ``class_path`` policies
-    never have to declare parameters they don't use.
-    """
-    _, _, params = slot_parts(slot_cfg or {})
-    cls = _policy_class(slot_cfg, built_ins=built_ins, default_built_in=default_built_in)
-    if runtime_kwargs:
-        # Inject only into explicitly named constructor params: a policy opts in
-        # to an injection by declaring it (a bare **kwargs or no __init__ at all
-        # must not receive surprise keywords).
-        declared = _supported_kwargs(cls) or set()
-        for key, value in runtime_kwargs.items():
-            if key not in params and key in declared:
-                params[key] = value
-    return _instantiate_with_supported_kwargs(cls, params, config_path=config_path)
-
-
-def turn_policy_class(slot_cfg: Mapping[str, Any] | None = None) -> type[Any]:
-    """The turn-policy class a slot selects, WITHOUT constructing it.
+    """Return the turn-policy class a slot selects, WITHOUT constructing it.
 
     For reading class-level declarations (e.g. ``uses_finish_action``) at config
     build time, before the engine builds the policy with its params.
     """
-    return _policy_class(slot_cfg, built_ins=_TURN_BUILT_INS, default_built_in="single_action")
-
-
-def build_turn_policy(
-    slot_cfg: Mapping[str, Any] | None = None, *, config_path: str = "sim.engine.turn_policy.params"
-) -> Any:
-    """Build turn policy from YAML config."""
-    return _build_policy(
+    return slot_class(
         slot_cfg,
         built_ins=_TURN_BUILT_INS,
-        default_built_in="single_action",
+        base=None,
         config_path=config_path,
+        default="single_action",
     )
 
 
-def build_router(slot_cfg: Mapping[str, Any] | None = None) -> Any:
+def build_turn_policy(
+    slot_cfg: Mapping[str, Any] | None = None, *, config_path: str = "sim.engine.turn_policy"
+) -> Any:
+    """Build a turn policy from its slot (``config_path`` names it in errors)."""
+    return build_slot(
+        slot_cfg,
+        built_ins=_TURN_BUILT_INS,
+        base=None,
+        config_path=config_path,
+        default="single_action",
+    )
+
+
+# A router is called as ``route(agents, gms, ctx)``: those three leading parameters
+# (whatever the function names them) are the engine's, never ``params``.
+_ROUTE_CALL_ARITY = 3
+
+
+def _check_function_router_params(
+    target: Any, params: Mapping[str, Any], *, config_path: str
+) -> None:
+    """Refuse ``params`` a plain-function router does not declare (strict like every slot)."""
+    try:
+        parameters = list(inspect.signature(target).parameters.values())
+    except (TypeError, ValueError):
+        return  # not introspectable: the call itself validates
+    positional = [
+        p
+        for p in parameters
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    route_args = {p.name for p in positional[:_ROUTE_CALL_ARITY]}
+    shadowed = sorted(route_args & set(params))
+    if shadowed:
+        raise ConfigurationError(
+            f"Router params at {config_path} may not set {shadowed}: the engine passes "
+            "the route(agents, gms, ctx) arguments itself."
+        )
+    supported = supported_kwargs(target)
+    reject_unsupported_kwargs(
+        target,
+        params,
+        config_path=config_path,
+        supported=None if supported is None else supported - route_args,
+    )
+
+
+def build_router(
+    slot_cfg: Mapping[str, Any] | None = None, *, config_path: str = "flow_to_gms branch router"
+) -> Any:
     """Build a branch router from a slot config (``{built_in|class_path, params}``).
 
     A router is any callable ``(agents, gms, ctx) -> {agent name: gm name}`` (see
@@ -151,12 +148,13 @@ def build_router(slot_cfg: Mapping[str, Any] | None = None) -> Any:
     """
     _, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
-        target = _load_attr(class_path)
+        target = load_attr(class_path)
         if inspect.isclass(target):
-            router: Any = _instantiate_with_supported_kwargs(
-                target, params, config_path="flow_to_gms branch router params"
+            router: Any = instantiate_with_supported_kwargs(
+                target, params, config_path=f"{config_path}.params"
             )
         elif params:
+            _check_function_router_params(target, params, config_path=f"{config_path}.params")
             router = functools.partial(target, **params)
         else:
             router = target
@@ -166,11 +164,8 @@ def build_router(slot_cfg: Mapping[str, Any] | None = None) -> Any:
                 "((agents, gms, ctx) -> {agent name: gm name})."
             )
         return router
-    return _build_policy(
-        slot_cfg,
-        built_ins=_ROUTER_BUILT_INS,
-        default_built_in="random",
-        config_path="flow_to_gms branch router params",
+    return build_slot(
+        slot_cfg, built_ins=_ROUTER_BUILT_INS, base=None, config_path=config_path, default="random"
     )
 
 
@@ -181,21 +176,22 @@ def build_participation_policy(
 ) -> Any:
     """Build the sim-level :class:`ParticipationPolicy` from ``sim.engine.participation``.
 
-    ``sim_roles`` (agent name -> sim role) is injected only when the resolved
-    policy's constructor accepts it, so a custom ``class_path`` policy without
-    role logic needs no extra parameters. ``null`` params are dropped before
+    ``sim_roles`` (agent name -> sim role) is a runtime kwarg: injected only when the
+    resolved policy's constructor accepts it, so a custom ``class_path`` policy
+    without role logic needs no extra parameters (and ``params.sim_roles`` is refused). ``null`` params are dropped before
     instantiation: switching ``built_in`` merges over the base slot's params
     (Hydra never clears sibling keys), and an explicitly-nulled leftover such as
     ``active_probability: null`` must read as "unset" for every policy.
     """
     cfg = dict(slot_cfg or {})
     cfg["params"] = {k: v for k, v in dict(cfg.get("params") or {}).items() if v is not None}
-    return _build_policy(
+    return build_slot(
         cfg,
         built_ins=_PARTICIPATION_BUILT_INS,
-        default_built_in="all",
+        base=None,
+        config_path="sim.engine.participation",
+        default="all",
         runtime_kwargs={"sim_roles": dict(sim_roles or {})},
-        config_path="sim.engine.participation.params",
     )
 
 
@@ -226,7 +222,7 @@ def build_named_turn_policies(raw: Any, *, config_key: str, key_noun: str) -> di
             )
         resolved[key] = build_turn_policy(
             dict(slot or {}),
-            config_path=f"sim.engine.step.params.{config_key}['{key}'].params",
+            config_path=f"sim.engine.step.params.{config_key}['{key}']",
         )
     return resolved
 
@@ -270,10 +266,11 @@ def build_gm_concurrency_caps(raw: Any) -> dict[str, int]:
 
 def build_probe_schedule_policy(slot_cfg: Mapping[str, Any] | None = None) -> ProbeSchedulePolicy:
     """Build a :class:`ProbeSchedulePolicy` from ``eval.probes.schedule`` config."""
-    policy: ProbeSchedulePolicy = _build_policy(
+    policy: ProbeSchedulePolicy = build_slot(
         slot_cfg,
         built_ins=_PROBE_BUILT_INS,
-        default_built_in="step_schedule",
-        config_path="eval.probes.schedule.params",
+        base=None,
+        config_path="eval.probes.schedule",
+        default="step_schedule",
     )
     return policy

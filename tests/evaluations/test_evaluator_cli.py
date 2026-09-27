@@ -91,5 +91,9 @@ def test_builtin_presets_are_registered_through_the_public_seam() -> None:
             register_eval_preset("test.mylab", {"command": ["other"]})
         with pytest.raises(ValueError, match="command"):
             register_eval_preset("test.empty", {"command": []})
+        # A typo'd key would otherwise be silently ignored by every study using it.
+        with pytest.raises(ValueError, match=r"unknown key\(s\) \['output_subpth'\]"):
+            register_eval_preset("test.typo", {"command": ["x"], "output_subpth": "a.json"})
+        assert "test.typo" not in EVAL_PRESETS
     finally:
         evaluation_presets._EVAL_PRESETS.pop("test.mylab", None)

@@ -49,7 +49,7 @@ ROUTE_SURFACE = [
     ("GET", "/api/studies/{study_id}/compare"),
     ("GET", "/api/studies/{study_id}/notebook"),
     ("GET", "/api/studies/{study_id}/panels/{panel_name}"),
-    ("GET", "/api/viewers/{run_id:path}/{backend_type}/status"),
+    ("GET", "/api/viewers/{run_id:path}/{viewer_key}/status"),
     ("GET", "/api/views"),
     ("GET", "/assets/{name}"),
     ("GET", "/docs/oauth2-redirect"),
@@ -87,7 +87,7 @@ ROUTE_SURFACE = [
     ("POST", "/api/studies/{study_id}"),
     ("POST", "/api/studies/{study_id}/compose"),
     ("POST", "/api/studies/{study_id}/launch"),
-    ("POST", "/api/viewers/{run_id:path}/{backend_type}"),
+    ("POST", "/api/viewers/{run_id:path}/{viewer_key}"),
 ]
 
 
@@ -130,7 +130,7 @@ def test_no_route_is_registered_twice(tmp_path):
         ),
         (("GET", "/runs/{run_id:path}"), ("GET", "/runs")),
         # The /viewers mount matches by prefix, so it must come after everything.
-        (("MOUNT", "/viewers"), ("POST", "/api/viewers/{run_id:path}/{backend_type}")),
+        (("MOUNT", "/viewers"), ("POST", "/api/viewers/{run_id:path}/{viewer_key}")),
     ],
 )
 def test_catch_all_routes_stay_behind_the_routes_they_would_shadow(tmp_path, greedy, shadowed):

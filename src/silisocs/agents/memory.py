@@ -38,9 +38,9 @@ from typing import Any, cast
 
 from silisocs.agents.base_agent import text_items
 from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs,
-    load_class,
+    build_slot,
     reject_unsupported_kwargs,
+    slot_class,
     slot_parts,
 )
 
@@ -307,39 +307,39 @@ def build_memory_policy(slot_cfg: Mapping[str, Any] | None = None) -> MemoryPoli
     """Build a per-agent :class:`MemoryPolicy` factory from ``sim.memory`` config.
 
     Returns a factory called once per agent as ``factory(model=..., memory_history=...)``
-    so each agent gets its own policy instance. ``memory_history`` (a per-agent
-    param) is the default store cap; ``model`` is used only by ``summarizing``.
+    so each agent gets its own policy instance. Both are runtime kwargs of the
+    ``sim.memory`` slot (:func:`~silisocs.runtime.class_loading.build_slot`): passed
+    only to a policy that declares them, and never configurable in ``params``.
+    ``memory_history`` (a per-agent param) is the default store cap; ``model`` is used
+    only by ``summarizing``. ``null`` params are dropped (read as "unset").
     """
-    built_in, class_path, raw_params = slot_parts(slot_cfg or {})
-    built_in = built_in or "window"
-    params = {key: value for key, value in raw_params.items() if value is not None}
-    if class_path:
-        cls = load_class(class_path)
-        if not (isinstance(cls, type) and issubclass(cls, MemoryPolicy)):
-            raise ValueError(f"sim.memory.class_path {class_path!r} must subclass MemoryPolicy.")
-    elif built_in in _MEMORY_BUILT_INS:
-        cls = _MEMORY_BUILT_INS[built_in]
-    else:
-        raise ValueError(
-            f"Unknown sim.memory.built_in {built_in!r}. Available: "
-            f"{sorted(_MEMORY_BUILT_INS)}, or set sim.memory.class_path."
-        )
-    # Validate eagerly (at config-build time, before any agent exists) but with the
-    # shared seam's message, so a typo'd sim.memory.params key reads the same as a
+    _, _, raw_params = slot_parts(slot_cfg or {})
+    slot = {
+        **dict(slot_cfg or {}),
+        "params": {key: value for key, value in raw_params.items() if value is not None},
+    }
+    # Resolve and validate eagerly (at config-build time, before any agent exists)
+    # with the shared seam's messages, so a typo'd sim.memory key reads the same as a
     # typo in any other class_path slot.
-    reject_unsupported_kwargs(cls, params, config_path="sim.memory.params")
+    cls = slot_class(
+        slot,
+        built_ins=_MEMORY_BUILT_INS,
+        base=MemoryPolicy,
+        config_path="sim.memory",
+        default="window",
+    )
+    reject_unsupported_kwargs(cls, slot["params"], config_path="sim.memory.params")
 
     def factory(*, model: Any = None, memory_history: int = 1000) -> MemoryPolicy:
-        # ``strict_keys`` = the user's params only: the framework kwargs (model,
-        # memory_history) are offered to every policy and silently dropped by the
-        # ones that don't declare them (WindowMemory takes no model).
         return cast(
             MemoryPolicy,
-            instantiate_with_supported_kwargs(
-                cls,
-                {"memory_history": memory_history, "model": model, **params},
-                strict_keys=params.keys(),
-                config_path="sim.memory.params",
+            build_slot(
+                slot,
+                built_ins=_MEMORY_BUILT_INS,
+                base=MemoryPolicy,
+                config_path="sim.memory",
+                default="window",
+                runtime_kwargs={"model": model, "memory_history": memory_history},
             ),
         )
 

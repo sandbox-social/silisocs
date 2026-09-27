@@ -29,10 +29,9 @@ from typing import Any
 import yaml
 
 from silisocs.evaluations.action_events import (
+    EVENT_STREAMS,
     resolve_action_event_files,
-    resolve_exposure_event_files,
-    resolve_harness_event_files,
-    resolve_probe_event_files,
+    resolve_stream_files,
 )
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.checkpointing import (
@@ -202,12 +201,8 @@ def truncate_event_logs(run_dir: str | Path, *, before_episode: int) -> None:
     stay. ``run_end`` probe rows go: the resumed run takes its own terminal measurement.
     """
     close_jsonl_writers(run_dir)
-    event_files = [
-        *resolve_action_event_files(run_dir),
-        *resolve_exposure_event_files(run_dir),
-        *resolve_probe_event_files(run_dir),
-        *resolve_harness_event_files(run_dir),
-    ]
+    # Every registered event stream (a new stream is truncated with no edit here).
+    event_files = [path for key in EVENT_STREAMS for path in resolve_stream_files(run_dir, key)]
     for path in event_files:
         rewrite_jsonl(
             path,
@@ -228,8 +223,7 @@ def _holds_run_data(output_dir: Path) -> bool:
     """Whether a run's data (not just its config/manifest) is already in ``output_dir``."""
     return (
         has_checkpoints(output_dir)
-        or bool(resolve_action_event_files(output_dir))
-        or bool(resolve_exposure_event_files(output_dir))
+        or any(resolve_stream_files(output_dir, key) for key in EVENT_STREAMS)
         or (output_dir / PROMPTS_FILENAME).is_file()
         or any(output_dir.glob("*.db"))
         or any(output_dir.glob("*/*.db"))

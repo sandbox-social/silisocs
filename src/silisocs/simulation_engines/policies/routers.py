@@ -30,6 +30,14 @@ state reflects them; under ``multi_gm_staged``, after the prior stage's barrier)
 turn selection on each chosen GM is serialized against concurrent turns, and the
 returned assignment is validated (every agent covered, every GM a real choice).
 
+A router that asks agents wraps each ask in :func:`model_turn_context` (re-exported
+here) so its model calls are attributed to the ``routing`` phase in telemetry::
+
+    from silisocs.simulation_engines.policies.routers import model_turn_context
+
+    with model_turn_context(agent, phase="routing", episode_idx=ctx.step):
+        answer = agent.act(spec)
+
 Built-ins: ``random`` (:class:`RandomChoiceRouter` — weighted, deterministic per
 ``(seed, flow, step, agent)``) and ``agent_choice`` (:class:`AgentChoiceRouter` —
 asks each agent to pick a GM via a CHOICE action spec).
@@ -44,10 +52,12 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from silisocs.agents.base_agent import Agent
-from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
-# Re-exported: custom routers that ask agents their own questions use the same
-# whole-word matching as AgentChoiceRouter, probes, and harness agents.
+# Re-exported for custom routers that ask agents their own questions: the same
+# telemetry bracket (``model_turn_context``) and whole-word matching
+# (``match_choice``) AgentChoiceRouter, probes, and harness agents use.
+from silisocs.runtime.language_models.base import model_turn_context
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.text import match_choice
 from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
 from silisocs.simulation_engines.policies._rng import stable_rng
@@ -218,19 +228,14 @@ class AgentChoiceRouter:
             options=choices,
             tag="routing",
         )
-        # Bracket the ask in the model's "routing" telemetry context when available,
-        # so routing calls stay distinguishable from action-phase calls.
-        model = getattr(agent, "model", None)
-        set_ctx = getattr(model, "set_runtime_context", None)
-        clear_ctx = getattr(model, "clear_runtime_context", None)
-        if callable(set_ctx):
-            set_ctx(
-                agent_name=agent.name, episode_idx=ctx.step, phase="routing", action_tag="routing"
-            )
         try:
-            # A custom agent's act() may return a str or an ActionOutput; treat it as
-            # duck-typed (Any) so both cases stay reachable.
-            result: Any = agent.act(spec)
+            # Bracket the ask in the model's "routing" telemetry context, so routing
+            # calls stay distinguishable from action-phase calls. A custom agent's
+            # act() may return a str or an ActionOutput; treat it as duck-typed.
+            with model_turn_context(
+                agent, phase="routing", episode_idx=ctx.step, action_tag="routing"
+            ):
+                result: Any = agent.act(spec)
         except Exception as exc:
             # A raised routing call (provider outage, retry exhaustion) is handled
             # like an unusable answer: normal turns isolate one agent's transient
@@ -247,9 +252,6 @@ class AgentChoiceRouter:
                 self.on_invalid,
             )
             return self._fallback(agent.name, choices, ctx)
-        finally:
-            if callable(clear_ctx):
-                clear_ctx()
         if isinstance(result, ActionOutput):
             answer = str(result.choice or result.text or "")
         else:

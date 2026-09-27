@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 from silisocs.runtime.types import (
     CHOICE_ACTION_TYPES,
@@ -91,6 +91,12 @@ class Agent(ABC):
     All agents, whether component-based or custom implementations, must
     implement these core methods.
     """
+
+    # Declared capability: this agent consumes the bare ``EPISODE: <n>`` observation
+    # (it follows a pre-scripted, episode-keyed plan) instead of the backend's
+    # observation. Every game master serves that observation to an acting agent
+    # declaring it, whatever observe component is configured for its flow.
+    wants_episode_observation: ClassVar[bool] = False
 
     def __init__(self, model: LanguageModel) -> None:
         """Store the language model used by this agent."""

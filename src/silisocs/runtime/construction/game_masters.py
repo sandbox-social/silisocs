@@ -137,23 +137,30 @@ def _may_use_finish_action(cfg: DictConfig, gm_name: str) -> bool:
     flag, so a custom multi-action policy keeps FINISHED by declaring it.
     """
     step_params = _plain_mapping(OmegaConf.select(cfg, "sim.engine.step.params", default={}))
-    slots: list[Any] = [
-        OmegaConf.select(cfg, "sim.engine.turn_policy", default=None),
-        _plain_mapping(step_params.get("gm_turn_policies")).get(gm_name),
-        *_plain_mapping(step_params.get("flow_turn_policies")).values(),
+    # (config path, slot): the path names the slot in a resolution error.
+    slots: list[tuple[str, Any]] = [
+        ("sim.engine.turn_policy", OmegaConf.select(cfg, "sim.engine.turn_policy", default=None)),
+        (
+            f"sim.engine.step.params.gm_turn_policies['{gm_name}']",
+            _plain_mapping(step_params.get("gm_turn_policies")).get(gm_name),
+        ),
+        *(
+            (f"sim.engine.step.params.flow_turn_policies['{flow}']", slot)
+            for flow, slot in _plain_mapping(step_params.get("flow_turn_policies")).items()
+        ),
     ]
     raw_interventions = OmegaConf.select(cfg, "interventions", default=None)
     if isinstance(raw_interventions, ListConfig):
         raw_interventions = OmegaConf.to_container(raw_interventions, resolve=True)
-    for entry in raw_interventions or []:
-        for action in dict(entry or {}).get("actions") or []:
+    for i, entry in enumerate(raw_interventions or []):
+        for j, action in enumerate(dict(entry or {}).get("actions") or []):
             if action.get("kind") == "set_turn_policy" and action.get("gm") in (None, gm_name):
-                slots.append(action.get("slot"))
+                slots.append((f"interventions[{i}].actions[{j}].slot", action.get("slot")))
     # Read the class-level flag without constructing the policy: the engine builds
     # (and validates the params of) each policy later.
     return any(
-        bool(getattr(turn_policy_class(slot), "uses_finish_action", False))
-        for slot in slots
+        bool(getattr(turn_policy_class(slot, config_path=path), "uses_finish_action", False))
+        for path, slot in slots
         if slot is not None
     )
 
@@ -632,6 +639,8 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             "name": gm_name,
             "backend_config": backend_config_by_gm[gm_name],
             "components": gm_components_cfg,
+            # Component errors name this GM's own config path, not env.gm's.
+            "components_path": str(spec["resolve_path"]).rsplit(".", 1)[0],
             "action_prompt_template": action_prompt,
             "action_mode": eff_action_mode,
             "tool_calling_mode": eff_tool_calling_mode,

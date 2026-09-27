@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import warnings
 from dataclasses import dataclass
 from typing import Any
+
+from silisocs.runtime.plugins import load_entry_points
+
+ENTRY_POINT_GROUP = "silisocs.studio_pages"
 
 
 @dataclass(frozen=True)
@@ -17,26 +19,18 @@ class StudioPage:
 
 
 def load_studio_pages() -> list[StudioPage]:
-    pages = []
-    for entry_point in importlib.metadata.entry_points(group="silisocs.studio_pages"):
-        # One broken third-party page must not abort Studio startup — skip it
-        # with a warning instead (same policy as panel entry points).
-        try:
-            candidate = entry_point.load()
-            page = (
-                candidate()
-                if callable(candidate) and not isinstance(candidate, StudioPage)
-                else candidate
-            )
-            if not isinstance(page, StudioPage):
-                raise TypeError(
-                    f"Studio page entry point {entry_point.name!r} must return StudioPage"
-                )
-            pages.append(page)
-        except Exception as exc:
-            warnings.warn(
-                f"Skipping Studio page entry point {entry_point.name!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    """Every installed Studio page, by label; a broken one warns and is skipped."""
+    pages: list[StudioPage] = []
+
+    def add(candidate: Any) -> None:
+        page = (
+            candidate()
+            if callable(candidate) and not isinstance(candidate, StudioPage)
+            else candidate
+        )
+        if not isinstance(page, StudioPage):
+            raise TypeError("a Studio page entry point must return StudioPage")
+        pages.append(page)
+
+    load_entry_points(ENTRY_POINT_GROUP, add)
     return sorted(pages, key=lambda page: page.label)

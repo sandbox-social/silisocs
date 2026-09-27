@@ -18,6 +18,11 @@ Both controllers only ever call the gate's thread-safe primitives
 stays a plain ``while``. ``target`` is the index of the first episode to hold
 before, i.e. episodes ``0 .. target-1`` run and the loop then blocks; ``None``
 means "run freely" (bounded only by ``num_steps``).
+
+The control file has one writer (:func:`write_control_file`, used by Studio) beside
+its one reader (:class:`ControlFileController`). When the gate blocks, the loop
+emits a ``held`` row (``{"kind": "held", "step": N}``) to ``run_events.jsonl``; the
+next ``step_started`` for that step marks the release.
 """
 
 from __future__ import annotations
@@ -25,13 +30,14 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import psutil
 
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class, slot_parts
+from silisocs.runtime.class_loading import build_slot, slot_parts
+from silisocs.runtime.io import write_json_atomic
 
 
 class StepGate:
@@ -48,13 +54,22 @@ class StepGate:
         self._stopped = False
         self._current = 0
 
-    def await_turn(self, step: int) -> bool:
-        """Block until episode ``step`` may run. Return ``False`` to stop the loop."""
+    def await_turn(self, step: int, *, on_hold: Callable[[], None] | None = None) -> bool:
+        """Block until episode ``step`` may run. Return ``False`` to stop the loop.
+
+        ``on_hold`` is called once, before blocking, when the gate actually holds
+        ``step`` (the loop uses it to emit the ``held`` run event).
+        """
         with self._cond:
             self._current = step
-            while not self._stopped and self._target is not None and step >= self._target:
+            if on_hold is not None and self._holds(step):
+                on_hold()
+            while self._holds(step):
                 self._cond.wait()
             return not self._stopped
+
+    def _holds(self, step: int) -> bool:
+        return not self._stopped and self._target is not None and step >= self._target
 
     def set_target(self, target: int | None) -> None:
         """Permit episodes below ``target`` (``None`` = run freely)."""
@@ -77,9 +92,7 @@ class StepGate:
     def snapshot(self) -> dict[str, Any]:
         """Return a read-only view of the gate's state (for status/telemetry)."""
         with self._cond:
-            paused = (
-                not self._stopped and self._target is not None and self._current >= self._target
-            )
+            paused = self._holds(self._current)
             return {
                 "current": self._current,
                 "target": self._target,
@@ -152,6 +165,28 @@ def _apply_stdin_command(gate: StepGate, line: str) -> bool:
     elif command in {"h", "help", "?"}:
         print(_STDIN_HELP, flush=True)
     return False
+
+
+def write_control_file(
+    path: str | Path, *, target: int | None = None, stopped: bool = False
+) -> dict[str, Any]:
+    """Write one command to a run's control file (the writer of the ``control_file`` channel).
+
+    ``stopped=True`` ends the run at its next episode boundary (``target`` is then
+    ignored); otherwise ``target`` permits episodes below it (``None`` = run freely).
+    The write atomically replaces the file with only the acted-on key, so the poller
+    never reads a torn or stale command. Returns the written command.
+    """
+    if stopped:
+        command: dict[str, Any] = {"stopped": True}
+    elif target is None or (isinstance(target, int) and not isinstance(target, bool)):
+        command = {"target": target}
+    else:
+        raise ValueError(f"control target must be an integer or None, got {target!r}")
+    control_path = Path(path)
+    control_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(control_path, command, indent=None)
+    return command
 
 
 class ControlFileController:
@@ -235,6 +270,12 @@ def _positive_int(text: str) -> int:
         return 1
 
 
+_CONTROLLER_BUILT_INS: dict[str, type[Any]] = {
+    "stdin": StdinController,
+    "control_file": ControlFileController,
+}
+
+
 def build_run_control(
     control_cfg: Mapping[str, Any] | None,
     *,
@@ -243,46 +284,43 @@ def build_run_control(
     """Build the run-control gate and controller from ``sim.engine.control``.
 
     Returns ``(None, None)`` for the default ``none`` mode, so the engine gets no
-    gate and the loop runs uninterrupted. ``stdin`` and ``control_file`` each
-    return a gate plus its driving controller; the caller attaches the gate to
-    the engine, calls ``controller.start()`` before the loop, and
-    ``controller.close()`` in its ``finally``.
+    gate and the loop runs uninterrupted. Otherwise the slot's controller class
+    (``stdin``, ``control_file``, or a ``class_path`` for any other transport) is
+    constructed with the shared gate as its first POSITIONAL argument plus its
+    strict ``params``; ``path`` and ``poll_interval`` (from the slot's
+    ``control_file`` / ``poll_interval`` siblings) are runtime kwargs a class receives
+    by declaring them, and ``params`` may not set them. The caller attaches the gate to the engine, calls
+    ``controller.start()`` before the loop, and ``controller.close()`` in its
+    ``finally``.
     """
     if not isinstance(control_cfg, Mapping):
         return None, None
-    built_in, class_path, params = slot_parts(control_cfg)
-    mode = built_in or "none"
-    if not class_path and mode == "none":
+    built_in, class_path, _ = slot_parts(control_cfg)
+    if not class_path and (built_in or "none") == "none":
         return None, None
-    start_paused = bool(control_cfg.get("start_paused"))
-    gate = StepGate(target=0 if start_paused else None)
-    if class_path:
-        # Custom controller (any transport — HTTP, message queue, ...): a class
-        # constructed with the shared gate plus its params, driving the run
-        # through the gate's primitives exactly like the built-ins. Must expose
-        # start()/close(), checked here rather than as an AttributeError mid-run.
-        controller = instantiate_with_supported_kwargs(
-            load_class(class_path, what="run controller"),
-            params,
-            args=(gate,),
-            config_path="sim.engine.control.params",
-        )
-        for required in ("start", "close"):
-            if not callable(getattr(controller, required, None)):
-                raise TypeError(
-                    f"sim.engine.control.class_path {class_path!r} must define "
-                    f"a callable {required}() (the engine starts it before the "
-                    "loop and closes it in the run's finally)."
-                )
-        return gate, controller
-    if mode == "stdin":
-        return gate, StdinController(gate)
-    if mode == "control_file":
-        path = str(control_cfg.get("control_file") or "").strip() or str(
-            Path(output_dir) / "run.control"
-        )
-        poll = float(control_cfg.get("poll_interval") or 0.3)
-        return gate, ControlFileController(gate, path, poll_interval=poll)
-    raise ValueError(
-        f"Unknown sim.engine.control.built_in={mode!r}; expected none | stdin | control_file."
+    gate = StepGate(target=0 if control_cfg.get("start_paused") else None)
+    # ``path`` / ``poll_interval`` come from the slot's ``control_file`` /
+    # ``poll_interval`` siblings; build_slot refuses them in ``params``.
+    controller = build_slot(
+        control_cfg,
+        built_ins=_CONTROLLER_BUILT_INS,
+        base=None,
+        config_path="sim.engine.control",
+        default="none",
+        runtime_kwargs={
+            "path": str(control_cfg.get("control_file") or "").strip()
+            or str(Path(output_dir) / "run.control"),
+            "poll_interval": float(control_cfg.get("poll_interval") or 0.3),
+        },
+        args=(gate,),
     )
+    # A custom transport must expose start()/close(): checked here rather than as
+    # an AttributeError mid-run.
+    for required in ("start", "close"):
+        if not callable(getattr(controller, required, None)):
+            raise TypeError(
+                f"sim.engine.control.class_path {class_path!r} must define a callable "
+                f"{required}() (the engine starts it before the loop and closes it in "
+                "the run's finally)."
+            )
+    return gate, controller

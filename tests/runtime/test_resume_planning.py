@@ -200,3 +200,19 @@ def test_truncate_event_logs_covers_per_gm_logs(tmp_path):
     truncate_event_logs(tmp_path, before_episode=1)
     lines = (per_gm / "exposure_events.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["episode"] for line in lines] == [0]
+
+
+def test_truncate_event_logs_covers_every_registered_stream(tmp_path, monkeypatch):
+    """Truncation iterates EVENT_STREAMS: a newly registered stream needs no edit."""
+    from silisocs.evaluations import action_events
+
+    monkeypatch.setitem(action_events.EVENT_STREAMS, "custom_events", "custom_events.jsonl")
+    for name in ("custom_events.jsonl", "harness_events.jsonl"):
+        (tmp_path / name).write_text(
+            json.dumps({"episode": 0}) + "\n" + json.dumps({"episode": 2}) + "\n",
+            encoding="utf-8",
+        )
+    truncate_event_logs(tmp_path, before_episode=1)
+    for name in ("custom_events.jsonl", "harness_events.jsonl"):
+        lines = (tmp_path / name).read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line)["episode"] for line in lines] == [0]

@@ -8,6 +8,7 @@ import dataclasses
 import inspect
 import logging
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, cast
 
@@ -288,6 +289,10 @@ class SocialBackendApp(BackendApp):
         raise NotImplementedError(f"{type(self).__name__} does not format social timelines.")
 
 
+# Serializes the lazy first open of any platform engine (rare, and never contended).
+_PLATFORM_OPEN_LOCK = threading.Lock()
+
+
 class PlatformBackedSocialApp(SocialBackendApp):
     """Shared :class:`SocialBackendApp` plumbing for local SQLite platform engines.
 
@@ -301,6 +306,8 @@ class PlatformBackedSocialApp(SocialBackendApp):
     recommender setup and refresh, and the recsys liveness probe. A subclass
     declares ``platform_class`` and ``db_path`` and checkpoints any extra
     attribute of its own through :meth:`_extra_state` / :meth:`_apply_extra_state`.
+    The engine opens lazily, on first use of ``self._platform``, so a subclass may
+    set ``db_path`` before or after calling ``super().__init__()``.
     Backends with their own social substrate (mastodon's live server) subclass
     :class:`SocialBackendApp` directly.
 
@@ -317,8 +324,8 @@ class PlatformBackedSocialApp(SocialBackendApp):
     platform_class: ClassVar[type[SqliteSocialEngineBase] | None] = None
     # Path of the SQLite database the engine writes (a dataclass field on the built-ins).
     db_path: str = ""
-    # Platform engine backing the shared implementations below.
-    _platform: Any = None
+    # The opened platform engine (see the ``_platform`` property).
+    _platform_engine: Any = None
     # Account setup, timeline reads and recommender refreshes logged below
     # (``timeline_retrieval_error``: older runs).
     non_replayable_labels: ClassVar[frozenset[str]] = frozenset(
@@ -335,8 +342,6 @@ class PlatformBackedSocialApp(SocialBackendApp):
         super().__init__()
         # Display name -> platform username; checkpointed with the database.
         self._user_mapping: dict[str, str] = {}
-        if self.platform_class is not None:
-            self._platform = self._open_platform()
 
     def __post_init__(self) -> None:
         """Run the base constructor for dataclass subclasses."""
@@ -346,19 +351,46 @@ class PlatformBackedSocialApp(SocialBackendApp):
     # Platform lifecycle and checkpoint state
     # ------------------------------------------------------------------ #
 
+    @property
+    def _platform(self) -> Any:
+        """The platform engine backing the shared implementations below.
+
+        Opened on first access over ``db_path`` (so ``db_path`` may be assigned after
+        ``super().__init__()``); a subclass without ``platform_class`` assigns it.
+        """
+        engine = self._platform_engine
+        if engine is None and self.platform_class is not None:
+            with _PLATFORM_OPEN_LOCK:
+                engine = self._platform_engine
+                if engine is None:
+                    engine = self._platform_engine = self._open_platform()
+        return engine
+
+    @_platform.setter
+    def _platform(self, engine: Any) -> None:
+        self._platform_engine = engine
+
     def _open_platform(self) -> SqliteSocialEngineBase:
         """Build ``platform_class`` over ``db_path``, creating its directory first."""
         if self.platform_class is None:
             raise TypeError(f"{type(self).__name__} declares no platform_class to open.")
+        if not self.db_path:
+            raise ValueError(
+                f"{type(self).__name__} declares platform_class but no db_path: set "
+                "self.db_path (or the db_path field) to the SQLite database to open."
+            )
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         return self.platform_class(self.db_path, use_queue=True)
 
     def shutdown(self) -> None:
-        """Shut the platform engine down (its writer thread and connections); idempotent."""
-        if self._platform is not None:
-            self._platform.shutdown()
+        """Shut the platform engine down (its writer thread and connections); idempotent.
+
+        Never opens an engine that was not used.
+        """
+        if self._platform_engine is not None:
+            self._platform_engine.shutdown()
 
     def _extra_state(self) -> dict[str, Any]:
         """Return subclass state checkpointed beside the database (default: none)."""
@@ -376,6 +408,7 @@ class PlatformBackedSocialApp(SocialBackendApp):
                 "checkpoint does not apply: declare platform_class or override "
                 "get_state()/set_state()."
             )
+        self._platform  # noqa: B018 - open (create) the database before snapshotting it
         return {
             SQLITE_SNAPSHOT_KEY: snapshot_sqlite_database(self.db_path),
             "user_mapping": dict(self._user_mapping),

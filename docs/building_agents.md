@@ -475,6 +475,9 @@ Every provider inherits that shared machinery from `LanguageModel` (no
   (With `requests`, the equivalents are `requests.ConnectionError`/`requests.Timeout`.)
 - **Agent roster** — the run's agent names land on `self.agent_names` once agents
   are built; override `set_agent_roster(names)` (calling `super()`) to index them.
+- **API key** — set a class attribute `api_key_env = "MY_PROVIDER_API_KEY"` on a
+  registered provider so Studio's preflight can warn when the key is missing
+  (`catalog.provider_api_key_env`).
 - **Harness agents** — a provider that speaks OpenAI-compatible HTTP serves
   harness agents by returning `ChatEndpoint(base_url, api_key, model)` from
   `chat_endpoint()`: the Model Proxy forwards to it and the key stays in the

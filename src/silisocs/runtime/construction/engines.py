@@ -125,7 +125,12 @@ def _prepare_branch_chains(
                     )
                 # Config -> callable router; the step strategy runs it at the branch
                 # stage (after earlier hops drain) under any multi_gm* traversal.
-                router = build_router(entry.router_slot)
+                router = build_router(
+                    entry.router_slot,
+                    config_path=(
+                        f"env.gm_orchestration.flow_bindings.flow_to_gms['{flow}'].branch.router"
+                    ),
+                )
                 new_chain.append(replace(entry, router=router))
             else:
                 new_chain.append(entry)

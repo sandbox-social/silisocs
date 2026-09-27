@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 
 from silisocs.environments.backends.base import BackendApp
 from silisocs.environments.gm.components.base import BaseComponent
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.interventions import (
     BanFilterParticipation,
@@ -22,6 +23,7 @@ from silisocs.simulation_engines.policies.participation import (
     ActivityProbabilityParticipation,
     AllParticipation,
 )
+from silisocs.simulation_engines.policies.steps import FlowStepStrategy, MultiGMStepStrategy
 
 
 class _Agent:
@@ -33,7 +35,9 @@ class _Agent:
         self.observations.append(text)
 
 
-class _RecsysComponent:
+class _RecsysComponent(BaseComponent):
+    runtime_tunable = frozenset({"recsys_type"})
+
     def __init__(self) -> None:
         self.recsys_type: str | None = None
 
@@ -70,8 +74,11 @@ class _GM:
         self.update_c: Any = _RecsysComponent()
         self.resolved: list[tuple[str, Any, int]] = []
 
+    # The GM retuning seam, borrowed: this fake is not a full game master.
+    set_component_params = ComponentGameMaster.set_component_params
+
     @property
-    def components(self) -> dict[str, Any]:
+    def _component_registry(self) -> dict[str, Any]:
         return {"observe": self.observe_c, "update": self.update_c}
 
     def resolve_action(self, agent_name: str, action: Any) -> str:
@@ -311,7 +318,8 @@ def test_set_recsys_updates_both_components() -> None:
 def test_set_recsys_no_components_raises() -> None:
     class _Bare:
         name = "bare"
-        components: dict[str, Any] = {}
+        _component_registry: dict[str, Any] = {}
+        set_component_params = ComponentGameMaster.set_component_params
 
     handler = InterventionSchedule.parse(
         OmegaConf.create(
@@ -365,7 +373,31 @@ def test_set_component_params_setter_and_attribute_paths() -> None:
     sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[])
     assert component.recsys_calls == ["twhin"]  # setter convention (set_recsys_type)
     assert component.max_posts == 3  # plain-attribute fallback
-    assert gm.update_c.recsys_type == "twhin"  # duck-typed set_<name> component too
+    assert gm.update_c.recsys_type == "twhin"  # every component declaring it
+
+
+def test_set_component_params_refuses_a_setter_not_declared_runtime_tunable() -> None:
+    # runtime_tunable is the contract: a set_<name> method alone does not opt in.
+    class _SetterOnly(BaseComponent):
+        def set_recsys_type(self, recsys_type: str) -> None:
+            raise AssertionError("undeclared tunable applied")
+
+    gm = _GM()
+    gm.observe_c = gm.update_c = _SetterOnly()
+    with pytest.raises(ValueError, match="accepts parameter"):
+        _params_schedule({"recsys_type": "x"}).apply_due(
+            step=0, engine=_Engine(), game_masters=[gm], agents=[]
+        )
+
+
+def test_set_component_params_without_gm_seam_raises() -> None:
+    class _NoSeam:
+        name = "legacy"
+
+    with pytest.raises(ValueError, match="no set_component_params method"):
+        _params_schedule({"recsys_type": "x"}).apply_due(
+            step=0, engine=_Engine(), game_masters=[_NoSeam()], agents=[]
+        )
 
 
 def test_set_component_params_undeclared_param_raises() -> None:
@@ -453,6 +485,7 @@ class _TurnPolicyEngine:
 
 class _FlowStrategy:
     name = "flow"
+    set_flow_turn_policy = FlowStepStrategy.set_flow_turn_policy
 
     def __init__(self) -> None:
         self.flow_turn_policies: dict[str, Any] = {}
@@ -543,6 +576,7 @@ def test_set_turn_policy_validate_rejects_malformed(action: dict, match: str) ->
 
 class _RouterStrategy:
     name = "multi_gm"
+    set_branch_router = MultiGMStepStrategy.set_branch_router
 
     def __init__(self, flow_chains: dict[str, Any]) -> None:
         self.flow_chains = flow_chains
@@ -996,7 +1030,7 @@ def test_set_recsys_unlatches_disabled_update_component() -> None:
 
 
 def test_custom_handler_must_subclass() -> None:
-    with pytest.raises(ValueError, match="must subclass InterventionHandler"):
+    with pytest.raises(TypeError, match="must subclass InterventionHandler"):
         InterventionSchedule.parse(
             OmegaConf.create(
                 {

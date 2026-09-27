@@ -10,12 +10,13 @@ in below; see that module for the split rationale.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 
+from silisocs.runtime.class_loading import drop_undeclared_optional
+from silisocs.runtime.language_models.base import model_turn_context
 from silisocs.runtime.telemetry import resolve_configured_worker_cap
 from silisocs.runtime.types import ActionOutput, ActionSpec
 from silisocs.simulation_engines.executors import build_turn_executor
@@ -159,27 +160,6 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
                 context=initialization_context,
             )
 
-    @contextlib.contextmanager
-    def _model_runtime_context(
-        self, game_master: Any, agent: Any, action_spec: ActionSpec
-    ) -> Iterator[None]:
-        """Stamp the agent's model with this turn's telemetry context, then clear it."""
-        model = getattr(agent, "model", None)
-        set_ctx = getattr(model, "set_runtime_context", None)
-        clear_ctx = getattr(model, "clear_runtime_context", None)
-        if callable(set_ctx):
-            set_ctx(
-                agent_name=agent.name,
-                episode_idx=_gm_episode_index(game_master),
-                phase="action",
-                action_tag=action_spec.tag,
-            )
-        try:
-            yield
-        finally:
-            if callable(clear_ctx):
-                clear_ctx()
-
     def _observe_phase(self, game_master: Any, agent: Any) -> None:
         """Deliver the GM's pre-action observation to the agent (turn phase 1)."""
         observe_fn = _ensure_gm_method(game_master, "make_observation")
@@ -223,11 +203,16 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
         game_master: Any,
         agent: Any,
         action_spec: ActionSpec,
-        verbose: bool,
+        verbose: bool = False,
         observe_before_action: bool = True,
     ) -> AgentStepResult:
         del verbose
-        with self._model_runtime_context(game_master, agent, action_spec):
+        with model_turn_context(
+            agent,
+            phase="action",
+            episode_idx=_gm_episode_index(game_master),
+            action_tag=action_spec.tag,
+        ):
             if observe_before_action:
                 self._observe_phase(game_master, agent)
             action_output = self._as_action_output(agent.act(action_spec))
@@ -246,7 +231,7 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
         game_master: Any,
         agent: Any,
         action_spec: ActionSpec,
-        verbose: bool,
+        verbose: bool = False,
         observe_before_action: bool = True,
     ) -> AgentStepResult:
         """Async twin of :meth:`run_agent_step`, used by the asyncio turn executor.
@@ -259,7 +244,12 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
         is task-scoped (see ``ContextLocal``), so ``to_thread`` propagates it.
         """
         del verbose
-        with self._model_runtime_context(game_master, agent, action_spec):
+        with model_turn_context(
+            agent,
+            phase="action",
+            episode_idx=_gm_episode_index(game_master),
+            action_tag=action_spec.tag,
+        ):
             if observe_before_action:
                 await asyncio.to_thread(self._observe_phase, game_master, agent)
             # Duck-typed agents that don't subclass the Agent ABC may lack
@@ -308,7 +298,7 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
         step_index: int,
         game_masters: list[Any],
         agents: list[Any],
-        verbose: bool,
+        verbose: bool = False,
     ) -> StepResult:
         for game_master in game_masters:
             set_gm_episode_index(game_master, step_index)
@@ -322,12 +312,20 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
                 update_fn(
                     step=step_index, agents=active_agents, context=self._initialization_context
                 )
-        return self.step_strategy.run(
-            engine=self,
-            step_index=step_index,
-            game_masters=game_masters,
-            agents=active_agents,
-            verbose=verbose,
+        step_run = self.step_strategy.run
+        # ``verbose`` is optional on the StepStrategy contract: passed only where declared.
+        return step_run(
+            **drop_undeclared_optional(
+                step_run,
+                {
+                    "engine": self,
+                    "step_index": step_index,
+                    "game_masters": game_masters,
+                    "agents": active_agents,
+                    "verbose": verbose,
+                },
+                ("verbose",),
+            )
         )
 
     def close(self) -> None:

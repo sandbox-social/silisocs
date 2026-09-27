@@ -13,6 +13,7 @@ pytest.importorskip("matplotlib", reason="default evaluator plotting tests requi
 from silisocs.evaluations.default_evaluators import _build_payload
 from silisocs.evaluations.plots import build_probe_plots
 from silisocs.evaluations.run_artifact import iter_jsonl
+from tests.evaluations._runs import index_run
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -128,6 +129,7 @@ def test_probe_metrics_use_configured_probe_types(tmp_path: Path) -> None:
         }
     }
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    index_run(run_dir)
 
     events = list(_read_jsonl(run_dir / "action_events.jsonl"))
     payload = _build_payload("probe_metrics", events, run_dir)
@@ -181,6 +183,7 @@ def test_probe_type_filtered_mode(tmp_path: Path) -> None:
         }
     }
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    index_run(run_dir)
 
     events = list(_read_jsonl(run_dir / "action_events.jsonl"))
     payload = _build_payload("probe_binary", events, run_dir)
@@ -231,6 +234,7 @@ def test_probe_postprocessor_accepts_nonexistent_output_json_context(tmp_path: P
         }
     }
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    index_run(run_dir)
 
     events = list(_read_jsonl(run_dir / "probe_events.jsonl"))
     output_json = tmp_path / "eval" / "probe_metrics" / "probe_metrics_detailed.json"
@@ -317,6 +321,7 @@ def test_probe_scoring_is_registry_driven_for_custom_and_structured_probes(tmp_p
         }
     }
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    index_run(run_dir)
 
     events = list(_read_jsonl(run_dir / "action_events.jsonl"))
     payload = _build_payload("probe_metrics", events, run_dir)
@@ -342,7 +347,7 @@ def test_probe_lib_module_import_failure_raises(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ImportError, match="definitely.not.a.module"):
-        load_probe_type_map(run_dir)
+        load_probe_type_map(index_run(run_dir))
 
 
 def test_probe_lib_module_import_error_names_the_process_boundary(tmp_path: Path) -> None:
@@ -362,7 +367,7 @@ def test_probe_lib_module_import_error_names_the_process_boundary(tmp_path: Path
     )
 
     with pytest.raises(ImportError) as excinfo:
-        load_probe_type_map(run_dir)
+        load_probe_type_map(index_run(run_dir))
 
     message = str(excinfo.value)
     assert "sys.path" in message

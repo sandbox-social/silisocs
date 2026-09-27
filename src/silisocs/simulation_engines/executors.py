@@ -24,7 +24,15 @@ import threading
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from silisocs.runtime.class_loading import drop_undeclared_optional
 from silisocs.runtime.concurrency import EventLoopThread
+
+# Turn-policy arguments a custom ``run``/``run_async`` may leave undeclared.
+_OPTIONAL_TURN_KWARGS = frozenset({"verbose"})
+
+
+def _turn_kwargs(method: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    return drop_undeclared_optional(method, kwargs, _OPTIONAL_TURN_KWARGS)
 
 
 class ThreadTurnExecutor:
@@ -47,7 +55,7 @@ class ThreadTurnExecutor:
         yield
 
     def turn(self, policy: Any, **kwargs: Any) -> Callable[[], Any]:
-        return functools.partial(policy.run, **kwargs)
+        return functools.partial(policy.run, **_turn_kwargs(policy.run, kwargs))
 
     def semaphore(self, permits: int) -> threading.BoundedSemaphore:
         return threading.BoundedSemaphore(permits)
@@ -123,8 +131,10 @@ class AsyncioTurnExecutor:
         """
         run_async = getattr(policy, "run_async", None)
         if callable(run_async):
-            return await run_async(**kwargs)
-        return await asyncio.to_thread(functools.partial(policy.run, **kwargs))
+            return await run_async(**_turn_kwargs(run_async, kwargs))
+        return await asyncio.to_thread(
+            functools.partial(policy.run, **_turn_kwargs(policy.run, kwargs))
+        )
 
     def semaphore(self, permits: int) -> asyncio.Semaphore:
         # Built off-loop from drain threads: asyncio primitives bind on first await.

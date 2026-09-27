@@ -32,7 +32,7 @@ from silisocs.evaluations.study_matrix import (
     resolve_seeds,
     study_workspace,
 )
-from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS, PYTHON_TOKEN
+from silisocs.studies.evaluation_presets import EVAL_PRESETS, PYTHON_TOKEN
 from silisocs.studies.study_artifacts import load_study_definition
 from silisocs.studies.study_schema import validate_schema
 from silisocs.studies.study_types import (
@@ -227,11 +227,11 @@ def _checkpoint_cadence_overrides(run_defaults: dict[str, Any]) -> dict[str, Any
 
 
 def _with_eval_preset(eval_item: dict[str, Any], source: str) -> dict[str, Any]:
-    """Layer an evaluator entry over its named built-in ``preset``, if any."""
+    """Layer an evaluator entry over its named registered ``preset``, if any."""
     preset = eval_item.get("preset")
     if not preset:
         return eval_item
-    preset_data = BUILTIN_EVAL_PRESETS.get(str(preset))
+    preset_data = EVAL_PRESETS.get(str(preset))
     if preset_data is None:
         raise StudyConfigError(f"Unknown evaluation preset '{preset}' in {source}")
     merged = copy.deepcopy(preset_data)

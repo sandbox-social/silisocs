@@ -17,9 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.runtime.execution.branching import (
-    LAUNCHER_MANAGED_KEYS as _MANAGED_KEYS,
-)
-from silisocs.runtime.execution.branching import (
     BranchPlan,
     override_key,
     plan_branch,
@@ -40,11 +37,6 @@ class PreparedBranch:
     output_dir: Path
     control_path: Path | None
     snapshot: dict[str, Any]
-
-
-def _scalar(value: Any) -> str:
-    """Render a value as Hydra-safe JSON syntax."""
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
 def _argument_key(argument: str) -> str | None:
@@ -84,33 +76,17 @@ def _branch_command(
     interactive: bool,
     start_paused: bool,
 ) -> tuple[list[str], Path | None]:
-    managed = _MANAGED_KEYS | set(plan.override_keys)
-    if plan.mode != "resample":
-        managed = managed - {"seed"}
-    command = [item for item in parent_argv if _argument_key(item) not in managed]
+    replaced = plan.replaced_keys
+    command = [item for item in parent_argv if _argument_key(item) not in replaced]
     command.extend(plan.overrides)
     command.extend(
-        [
-            f"++output_dir={_scalar(str(output_dir))}",
-            f"hydra.run.dir={_scalar(str(output_dir))}",
-            f"sim.checkpoint.source_run={_scalar(str(plan.source_run))}",
-            f"sim.checkpoint.source_step={plan.checkpoint_step}",
-            "sim.checkpoint.auto_resume=false",
-            f"sim.checkpoint.branch.id={_scalar(branch_id)}",
-            f"sim.checkpoint.branch.group_id={_scalar(group_id)}",
-            f"sim.checkpoint.branch.parent_run_id={_scalar(parent_run_id)}",
-            f"sim.checkpoint.branch.checkpoint_step={plan.checkpoint_step}",
-            f"sim.checkpoint.branch.mode={plan.mode}",
-            (
-                "sim.checkpoint.branch.continuation_seed=null"
-                if plan.continuation_seed is None
-                else f"sim.checkpoint.branch.continuation_seed={plan.continuation_seed}"
-            ),
-            f"sim.checkpoint.branch.override_keys={_scalar(plan.override_keys)}",
-        ]
+        plan.launch_overrides(
+            output_dir=output_dir,
+            branch_id=branch_id,
+            group_id=group_id,
+            parent_run_id=parent_run_id,
+        )
     )
-    if plan.continuation_seed is not None:
-        command.append(f"seed={plan.continuation_seed}")
     payload = {"interactive": interactive, "start_paused": start_paused}
     control_path, command = apply_interactive(payload, output_dir, command)
     return command, control_path

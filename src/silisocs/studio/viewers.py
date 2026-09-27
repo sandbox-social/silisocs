@@ -1,7 +1,8 @@
 """Backend-neutral platform-viewer discovery, mounting, and launch planning for Studio.
 
-A run's manifest NAMES its backends and databases (``RunArtifact.game_masters``). How a backend is viewed
-(``VisualizerSpec``: the ASGI factory or the ``python -m`` module) is read from a
+A run's manifest NAMES its backends and databases (``RunArtifact.game_masters``). How a
+backend is viewed (``VisualizerSpec``: the ASGI factory, loaded by
+``environments.backends.viewer.load_viewer_factory``, or the ``python -m`` module) is read from a
 backend class the operator installed — a built-in type, or a class discovered in
 a connected repository — never from run data: a shared or downloaded run
 directory must not be able to make Studio import or execute anything.
@@ -15,26 +16,70 @@ import logging
 import secrets
 import sys
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from silisocs.environments.backends.base import VisualizerSpec
 from silisocs.environments.backends.factory import registered_backend_types, resolve_backend_class
+from silisocs.environments.backends.viewer_source import (
+    GAME_MASTER_ENV,
+    RUN_DIR_ENV,
+    ViewerFactoryError,
+    ViewerSource,
+    load_viewer_factory,
+)
 from silisocs.evaluations.run_artifact import load_run
-from silisocs.runtime.class_loading import load_attr
 
 _log = logging.getLogger("silisocs.studio")
 
 
 @dataclass(frozen=True)
 class RunViewer:
-    """One visualizable database of a run and its installed backend's declaration."""
+    """One viewable game master of a run and its installed backend's declaration."""
 
-    backend_type: str
-    database: Path
+    source: ViewerSource
     spec: VisualizerSpec
+
+    @property
+    def backend_type(self) -> str:
+        return self.source.backend_type
+
+    @property
+    def database(self) -> Path | None:
+        return self.source.database
+
+    @property
+    def game_master(self) -> str:
+        return self.source.game_master
+
+
+def viewer_keys(viewers: list[RunViewer]) -> list[str]:
+    """The route key of each viewer: its backend type, or its GM name when shared.
+
+    A run with one viewer per backend type keeps the ``/api/viewers/<run>/<type>``
+    URLs; two game masters of the same type are addressed by game-master name so
+    the second one stays reachable.
+    """
+    counts: dict[str, int] = {}
+    for viewer in viewers:
+        counts[viewer.backend_type] = counts.get(viewer.backend_type, 0) + 1
+    return [
+        viewer.game_master
+        if counts[viewer.backend_type] > 1 and viewer.game_master
+        else viewer.backend_type
+        for viewer in viewers
+    ]
+
+
+def find_viewer(viewers: list[RunViewer], key: str) -> RunViewer | None:
+    """The viewer a route key names: a game-master name first, else a unique backend type."""
+    by_gm = next((viewer for viewer in viewers if viewer.game_master == key), None)
+    if by_gm is not None:
+        return by_gm
+    by_type = [viewer for viewer in viewers if viewer.backend_type == key]
+    return by_type[0] if len(by_type) == 1 else None
 
 
 def _installed_visualizer(
@@ -59,38 +104,57 @@ def _installed_visualizer(
     return spec if isinstance(spec, VisualizerSpec) else None
 
 
-def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) -> list[RunViewer]:
-    """Visualizable databases of a run, as its manifest declares them.
+def _legacy_database(root: Path, gm_name: str, backend_type: str) -> Path | None:
+    """``<backend_type>.db`` of a run whose manifest predates recorded databases.
 
-    A database path must resolve inside the run directory.
+    Manifests written before game masters recorded ``database`` (mid-2026) name no
+    file; the SQLite backends wrote ``<backend_type>.db`` in the game master's
+    directory (multi-GM layouts) or the run directory. Only that one conventional
+    name is tried — never a glob.
+    """
+    for folder in (root / gm_name, root) if gm_name else (root,):
+        candidate = folder / f"{backend_type}.db"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) -> list[RunViewer]:
+    """Viewable game masters of a run, as its manifest declares them.
+
+    A recorded database must exist inside the run directory; a game master
+    without one is viewable only when its visualizer does not require one. A
+    manifest predating recorded databases (no ``database`` key at all) falls back
+    to the conventional ``<backend_type>.db`` (:func:`_legacy_database`).
     """
     root = Path(run_dir).resolve()
     if not (root / "run_manifest.json").is_file():
         return []
-    found: dict[tuple[str, Path], RunViewer] = {}
+    found: dict[tuple[str, Path | str], RunViewer] = {}
     for gm in load_run(root).game_masters:
-        if not gm.backend_type or gm.database is None:
+        if not gm.backend_type:
             continue
-        path = gm.database.resolve()
-        if not (path.is_relative_to(root) and path.is_file()):
+        database = gm.database
+        if database is None and not gm.database_recorded:
+            database = _legacy_database(root, gm.name, gm.backend_type)
+        database = database.resolve() if database is not None else None
+        if database is not None and not (database.is_relative_to(root) and database.is_file()):
             continue
         spec = _installed_visualizer(gm.backend_type, gm.backend_class_path, installed_classes)
-        if spec:
-            found.setdefault((gm.backend_type, path), RunViewer(gm.backend_type, path, spec))
+        if spec is None:
+            continue
+        if spec.requires_database and database is None:
+            _log.info(
+                "Game master %r (%s) recorded no database; its visualizer requires one "
+                "(declare VisualizerSpec(requires_database=False) for a database-less "
+                "backend), so no platform viewer is offered.",
+                gm.name,
+                gm.backend_type,
+            )
+            continue
+        source = ViewerSource(root, gm.name, gm.backend_type, database)
+        found.setdefault((gm.backend_type, database or gm.name), RunViewer(source, spec))
     return list(found.values())
-
-
-def viewer_app_factory(spec: VisualizerSpec) -> Callable[[str], Any] | None:
-    """Return a visualizer's in-process ASGI factory, or None for subprocess-only."""
-    reference = spec.app_factory
-    if not reference or ":" not in reference:
-        return None
-    module_name, _, attribute = reference.partition(":")
-    try:
-        factory = load_attr(f"{module_name}.{attribute}")
-    except (ImportError, AttributeError):
-        return None  # Fall back to the subprocess launch plan.
-    return factory if callable(factory) else None
 
 
 @dataclass(frozen=True)
@@ -104,9 +168,15 @@ class LaunchPlan:
 
 
 def visualizer_plan(viewer: RunViewer, *, port: int | None = None) -> LaunchPlan:
-    """Build a subprocess launch plan from a backend's declared visualizer."""
+    """Build a subprocess launch plan from a backend's declared standalone viewer."""
     spec = viewer.spec
-    env = {spec.env_var: str(viewer.database)}
+    if not (spec.module and spec.env_var and viewer.database and (port or spec.default_port)):
+        raise ValueError("This backend's viewer declares no standalone server")
+    env = {
+        spec.env_var: str(viewer.database),
+        RUN_DIR_ENV: str(viewer.source.run_dir),
+        GAME_MASTER_ENV: viewer.game_master,
+    }
     if port is not None:
         env[spec.port_env] = str(port)
     missing = None
@@ -156,10 +226,10 @@ class ViewerDispatch:
         with self._lock:
             app = self._apps.get(viewer)
             if app is None:
-                factory = viewer_app_factory(viewer.spec)
+                factory = load_viewer_factory(viewer.spec)
                 if factory is None:
                     return None
-                app = self._apps[viewer] = factory(str(viewer.database))
+                app = self._apps[viewer] = factory(viewer.source)
             return app
 
     def close(self) -> None:
@@ -196,7 +266,13 @@ class ViewerDispatch:
             await _send_plain(send, 307, b"", [(b"location", location.encode("latin-1"))])
             return
         # Building the app imports the factory and opens the database: off the loop.
-        app = await asyncio.to_thread(self._app_for, viewer)
+        try:
+            app = await asyncio.to_thread(self._app_for, viewer)
+        except ViewerFactoryError as exc:
+            await _send_plain(
+                send, 500, str(exc).encode("utf-8"), [(b"content-type", b"text/plain")]
+            )
+            return
         if app is None:
             await _send_plain(send, 404, b"This viewer is not an ASGI app", [])
             return

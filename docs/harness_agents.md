@@ -39,7 +39,7 @@ engine → GM.run_agent_step(agent)
                                        → model → … → done   (bounded by max_iterations)
                        returns ActionOutput(text=<final message>,
                                             structured={"harness_turn": {...}})
-  harness resolve    → records the turn summary; signals completion
+  gm.resolve_action  → records the turn summary; signals completion
 ```
 
 Consequences:
@@ -50,8 +50,9 @@ Consequences:
   forwards to the backend's own `invoke_action_detailed` — so the backend's
   `enabled_actions`/`excluded_actions` catalog restriction, actor-argument injection,
   and `action_events.jsonl` logging behave exactly as for a native turn. The GM
-  resolve component's per-flow `flow_action_filters` apply too: a filtered action is
-  neither offered to the harness nor executable.
+  resolve component's per-flow `flow_action_filters` apply too (the surface asks the
+  resolve component's public `action_allowed`, so a custom resolve filters the same
+  way): a filtered action is neither offered to the harness nor executable.
 - A tool call is `ok` only when the backend **committed** it; the turn's committed
   count excludes the rest. Calls the Bridge refuses — an action not in the offered
   tools, arguments that do not match its schema, a reserved actor argument, a
@@ -89,13 +90,15 @@ other provider fails at startup rather than silently scripting a real run.
 
 How it works without any GM config:
 
-- The **default action-prompt component** binds the per-turn Tool Bridge into the action
-  spec for any acting agent that declares `wants_tool_surface` (harness agents do; native
-  agents don't, so existing scenarios are byte-for-byte unchanged), regardless of the
-  GM's tool-calling mode.
+- The **game master** binds the per-turn Tool Bridge into the action spec — whatever
+  action-prompt component (built-in or custom) built it — for any acting agent that
+  declares `wants_tool_surface` (harness agents do; native agents don't, so existing
+  scenarios are byte-for-byte unchanged), regardless of the GM's tool-calling mode. The
+  spec becomes a plain text prompt carrying the surface; tool schemas meant for native
+  tool-calling agents are dropped.
 - A harness turn's `ActionOutput` is **self-describing** (it carries a `harness_turn`
-  payload), so the shared resolve base records it uniformly — **any** resolve
-  (`parsed_action`, `tool_calling`, …) handles harness output. No harness resolve
+  payload), so the game master records it before the resolve component is called —
+  **any** resolve, built-in or custom, serves harness agents. No harness resolve
   component, no fallback wiring, no validation.
 
 ### Available harness agents
@@ -115,10 +118,10 @@ a native agent.
 
 ### Mixed native + harness populations
 
-One game master hosts both harness and native agents with no special config: the shared
-resolve base records harness output (self-describing) and passes native output through to
-the normal resolve, and the default action-prompt gives each agent the right spec (a Tool
-Bridge for harness agents, the standard prompt/tool-schemas for native agents).
+One game master hosts both harness and native agents with no special config: the game
+master records harness output (self-describing) and passes native output through to the
+normal resolve, and gives each agent the right spec (a Tool Bridge for harness agents,
+the action-prompt component's standard prompt/tool-schemas for native agents).
 
 ### Multi-GM chains
 
@@ -143,7 +146,7 @@ Harness agents answer evaluation probes two ways, selected by `params.probe_mode
   adapter that has no `run_probe` fails at construction rather than quietly answering
   through the model.
 
-A turn is exactly a spec carrying a Tool Bridge (the default action-prompt binds one).
+A turn is exactly a spec carrying a Tool Bridge (the game master binds one).
 Every other spec — a probe, a seed-post request, an `agent_choice` routing question, or
 a custom component's question — is one-shot and takes this path, never a harness turn:
 a turn would consume the observations buffered for the agent's next real turn. With

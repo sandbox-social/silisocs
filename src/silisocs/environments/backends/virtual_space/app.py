@@ -121,8 +121,16 @@ class VirtualSpaceApp(BackendApp):
             for event in state.get("events", [])
         ]
 
-    def observe(self, actor_name: str, **kwargs: Any) -> str:
-        limit = int(kwargs.get("limit", self.recent_event_limit) or self.recent_event_limit)
+    def observe(
+        self,
+        actor_name: str,
+        *,
+        step: int | None = None,
+        flow_tag: str = "default",
+        limit: int | None = None,
+    ) -> str:
+        del step, flow_tag
+        limit = int(limit or self.recent_event_limit)
         location = self._locations.get(actor_name)
         if location is None:
             return f"Unknown virtual-space participant: {actor_name}"

@@ -31,6 +31,7 @@ from silisocs.evaluations.run_artifact import RunArtifact, load_study
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.text import normalize_binary, parse_number
+from tests.evaluations._runs import index_run
 
 
 @pytest.mark.parametrize(
@@ -79,6 +80,7 @@ def _write_probe_config(run_dir: Path, probes: dict[str, Any]) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config = {"eval": {"probes": {"probes": probes}}}
     (run_dir / "effective_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    index_run(run_dir)
 
 
 def test_choice_answers_are_recorded_verbatim_for_plots(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ any backend implementation.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Mapping
@@ -102,6 +103,51 @@ class BranchPlan:
     def override_keys(self) -> list[str]:
         """Return the config keys this branch deliberately changes."""
         return [override_key(item) for item in self.overrides]
+
+    @property
+    def replaced_keys(self) -> frozenset[str]:
+        """Keys a launcher strips from the parent's argv before appending the child's.
+
+        The launcher-managed keys plus the user's overrides; an exact continuation
+        keeps the parent's ``seed`` (only ``resample`` replaces it).
+        """
+        keys = LAUNCHER_MANAGED_KEYS | set(self.override_keys)
+        return keys if self.mode == "resample" else keys - {"seed"}
+
+    def launch_overrides(
+        self, *, output_dir: str | Path, branch_id: str, group_id: str, parent_run_id: str
+    ) -> list[str]:
+        """The Hydra overrides that turn a parent's launch command into this child's.
+
+        Append them (after :attr:`overrides`) to the parent argv with every
+        :attr:`replaced_keys` assignment removed. Values render as JSON scalars,
+        which Hydra parses back unchanged.
+        """
+        lineage = {
+            "id": branch_id,
+            "group_id": group_id,
+            "parent_run_id": parent_run_id,
+            "checkpoint_step": self.checkpoint_step,
+            "mode": self.mode,
+            "continuation_seed": self.continuation_seed,
+            "override_keys": self.override_keys,
+        }
+        assignments: dict[str, Any] = {
+            "++output_dir": str(output_dir),
+            "hydra.run.dir": str(output_dir),
+            "sim.checkpoint.source_run": str(self.source_run),
+            "sim.checkpoint.source_step": self.checkpoint_step,
+            "sim.checkpoint.auto_resume": False,
+            **{f"sim.checkpoint.branch.{name}": lineage[name] for name in _LINEAGE_FIELDS},
+        }
+        if self.continuation_seed is not None:
+            assignments["seed"] = self.continuation_seed
+        return [f"{key}={override_scalar(value)}" for key, value in assignments.items()]
+
+
+def override_scalar(value: Any) -> str:
+    """Render a value as Hydra-safe JSON syntax (quoted strings, ``null``, lists)."""
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
 def override_key(override: str) -> str:

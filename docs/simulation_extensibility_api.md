@@ -134,7 +134,8 @@ Three bases, in order of how much they give you:
 - `PlatformBackedSocialApp` — a `SocialBackendApp` subclass for backends whose
   social state lives in a local SQLite platform engine. Declare the engine class
   as `platform_class` and its database as `db_path`; the base opens the engine
-  (`self._platform`), shuts it down, and checkpoints it (database snapshot plus
+  (`self._platform`) lazily on first use (so `db_path` may be set after
+  `super().__init__()`), shuts it down, and checkpoints it (database snapshot plus
   the account mapping; add your own attributes through `_extra_state` /
   `_apply_extra_state`). You also inherit accounts, `get_timeline_mode`,
   `update_recommendations`, and `recsys_active_types`. `twitter_like` and
@@ -172,9 +173,18 @@ Direct GM methods live on `ComponentGameMaster`. `MultiFlowGameMaster` keeps
 the same public methods and routes component slots by agent flow:
 
 - `acting_agents(...)`: chooses active actors.
-- `action_prompt(agent_name)`: emits typed `ActionSpec`.
+- `action_prompt(agent_name)`: emits typed `ActionSpec`. The GM stamps the
+  resolve component's `action_format`, and binds a harness Tool Bridge for an
+  agent declaring `wants_tool_surface`, onto whatever spec the action-prompt
+  component built.
 - `make_observation(agent_name)`: computes per-agent observation text.
-- `resolve_action(agent_name, action)`: dispatches typed `ActionOutput`.
+- `resolve_action(agent_name, action)`: dispatches typed `ActionOutput`. A
+  harness turn's `harness_turn` payload is recorded here before any resolve
+  component is called.
+- `set_component_params(params, *, role=None)`: retunes components mid-run
+  through their declared `runtime_tunable` names; returns the names applied (the
+  `set_component_params` intervention goes through it).
+- `rebuild_component(role_key, slot_cfg)`: hot-swaps one stateless component.
 - `update(step, agents, context)`: runs pre-turn environment updates.
 - `initialize(agents, context)`: initializes backend/app state through the
   Game Master's `components.initialize` slot.
@@ -194,13 +204,15 @@ and component constructors.
 
 Factory module: `src/silisocs/environments/gm/components/factory.py`
 
-Public builders:
+Every role is one entry in `ROLE_SPECS` (base class, built-ins, default, runtime
+kwargs) and builds through `build_component(role, slot, wiring, config_path=...)` /
+`build_role_components(...)` on `runtime.class_loading.build_slot`
+(`build_role_components` also builds a multi-instance slot's named instances).
+Public single-component builders:
 
 - `build_initialize_component(...)`
-- `build_initialize_components(...)`
 - `build_action_prompt_component(...)`
 - `build_observe_component(...)`
-- `build_observe_components(...)`
 - `build_resolve_component(...)`
 - `build_next_acting_component(...)`
 - `build_update_component(...)`
@@ -217,9 +229,13 @@ Config schema pattern:
 ```
 
 Each role is a [slot](configuration.md#slots). Runtime-injected values such as
-`model`, `agent_names`, and app handles are filtered out when a constructor does
-not accept them. Observe components that explicitly accept `observation_params`
-may use `params` as a forwarded observation-settings bag.
+`model`, `agent_names`, and app handles are passed only when a constructor
+declares them; a `params` key that shadows one, or that the class does not accept,
+fails naming the slot path (`env.gm.components.<role>.params`). The
+`app_observation` component forwards its `params` to the backend's
+`observe(...)` and validates them against that method's declared keyword
+parameters at build (the old `observation_params=` bag raises a migration
+`TypeError`).
 
 Built-in component names:
 
@@ -242,8 +258,18 @@ Subcomponent interfaces in `components/base.py`:
 - `NextActingComponent.select_acting(candidates, *, step)` (default delegates to
   the legacy `acting_agent_names()`)
 - `ActionPromptComponent.action_prompt(agent_name)`
-- `ObservationComponent.make_observation(agent_name)`
-- `ResolveComponent.resolve_action(agent_name, action)`
+- `ObservationComponent.make_observation(agent_name)` (the native base in
+  `components/observe.py` owns the backend, flow tags and the
+  `episode_observation_flows` short-circuit; subclasses implement
+  `observe_agent(agent_name, flow)`). The game master never calls it for an
+  agent whose class declares `wants_episode_observation = True` (FixedAgent):
+  that agent gets `EPISODE: <n>` directly.
+- `ResolveComponent.resolve_action(agent_name, action)`, plus the shared per-flow
+  filter the GM binds from the slot's `flow_action_filters`:
+  `set_flow_action_filters(...)`, `action_allowed(agent_name, action_name)`,
+  `reject_filtered_action(...)`. A resolver returns a `ResolveReport` with
+  `finished=` set so turn policies know the turn ended (`FINISH_TOKENS` in
+  `runtime/types.py`).
 - `UpdateComponent.update(step, agents, context)`
 
 Default baselines are available for backends that only need `BackendApp`:
@@ -255,7 +281,9 @@ Default baselines are available for backends that only need `BackendApp`:
   timeline logic; activity models live in
   `silisocs.simulation_engines.policies.participation`.
 - `AppObservationComponent` delegates to `BackendApp.observe(...)`.
-- `EpisodeObservation` returns episode-index observations for scripted flows.
+- `EpisodeObservation` (built-in `episode_only`) returns `EPISODE: <n>` for
+  scripted flows: to every agent routed to it, or, with `episode_observation_flows`
+  set, only to agents of the listed flows.
 - generic action and tool-calling resolvers dispatch backend actions discovered
   through `@app_action`.
 - `AppUpdateComponent` delegates to `BackendApp.update(...)`.
@@ -350,7 +378,7 @@ def run(
     step_index: int,
     game_masters: list[Any],
     agents: list[Any],
-    verbose: bool,
+    verbose: bool = False,  # optional: passed only when declared
 ) -> StepResult: ...
 ```
 
@@ -384,12 +412,14 @@ def run(
     game_master: Any,
     agent: Any,
     action_spec: Any,
-    verbose: bool,
+    verbose: bool = False,  # optional: passed only when declared
 ) -> str: ...
 ```
 
 Most custom turn policies should call
-`engine.run_agent_step(game_master=..., agent=..., action_spec=..., verbose=...)`.
+`engine.run_agent_step(game_master=..., agent=..., action_spec=...)` (`verbose`
+is optional there and defaults to `False`; a policy or strategy `run` receives it
+only when it declares the parameter).
 That helper performs observation, `agent.act(...)`, GM resolution, and result
 observation. A custom turn policy may bypass it only when it intentionally owns
 the full observe/act/resolve cycle.
@@ -434,9 +464,12 @@ call runs unlocked; the follow-up per-chosen-GM turn selection runs under that G
 lock), and *validation* of the returned assignment (every agent covered, every GM
 a real choice). Everything else the router does itself — read `gms[...].backend`,
 build an `ActionSpec` and call `agent.act(...)`, decide from `ctx.seed`. There are
-no capability flags, no context facade, and no engine-provided ask helper. The
-shared `match_choice(answer, choices)` helper (exact → case-insensitive →
-contained-once) is importable for routers that ask agents free-text questions.
+no capability flags, no context facade, and no engine-provided ask helper. Two
+helpers are re-exported from `routers.py` for routers that ask agents questions:
+wrap each `agent.act(...)` in `model_turn_context(agent, phase="routing",
+episode_idx=ctx.step)` so the call reaches usage and retry telemetry, and parse a
+free-text answer with `match_choice(answer, choices)` (exact, then whole words
+longest first; never a substring).
 
 Built-ins:
 

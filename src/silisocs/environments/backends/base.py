@@ -50,23 +50,31 @@ _REPLAY_EPISODE: ContextVar[tuple[int | None] | None] = ContextVar(
 class VisualizerSpec:
     """How a backend's optional read-only visualizer is served.
 
-    Two delivery paths, in preference order:
+    Every field is optional; declare the delivery path(s) your viewer has:
 
-    ``app_factory`` (``"module:function"``) names a callable taking a database
-    path and returning an ASGI app. A host that already speaks ASGI — Studio —
-    mounts it in-process: same origin, no subprocess, no port, no readiness
-    race. This is the path every shipped visualizer takes.
+    ``app_factory`` (``"module:function"``) names a callable taking a
+    :class:`~silisocs.environments.backends.viewer.ViewerSource` (the run
+    directory, the game master, and its database if it has one) and returning
+    an ASGI app. Studio mounts it in-process: same origin, no subprocess, no
+    port, no readiness race. This is the path every shipped visualizer takes,
+    and the only one a backend without a database (an in-memory backend
+    rendering from checkpoints or event logs; ``requires_database=False``) can
+    use.
 
     ``module``/``env_var``/``default_port``/``port_env`` describe the standalone
-    ``python -m`` server. It backs ``python -m ...visualizer.server`` and remains
-    the fallback for visualizers that are not ASGI apps.
+    ``python -m <module>`` server: ``env_var`` names the database it opens and
+    ``port_env`` (default ``SILISOCS_VIEWER_PORT``) overrides ``default_port``.
+    :func:`~silisocs.environments.backends.viewer.run_standalone` serves an
+    ``app_factory`` that way; ``module`` is also the fallback Studio launches for
+    a viewer that is not an ASGI app.
     """
 
-    env_var: str
-    module: str
-    default_port: int
+    env_var: str | None = None
+    module: str | None = None
+    default_port: int | None = None
     port_env: str = "SILISOCS_VIEWER_PORT"
     app_factory: str | None = None
+    requires_database: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -581,9 +589,17 @@ class BackendApp(metaclass=abc.ABCMeta):
         self.set_state(own_state)
         self._restore_committed_events(events)
 
-    def observe(self, actor_name: str, **kwargs: Any) -> str:
-        """Return a domain-specific observation string for an actor."""
-        del actor_name, kwargs
+    def observe(
+        self, actor_name: str, *, step: int | None = None, flow_tag: str = "default"
+    ) -> str:
+        """Return a domain-specific observation string for an actor.
+
+        The ``app_observation`` component calls it with the current episode ``step``
+        and the actor's ``flow_tag``. An override declares any extra keyword params it
+        reads (e.g. ``limit``); the component forwards its config ``params`` to them
+        and refuses, at build, a param the signature does not declare.
+        """
+        del actor_name, step, flow_tag
         return ""
 
     def shutdown(self) -> None:

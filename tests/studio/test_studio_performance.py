@@ -431,3 +431,19 @@ deferred = [name for name in engine_tree if name in sys.modules]
 assert not deferred, deferred
 """
     subprocess.run([sys.executable, "-c", program], check=True)
+
+
+def test_artifact_fingerprint_covers_every_event_stream(tmp_path):
+    """Probe/harness rows landing after the last action still invalidate the cache."""
+    from silisocs.studio.catalog import _action_events_signature
+
+    (tmp_path / "run_manifest.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "action_events.jsonl").write_text("{}\n", encoding="utf-8")
+    before = _action_events_signature(tmp_path)
+    (tmp_path / "probe_events.jsonl").write_text("{}\n", encoding="utf-8")
+    assert _action_events_signature(tmp_path) != before
+    gm = tmp_path / "gm_a"
+    gm.mkdir()
+    after_probe = _action_events_signature(tmp_path)
+    (gm / "harness_events.jsonl").write_text("{}\n", encoding="utf-8")
+    assert _action_events_signature(tmp_path) != after_probe

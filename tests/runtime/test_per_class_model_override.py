@@ -494,3 +494,39 @@ def test_constructor_params_strips_only_model_block() -> None:
     assert out == {"name": "gm", "sequence": 2, "other": "keep"}
     # The spec itself is untouched — the model directive survives for restore/dedup.
     assert spec.params["model"] == {"name": "m", "temperature": 0.1}
+
+
+class _MinimalGameMaster:
+    """A custom GM that declares only what it uses (no ``components_path``)."""
+
+    def __init__(self, *, name: str, model: Any = None, agents: Any = None) -> None:
+        self.name = name
+
+    def initialize(self, *args: Any, **kwargs: Any) -> None: ...
+
+    def update(self, *args: Any, **kwargs: Any) -> None: ...
+
+    def acting_agents(self, *args: Any, **kwargs: Any) -> list[Any]:
+        return []
+
+    def action_prompt(self, *args: Any, **kwargs: Any) -> Any: ...
+
+    def make_observation(self, *args: Any, **kwargs: Any) -> str:
+        return ""
+
+    def resolve_action(self, *args: Any, **kwargs: Any) -> str:
+        return ""
+
+
+def test_a_custom_game_master_need_not_declare_framework_bookkeeping_kwargs() -> None:
+    from silisocs.runtime.construction.assembly import RuntimeObjects, add_game_master
+    from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
+
+    spec = RuntimeSpec(
+        role=RuntimeRole.GAME_MASTER,
+        class_path=f"{__name__}._MinimalGameMaster",
+        params={"name": "gm", "components_path": "env.gm_orchestration.gms[0].components"},
+    )
+    runtime = RuntimeObjects()
+    add_game_master(runtime=runtime, spec=spec, models={"m": None}, object_to_model={"gm": "m"})  # type: ignore[dict-item]
+    assert runtime.game_masters[0].name == "gm"

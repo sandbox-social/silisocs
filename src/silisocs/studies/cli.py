@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.runtime.io import append_jsonl_line
+from silisocs.runtime.plugins import load_plugins
 from silisocs.runtime.provenance import environment_provenance as _environment_provenance
 from silisocs.studies.execute import (
     enrich_study_with_results,
@@ -95,6 +96,9 @@ def _load_study(args: argparse.Namespace) -> _LoadedStudy:
     path = resolve_study_definition_path(Path(args.study).resolve())
     repo_root = Path(args.repo_root).resolve()
     data = load_yaml(path)
+    # Installed ``silisocs.plugins`` entry points register their evaluation presets
+    # (and other registries) before the plan resolves ``preset:`` names.
+    load_plugins(None)
     all_specs, eval_specs, study = expand_runs(path, data, repo_root)
     specs = filter_run_specs(all_specs, **_selection_filters(args))
     return _LoadedStudy(path, repo_root, data, study, eval_specs, all_specs, specs)

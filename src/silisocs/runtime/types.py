@@ -41,6 +41,14 @@ RUNTIME_OWNED_ACTION_PARAMS = frozenset({RUNTIME_AGENT_PARAM})
 # agent activity apart from it; see ``silisocs.evaluations.normalize.is_agent_event``.
 SYSTEM_ACTOR = "system"
 
+# The agent outputs / action names that signal "done for this step" (the backend's
+# ``FINISHED`` control action and its spellings), upper-cased. Resolve components
+# recognise them and report ``ResolveReport.finished``; per-flow action filters never
+# block them, so an open-ended turn can always end.
+FINISH_TOKENS = frozenset(
+    {"FINISHED", "FINISH", "FINISH_ACTION_EPISODE", "FINISHED ACTION EPISODE"}
+)
+
 
 class ActionFormat(StrEnum):
     """The grammar the GM's resolve component reads an agent's action in.
@@ -267,15 +275,27 @@ class ResolveReport(str):
     that want the counts read ``.committed`` / ``.attempted`` (``None`` = unknown, e.g.
     a resolver that can't report per-call outcomes, in which case the policy falls back
     to counting emitted actions).
+
+    ``finished`` is the turn-ending signal: True when the resolved action was the finish
+    signal (one of :data:`FINISH_TOKENS`, or a completed harness turn), False when a
+    non-finish action was resolved, ``None`` when the resolver cannot tell (a turn policy
+    then falls back to scanning the text).
     """
 
     committed: int | None
     attempted: int | None
+    finished: bool | None
 
     def __new__(
-        cls, value: str = "", *, committed: int | None = None, attempted: int | None = None
+        cls,
+        value: str = "",
+        *,
+        committed: int | None = None,
+        attempted: int | None = None,
+        finished: bool | None = None,
     ) -> ResolveReport:
         report = super().__new__(cls, value)
         report.committed = committed
         report.attempted = attempted
+        report.finished = finished
         return report

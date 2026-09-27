@@ -424,7 +424,9 @@ If your backend instead wraps a local SQLite platform engine, subclass
 `PlatformBackedSocialApp` and declare `platform_class` (your
 `SqliteSocialEngineBase` subclass) and `db_path`: the base builds
 `platform_class(db_path, use_queue=True)` into `self._platform` (creating the
-database directory), shuts it down in `shutdown()`, and checkpoints it — the
+database directory) lazily, on the first use of `self._platform` — so set
+`self.db_path` before or after `super().__init__()`, whichever reads naturally;
+a missing `db_path` raises on that first use. It shuts it down in `shutdown()`, and checkpoints it — the
 database snapshot plus the account mapping, with `provides_checkpoint_state` and
 `supports_checkpoint_branching` already `True`. Checkpoint any extra attribute
 of your own through the `_extra_state()` / `_apply_extra_state(state)` hooks
@@ -540,7 +542,9 @@ where the mistake is, rather than showing up as missing output later).
 A backend needs **no database**. `db_path` belongs to the SQLite backends, not to
 `BackendApp`: keep state in memory, snapshot it through `get_state`/`set_state`,
 and every other layer follows — the manifest records no database, and Studio's
-Platform tab shows an empty state instead of a viewer. `resource_market` and
+Platform tab shows an empty state instead of a viewer, unless the backend declares
+a `VisualizerSpec(requires_database=False)` viewer that renders from the run
+directory (see the viewer section below). `resource_market` and
 `virtual_space` are both in-memory backends and are the reference to copy. If you
 *do* hold a database, expose its path as `self.db_path` so the manifest can record
 it (viewer discovery reads it from there).
@@ -779,10 +783,18 @@ they open immediately; a viewer that is not an ASGI app is launched as a
 subprocess on a dynamic port instead. The same path works during Watch mode and
 for finished runs without backend-name branches in Studio.
 
-A viewer is an ordinary FastAPI app built by a factory — `create_viewer_app(db_path)`
-— which the standalone `python -m ...visualizer.server` entry point uses too, so
-one implementation serves both. Its pages address assets relatively so they work
-at `/` and under Studio's mount prefix.
+A viewer is an ordinary FastAPI app built by a factory —
+`create_viewer_app(source: ViewerSource)` — on the public helpers in
+`silisocs.environments.backends.viewer`: `build_viewer_app` supplies the page
+shell, shared assets (including the view-stack navigation in `viewer.js`), and
+connection cleanup, and `run_standalone(spec)` backs the
+`python -m ...visualizer.server` entry point from the backend's own
+`VisualizerSpec` (database variable and port), so one implementation serves both.
+Its pages address assets relatively so they work at `/` and under Studio's mount
+prefix. Every `VisualizerSpec` field is optional; a backend without a database
+declares `requires_database=False` and renders from `source.run_dir` (checkpoints
+or event logs). Writing one is covered in [Studio → Optional platform
+visualizer](studio.md#optional-platform-visualizer).
 
 ### Twitter-like Visualizer
 

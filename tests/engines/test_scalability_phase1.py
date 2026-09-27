@@ -99,7 +99,7 @@ def test_run_step_passes_active_roster_to_gm_update() -> None:
         def __init__(self) -> None:
             self.roster: list[str] | None = None
 
-        def run(self, *, engine, step_index, game_masters, agents, verbose) -> StepResult:
+        def run(self, *, engine, step_index, game_masters, agents, verbose=False) -> StepResult:
             del engine, step_index, game_masters, verbose
             self.roster = [agent.name for agent in agents]
             return StepResult(skipped=True)

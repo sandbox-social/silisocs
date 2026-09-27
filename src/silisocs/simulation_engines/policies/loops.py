@@ -50,10 +50,14 @@ def await_step_permission(engine: Any, step: int) -> bool:
     ``False``, and the strategy inherits play/pause/step/stop
     (``sim.engine.control``) for free. Returns ``True`` immediately when no gate
     is attached — the default for a non-interactive run — so a strategy that
-    calls it costs nothing when control is off.
+    calls it costs nothing when control is off. When the gate holds ``step`` it
+    first emits a ``held`` run event (see :func:`emit_run_event`), so observers read
+    "paused" from ``run_events.jsonl`` rather than inferring it.
     """
     gate = getattr(engine, "step_gate", None)
-    return True if gate is None else bool(gate.await_turn(step))
+    if gate is None:
+        return True
+    return bool(gate.await_turn(step, on_hold=lambda: emit_run_event(engine, "held", step=step)))
 
 
 def emit_run_event(engine: Any, kind: str, **fields: Any) -> None:

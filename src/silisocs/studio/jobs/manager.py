@@ -18,8 +18,9 @@ from typing import Any
 import psutil
 import yaml
 
-from silisocs.evaluations.run_artifact import RunStatus, load_run
-from silisocs.runtime.io.atomic import write_json_atomic
+from silisocs.evaluations.run_artifact import load_run
+from silisocs.runtime.execution.manifest import mark_run_failed
+from silisocs.runtime.execution.run_events import RUN_EVENTS_FILENAME
 from silisocs.runtime.io.redaction import redact_secrets
 from silisocs.studio.jobs.store import Job, JobStore
 from silisocs.studio.jobs.tail import checkpoint_finished_step
@@ -30,25 +31,63 @@ _log = logging.getLogger("silisocs.studio")
 # A recorded start time identifies a PID only this closely: PIDs are reused,
 # and after a reboot a stale job row could otherwise name someone else's process.
 _PID_IDENTITY_TOLERANCE_SECONDS = 2.0
+# Enough of run_events.jsonl's end to hold its newest (small) row.
+_RUN_EVENT_TAIL_BYTES = 4096
+
+
+def _last_run_event(output_dir: Path) -> dict[str, Any] | None:
+    """The newest row of a run's ``run_events.jsonl``; None before the runner wrote one."""
+    path = output_dir / RUN_EVENTS_FILENAME
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, path.stat().st_size - _RUN_EVENT_TAIL_BYTES))
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # a torn last line, or the cut-off first one
+        if isinstance(row, dict):
+            return row
+    return None
+
+
+def _written_by_this_job(row: dict[str, Any], job: Job) -> bool:
+    """Whether a run-event row postdates the job's process start (not a prior attempt's)."""
+    ts = row.get("ts")
+    if job.started_at is None or not isinstance(ts, (int, float)):
+        return True
+    return float(ts) >= float(job.started_at) - _PID_IDENTITY_TOLERANCE_SECONDS
 
 
 def _held(job: Job) -> bool:
     """Whether an interactive run is waiting at an episode boundary (paused).
 
-    Held means the control target (or the start-paused hold before episode 0)
-    is at or below the next episode the run's per-step checkpoints say it
-    reached; a running episode is never held.
+    The runner says so itself: its newest run event is ``held`` while the step
+    gate blocks. A resumed run appends to the SAME feed, so a row written before
+    this job's process started (the previous attempt's last ``held``) is stale and
+    ignored. Before the runner has written any run event of its own (still
+    starting, or launched by a release that predates the feed), held means the
+    control target (or the start-paused hold before episode 0) is at or below the
+    next episode its per-step checkpoints say it reached.
     """
+    if not job.output_dir:
+        return False
+    output_dir = Path(job.output_dir)
+    last = _last_run_event(output_dir)
+    if last is not None and _written_by_this_job(last, job):
+        return last.get("kind") == "held"
     try:
         target = json.loads(Path(str(job.control_path)).read_text(encoding="utf-8")).get("target")
     except FileNotFoundError:
-        paused = START_PAUSED_OVERRIDE in job.command.get("argv", [])
-        target = 0 if paused else None
+        target = 0 if START_PAUSED_OVERRIDE in job.command.get("argv", []) else None
     except (OSError, ValueError, AttributeError):
         return False
-    if not isinstance(target, int) or isinstance(target, bool) or not job.output_dir:
+    if not isinstance(target, int) or isinstance(target, bool):
         return False
-    return checkpoint_finished_step(Path(job.output_dir)) + 1 >= target
+    return checkpoint_finished_step(output_dir) + 1 >= target
 
 
 def _slots(job: Job) -> int:
@@ -355,23 +394,21 @@ class JobManager:
             # Writing a terminal job's control file would return 200 while doing
             # nothing; refuse loudly instead.
             raise ValueError(f"Job is {job.status}; run controls only apply to a live job")
+        # Lazy: the engine package imports the whole engine tree, which Studio's
+        # bind path must not pay for (tests/studio/test_studio_performance.py).
+        from silisocs.simulation_engines.control import write_control_file  # noqa: PLC0415
+
         if command.get("stopped"):
-            state: dict[str, Any] = {"stopped": True}
             if job.status == "queued":
                 # The runner discards a stop file at startup, so a queued run is
                 # ended by never starting it.
                 self.stop(job_id)
-                return {"job": job_id, **state}
+                return {"job": job_id, "stopped": True}
+            state = write_control_file(job.control_path, stopped=True)
         elif "target" in command:
-            target = command["target"]
-            if target is not None and (isinstance(target, bool) or not isinstance(target, int)):
-                raise ValueError("target must be an integer or null")
-            state = {"target": target}
+            state = write_control_file(job.control_path, target=command["target"])
         else:
             raise ValueError("control requires 'target' or 'stopped'")
-        path = Path(job.control_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(path, state, indent=None)
         return {"job": job_id, **state}
 
     def reconcile(self) -> None:
@@ -394,21 +431,15 @@ class JobManager:
 
     @staticmethod
     def _finalize_run_manifest(output_dir: str | None, reason: str) -> None:
-        """Mark a dead job's still-``running`` manifest as failed, with the reason.
+        """Mark a dead job's still-``running`` run as failed, with the reason.
 
-        The manifest is the archive's source of truth: without this, a run whose
-        process died (crash, kill, host reboot) lists as running forever. A
-        manifest that is missing or already terminal is left alone; one that
-        cannot be rewritten is logged.
+        Without this, a run whose process died (crash, kill, host reboot) lists as
+        running forever. A manifest that cannot be rewritten is logged.
         """
-        if not output_dir or not (Path(output_dir) / "run_manifest.json").is_file():
+        if not output_dir:
             return
         try:
-            artifact = load_run(output_dir)
-            if artifact.status != RunStatus.RUNNING:
-                return
-            manifest = {**artifact.manifest, "status": str(RunStatus.FAILED), "error": reason}
-            write_json_atomic(Path(output_dir) / "run_manifest.json", manifest)
+            mark_run_failed(output_dir, reason)
         except (OSError, ValueError) as exc:
             _log.warning("Could not mark %s failed (%s): %s", output_dir, reason, exc)
 

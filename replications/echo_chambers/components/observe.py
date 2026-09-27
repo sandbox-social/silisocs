@@ -25,7 +25,7 @@ class EchoChamberObservation(ObservationComponent):
         timeline_posts: int | None = None,
     ) -> None:
         del call_to_make_observation, timeline_mode, recsys_type, timeline_config, timeline_posts
-        super().__init__(model=model, agent_names=agent_names, components=())
+        super().__init__(model=model, agent_names=agent_names)
         self._backend = backend
 
     def make_observation(self, agent_name: str) -> str:

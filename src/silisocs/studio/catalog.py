@@ -9,7 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from silisocs.evaluations.action_events import resolve_action_event_files
+from silisocs.evaluations.action_events import EVENT_STREAMS, resolve_stream_files
 from silisocs.evaluations.run_artifact import RunArtifact, load_run
 
 # A run is defined by its manifest: the run root is the one directory that holds
@@ -27,7 +27,7 @@ _discovery_cache: dict[tuple[Path, Path], tuple[float, list[RunRecord]]] = {}
 # ``RunArtifact.actions`` (and the sibling event views) is a per-instance
 # cached_property that parses the whole event log on first touch. Every panel and
 # view request otherwise builds a fresh artifact and re-parses from scratch. Keyed
-# by resolved run path, a run's artifact is reused until its action-event logs
+# by resolved run path, a run's artifact is reused until its event-stream logs
 # change size/mtime — so an unchanged run parses once and a live run growing on
 # disk invalidates itself. Parsed logs are large, so only the most recently used
 # runs stay; a lock keeps concurrent HTTP workers safe.
@@ -40,13 +40,14 @@ _artifact_cache_lock = threading.Lock()
 def _action_events_signature(resolved: Path) -> _ArtifactSignature:
     """Fingerprint a run so on-disk changes invalidate the cached artifact.
 
-    Covers the action-event logs (a live run growing) AND the run manifest —
+    Covers every registered event stream (``EVENT_STREAMS``: a live run growing,
+    or probe rows landing after the last action) AND the run manifest —
     the final manifest REPLACES the provisional one at completion, usually
     after the last event row landed, so without it a finished run would keep
     serving its cached ``running`` record forever.
     """
     signature: list[tuple[str, float, int]] = []
-    paths = resolve_action_event_files(resolved)
+    paths = [path for key in EVENT_STREAMS for path in resolve_stream_files(resolved, key)]
     paths.append(resolved / "run_manifest.json")
     for path in paths:
         try:

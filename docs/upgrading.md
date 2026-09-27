@@ -494,6 +494,87 @@ config keeps its behavior.
   worker limit across all flows. Choice answers (routers, probes, harness probes)
   share one whole-word matcher, `silisocs.runtime.text.match_choice`: longest option
   first, never a substring (`"unknown"` no longer matches `no`).
+- **`verbose` is optional on custom policies.** The scheduler passes `verbose`
+  to a `TurnPolicy.run` / `run_async` (and the engine to a `StepStrategy.run`)
+  only when it declares the parameter, so a custom policy that omits it no longer
+  fails every turn.
+- **Plain-function routers are strict.** A `class_path` router function's
+  `params` are checked against its signature at build (the leading
+  `route(agents, gms, ctx)` parameters are the engine's), like every other slot.
+- **Resolvers report `finished`.** Turn policies read `ResolveReport.finished`
+  (`FINISH_TOKENS` in `silisocs.runtime.types`) to know a turn ended; every
+  built-in resolve sets it. A custom resolve that returns a plain string still
+  works (the policy falls back to scanning the text), but should return
+  `ResolveReport(text, finished=...)`.
+
+### Game-master components
+
+- **Episode observations follow a declared agent capability, not the `fixed_pre`
+  flow name.** The component factory used to inject
+  `episode_observation_flows: [fixed_pre]` into every observe component, so any
+  `fixed_pre` agent saw only `EPISODE: <n>`. Now an agent class declares
+  `wants_episode_observation = True` (`FixedAgent` and its subclasses do) and every
+  game master serves it `EPISODE: <n>` whatever observe component its flow uses, so
+  `FixedAgent` runs behave exactly as before with no config change. What changed:
+  a NON-fixed agent class tagged `fixed_pre` (a custom scripted agent) now gets the
+  ordinary observation — declare `wants_episode_observation = True` on its class,
+  or list the flow on the observe slot
+  (`params: {episode_observation_flows: [fixed_pre]}`).
+- **`episode_only` with no flows serves everyone routed to it.** It used to
+  default to the `fixed_pre` flow and hand every other agent an empty string; now
+  every agent routed to it sees `EPISODE: <n>`, and `episode_observation_flows`
+  narrows that to the listed flows. The singular `episode_observation_flow` is a
+  deprecated alias on every observe component (a `DeprecationWarning`); write the
+  plural list.
+- **Backend observe params are declared by the backend.**
+  `AppObservationComponent(observation_params=...)` raises a migration
+  `TypeError`: put the params directly in the slot's `params` (e.g. `limit: 5`).
+  They are forwarded to `backend.observe(...)` and validated at build against its
+  signature, so a custom backend declares the extra keyword params its `observe`
+  reads (`BackendApp.observe(actor_name, *, step=None, flow_tag="default")` is
+  the base signature).
+- **The game master owns the harness and filter wiring.**
+  `DefaultActionPromptComponent.bind_action_filter` is gone: the GM binds the
+  harness Tool Bridge onto any action-prompt component's spec and records
+  `harness_turn` payloads before resolve, so a custom action-prompt or resolve
+  component needs no harness code. `flow_action_filters` is consumed by the GM
+  and bound onto the public `ResolveComponent` base
+  (`set_flow_action_filters` / `action_allowed` / `reject_filtered_action`) for
+  custom resolvers too; a custom resolve no longer receives it as a constructor
+  argument and should call `self.action_allowed(agent, action)` before executing.
+  The resolver class flag `_literal_filter_tokens` is now `literal_filter_tokens`.
+- **Component builds name the slot.** Every role builds through `ROLE_SPECS` +
+  `build_slot`: an unknown built-in name, an unknown `params` key, or a `params`
+  key that shadows a runtime-injected argument fails naming
+  `env.gm.components.<role>` (or the GM's own components path in multi-GM).
+- **Runtime retuning needs `runtime_tunable`.** The `set_component_params`
+  intervention (and `set_recsys`) goes through
+  `ComponentGameMaster.set_component_params(params, *, role=None)`; a component
+  opts a parameter in only by listing it in `runtime_tunable`. A plain component
+  exposing a bare `set_<name>()` without declaring it is no longer retuned.
+- **Custom step strategies opt in to intervention retargeting.** `set_turn_policy`
+  with a `flow` scope and `set_router` call the active step strategy's
+  `set_flow_turn_policy(flow, policy)` / `set_branch_router(flow, router)`
+  instead of mutating its attributes; a custom `StepStrategy` that should accept
+  them defines those methods (otherwise the intervention raises naming them).
+- **Custom intervention kinds load through `build_slot`.** A `kind: custom`
+  `class_path` that is not an `InterventionHandler` raises `TypeError` (it used
+  to be a `ValueError`).
+- **`BaseComponent.__init__` takes no parameters.** It used to accept and discard
+  `*args, **kwargs`, so a custom component without its own `__init__` silently
+  swallowed any `params` (a typo built fine). Now such a component accepts none and
+  a stray key fails at build; a subclass forwarding arguments to
+  `BaseComponent` via `super().__init__(...)` must stop (call
+  `super().__init__()`). The native observe base's unused `components=` argument
+  is gone.
+- **The plural per-role builders are gone.** `build_{initialize,action_prompt,
+  observe,resolve,next_acting,update}_components` (which built only a
+  multi-instance slot's named instances) had no callers; use
+  `build_role_components(role, slot, wiring)` (primary plus instances).
+- **A harness FINISHED call is not an action.** A completed harness turn's
+  `ResolveReport` counts only non-finish tool calls (`committed` = successful
+  ones, `attempted` = all of them), so `fixed_count` committed budgets and
+  `action_count` telemetry no longer count the turn-ending control call.
 
 ### Agents
 
@@ -622,6 +703,8 @@ config keeps its behavior.
   or a timeout stops every run's process group (TERM, grace, then KILL).
   `silisocs-study run`/`organize` need a filesystem that supports `flock` for
   `generated/`.
+- **Evaluator presets are strict.** `register_eval_preset(name, spec)` refuses
+  keys outside `EVAL_PRESET_KEYS` (the evaluator-entry fields a study reads).
 - **Probes.** Choice probes match whole option names, longest first;
   `NumericRatingProbe` reads decimals and negative numbers (`7.5`, `-3`).
 
@@ -636,6 +719,27 @@ config keeps its behavior.
 - **Viewers.** Studio builds a platform viewer only from a backend class that is
   installed or in a connected repository, never from a class path a run manifest
   names; embedded viewers load sandboxed under a per-session capability URL.
+- **Viewer factories receive a `ViewerSource` (BREAKING for custom viewers).** A
+  `VisualizerSpec.app_factory` is now called with a
+  `silisocs.environments.backends.viewer.ViewerSource` (`run_dir`, `game_master`,
+  `backend_type`, `database`) instead of a database path string; call
+  `source.require_database()` to get the path. The private
+  `silisocs.environments.backends._viewer_common` module is gone: build the app
+  with `build_viewer_app(...)` from the public `viewer` module and serve it
+  standalone with `run_standalone(spec)` (the database from the spec's `env_var`,
+  or `SILISOCS_VIEWER_RUN_DIR` / `SILISOCS_VIEWER_GAME_MASTER` for a database-less
+  viewer; the game master and backend type are read from the run manifest).
+  `ViewerSource` and `load_viewer_factory` live in the dependency-free
+  `silisocs.environments.backends.viewer_source` (re-exported from `viewer`), so a
+  backend imports them on a core install. A DECLARED `app_factory` that cannot be
+  imported (or is not callable) now raises `ViewerFactoryError` — Studio answers
+  the viewer request with a 500 naming the import error — instead of warning and
+  falling back to the subprocess module. Studio addresses a viewer by game-master
+  name when two game masters share a backend type
+  (`/api/viewers/<run>/<gm name>`; the backend-type URL keeps working when it is
+  unique). Every `VisualizerSpec` field is optional, and `requires_database=False` gives an
+  in-memory backend a Platform viewer rendered from `source.run_dir`. See
+  [Studio → Optional platform visualizer](studio.md#optional-platform-visualizer).
 - **One Studio per state directory** (a second one fails with a clear error); the
   session cookie is named per port, so Studios on different ports no longer log
   each other out. Every launch writes Hydra's `configs/` into its own output
@@ -657,13 +761,21 @@ config keeps its behavior.
   `_restore_committed_events` call (the reserved key now raises); the framework's
   `checkpoint_state()` / `restore_checkpoint_state()` add the mirror. A
   `PlatformBackedSocialApp` subclass declares `platform_class` (and `db_path`)
-  instead of building `_platform` itself; one that keeps building it must override
+  instead of building `_platform` itself (the engine opens lazily on first use of
+  `self._platform`, so `db_path` may be assigned after `super().__init__()`;
+  `_platform` is now a property — a dataclass subclass must not redeclare it as a
+  field); one that keeps building it must override
   `get_state` / `set_state`, because the base now snapshots. Read the episode with
   `backend.current_episode()` / `episode_index`, and log non-action commits with
   `backend.log_event(source_user, label, data)`.
 - **Slot params may not shadow runtime arguments.** Setting a slot `params` key
   that the runtime injects (e.g. `config` on a custom engine) now raises instead
-  of being silently overridden.
+  of being silently overridden. The engine policy, participation, router,
+  probe-schedule, memory and controller slots now build through the same
+  `build_slot` path, so the same rule covers `sim_roles`, the memory slot's
+  `model` / `memory_history`, and the control slot's `path` / `poll_interval`
+  (set by the `sim.engine.control.control_file` / `poll_interval` siblings, not
+  `params`), and their errors name the config path.
 - **Run artifacts.** `RunArtifact.game_masters` returns `GameMasterRecord`
   objects (attributes, not dict keys); read named files with
   `artifact_path(key)` and event streams with `event_files(stream)`. A panel's
@@ -674,7 +786,12 @@ config keeps its behavior.
   and exposure join resolve ids from each backend's declared event semantics
   (`evaluations.content_refs`, `analysis.content_index`), so reddit post N and
   comment N no longer collide. `exposure_action_join` now loads through
-  `load_run` (a run directory needs `run_manifest.json`).
+  `load_run` (a run directory needs `run_manifest.json`). So do probe scoring and
+  study run metadata: a run directory without `run_manifest.json` is not scored,
+  and the `evals` / `evaluations` spellings of the top-level `eval` config block
+  are no longer read.
+- **Run manifests.** `build_run_manifest` rejects a status that is not a
+  `RunStatus` value (`running`, `success`, `failed`, `interrupted`).
 - **`scenario_gen` supports the backends it can build.** `backend.type` is
   `twitter_like` or `reddit_like`; `enabled_actions` defaults to null (the full
   catalog).
@@ -697,3 +814,18 @@ config keeps its behavior.
   page. See [Configuration](configuration.md#independent-branches).
 - **Per-agent and per-flow action prompts.** The default `action_prompt` component
   accepts `agent_prompt_templates` and `flow_prompt_templates`.
+- **Run-control and lifecycle helpers.** `simulation_engines.control.
+  write_control_file(path, *, target=None, stopped=False)` is the one writer of the
+  `control_file` channel, and the loop emits a `held` row to `run_events.jsonl`
+  when the step gate blocks; `runtime.execution.manifest.mark_run_failed(output_dir,
+  reason)` finalizes a run whose process died; `BranchPlan.replaced_keys` /
+  `launch_overrides(...)` turn a parent's launch command into a branch's.
+- **Telemetry for routers.** `model_turn_context(agent, *, phase, episode_idx,
+  action_tag)` (re-exported from `simulation_engines.policies.routers`) brackets a
+  custom router's or policy's own `agent.act(...)` so its model calls reach usage
+  and retry telemetry.
+- **Provider key discovery.** `catalog.provider_api_key_env(provider)` names the
+  environment variable a provider reads; a registered custom provider may declare
+  `api_key_env`. `RunArtifact.llm_provider` reads the run's provider.
+- **Study plugins.** `silisocs-study` loads installed `silisocs.plugins` entry points
+  before planning, so plugin-registered evaluation presets resolve.

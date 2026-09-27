@@ -29,7 +29,7 @@ class EchoBeliefFilteredTimelineObservation(ObservationComponent):
         include_unclassified_posts: bool = False,
     ) -> None:
         del call_to_make_observation, timeline_posts
-        super().__init__(model=model, agent_names=agent_names, components=())
+        super().__init__(model=model, agent_names=agent_names)
         self._backend = backend
         self._timeline_mode = str(timeline_mode or "follower_chronological")
         self._recsys_type = str(recsys_type or "").strip() or None

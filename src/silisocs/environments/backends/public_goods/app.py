@@ -100,9 +100,12 @@ class PublicGoodsApp(SimultaneousRoundGame):
             },
         )
 
-    def observe(self, actor_name: str, **kwargs: Any) -> str:
+    def observe(
+        self, actor_name: str, *, step: int | None = None, flow_tag: str = "default"
+    ) -> str:
         """Render the actor's per-round view: rules, running total, and resolved history."""
-        current_round = int(kwargs.get("step", self.current_episode()) or 0)
+        del flow_tag
+        current_round = int(self.current_episode() if step is None else step or 0)
         num_players = max(1, len(self._players))
         header = (
             "PUBLIC GOODS GAME\n"
