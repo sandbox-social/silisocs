@@ -7,11 +7,13 @@ import socket
 
 from fastapi import APIRouter, HTTPException, Request
 
-from silisocs.studio.jobs import allocate_port
+from silisocs.studio.jobs import TERMINAL_STATUSES, allocate_port
 from silisocs.studio.routes.lookups import record_or_404
-from silisocs.studio.state import studio_state
+from silisocs.studio.routes.projections import job_json
+from silisocs.studio.state import StudioState, studio_state
 from silisocs.studio.viewers import (
-    find_backend_dbs,
+    RunViewer,
+    run_viewers,
     viewer_app_factory,
     viewer_mount_path,
     visualizer_plan,
@@ -27,35 +29,51 @@ def _port_is_serving(port: int, host: str = "127.0.0.1") -> bool:
         return probe.connect_ex((host, int(port))) == 0
 
 
+def _viewer_or_404(state: StudioState, run_path, backend_type: str) -> RunViewer:
+    viewer = next(
+        (item for item in run_viewers(run_path) if item.backend_type == backend_type),
+        None,
+    )
+    if viewer is None:
+        raise HTTPException(status_code=404, detail="No platform viewer for this run's backend")
+    return viewer
+
+
+def _viewer_job(state: StudioState, identity: str, *statuses: str):
+    return next(
+        (
+            job
+            for job in state.jobs.store.list(*statuses)
+            if job.kind == "viewer" and job.scenario == identity
+        ),
+        None,
+    )
+
+
 @router.post("/api/viewers/{run_id:path}/{backend_type}")
 def api_start_viewer(request: Request, run_id: str, backend_type: str):
     state = studio_state(request)
     record = record_or_404(state, run_id)
+    viewer = _viewer_or_404(state, record.path, backend_type)
     # A viewer declaring an ASGI factory is mounted in-process and needs no
     # process, port, or readiness wait: it is ready the moment we answer.
-    if viewer_app_factory(backend_type) is not None:
-        return {"mode": "embedded", "url": viewer_mount_path(run_id, backend_type)}
-    identity = f"{run_id}:{backend_type}"
-    existing = next(
-        (
-            job
-            for job in state.jobs.store.list()
-            if job.kind == "viewer" and job.scenario == identity and job.status == "running"
-        ),
-        None,
-    )
+    if viewer_app_factory(viewer.spec) is not None:
+        return {
+            "mode": "embedded",
+            "url": viewer_mount_path(record.id, backend_type, state.auth_token),
+        }
+    identity = f"{record.id}:{backend_type}"
+    status_url = f"/api/viewers/{record.id}/{backend_type}/status"
+    existing = _viewer_job(state, identity, "running")
     if existing:
         return {
-            **existing.to_dict(),
+            **job_json(state, existing),
             "mode": "subprocess",
             "url": f"http://127.0.0.1:{existing.port}",
-            "status_url": f"/api/viewers/{run_id}/{backend_type}/status",
+            "status_url": status_url,
         }
-    match = next((item for item in find_backend_dbs(record.path) if item[0] == backend_type), None)
-    if match is None:
-        raise HTTPException(status_code=404, detail="Visualizer database not found")
     port = allocate_port()
-    plan = visualizer_plan(match[0], match[1], port=port)
+    plan = visualizer_plan(viewer, port=port)
     if plan.missing_extra:
         raise HTTPException(
             status_code=409,
@@ -66,17 +84,16 @@ def api_start_viewer(request: Request, run_id: str, backend_type: str):
         command=plan.cmd,
         cwd=state.repo_root,
         scenario=identity,
-        snapshot={"run_id": run_id, "backend_type": backend_type, "database": str(match[1])},
+        snapshot={
+            "run_id": record.id,
+            "backend_type": backend_type,
+            "database": str(viewer.database),
+        },
         output_dir=record.path,
         port=port,
         env=plan.env,
     )
-    return {
-        **job.to_dict(),
-        "mode": "subprocess",
-        "url": plan.url,
-        "status_url": f"/api/viewers/{run_id}/{backend_type}/status",
-    }
+    return {**job_json(state, job), "mode": "subprocess", "url": plan.url, "status_url": status_url}
 
 
 @router.get("/api/viewers/{run_id:path}/{backend_type}/status")
@@ -88,19 +105,11 @@ def api_viewer_status(request: Request, run_id: str, backend_type: str):
     on this, not on the job status.
     """
     state = studio_state(request)
-    record_or_404(state, run_id)
-    identity = f"{run_id}:{backend_type}"
-    job = next(
-        (
-            item
-            for item in state.jobs.store.list()
-            if item.kind == "viewer" and item.scenario == identity
-        ),
-        None,
-    )
+    record = record_or_404(state, run_id)
+    job = _viewer_job(state, f"{record.id}:{backend_type}")
     if job is None:
         return {"state": "absent", "detail": "No viewer has been started for this run."}
-    if job.status in {"finished", "failed", "killed", "orphaned"}:
+    if job.status in TERMINAL_STATUSES:
         code = job.exit_code
         detail = (
             f"Viewer process exited (code {code})."

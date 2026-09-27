@@ -105,8 +105,10 @@ Core runtime layers:
   warning, `run_manifest.json`'s `health` block, and `RunArtifact.health` together
   (see `docs/usage.md` → "Run Health"). Add a new counter there, and it surfaces
   everywhere; emit it with `SimMetricsCollector.get().increment_counter(...)`.
-- `effective_config.yaml` (both copies) is written with every `api_key` masked, so a
-  run directory stays shareable; nothing reads credentials back from it.
+- Secrets are masked (`runtime/io/redaction.py::redact_secrets`) in
+  `effective_config.yaml` (both copies), the Hydra `configs/` snapshot, and checkpoint
+  object params, so a run directory stays shareable; nothing reads credentials back
+  from it.
 
 ## 3) Configuration Model
 
@@ -218,9 +220,9 @@ What a contributor needs to know beyond the config reference:
   `sim_metrics.json`, and the manifest. Any new "we recovered" path must do the
   same (see §2 failure policy).
 - **Replay caveat to preserve:** under concurrent `multi_gm`, branch hops into a
-  shared GM with a STATEFUL `next_acting` (e.g. `fixed_order`) are not
-  replay-stable — driver timing orders them. `multi_gm_serial` /
-  `multi_gm_staged` are the exact-replay answers.
+  shared GM with a STATEFUL `next_acting` (a custom component that advances per
+  call; the built-ins are stateless) are not replay-stable — driver timing
+  orders them. `multi_gm_serial` / `multi_gm_staged` are the exact-replay answers.
 
 Fixed agents (`silisocs.agents.fixed.FixedAgent`) are the reference example.
 
@@ -320,7 +322,9 @@ Invariants to preserve when touching this path:
   initialization, the `agent_choice` router) stays synchronous.
 - Scheduling semantics (flow chains, barriers, per-GM caps/locks, failure
   isolation, retry telemetry, `max_concurrent_actions`) are **identical across
-  executors**. A change that makes them diverge is a bug.
+  executors**. A change that makes them diverge is a bug. The two executors
+  differ only inside `simulation_engines/executors.py` (`phase` / `turn` /
+  `semaphore` / `hold` / `submit`); scheduling code must not branch on the mode.
 
 Worked example: [docs/building_agents.md](docs/building_agents.md) →
 "Optional async fast path".
@@ -474,15 +478,17 @@ design is deliberately thin at the edges:
   duck-typed. `HarnessAgent` owns observe-buffering, ActionSpec dispatch, probes,
   checkpoint state, and telemetry.
 - **One thin module — the Tool Bridge (`ToolSurface`).** Built per turn from the acting
-  GM's backend. It adds no filtering of its own — the backend already owns that:
-  `schemas()` returns `backend.generate_tool_schemas()` (already restricted to the
-  backend's enabled/excluded actions) and `execute()` forwards to
-  `backend.invoke_action_with_kwargs()` (which validates the call and logs the
-  `action_events.jsonl` row, just like a native turn). The surface only adds the harness
-  concerns: injecting the actor argument (via `backend.action_accepts_param`, shared with
-  the resolve components), turning exceptions into results the loop reacts to, and
-  recording `harness_events.jsonl`. It is the single seam every adapter consumes, so
-  harness agents are backend-agnostic by construction.
+  GM's backend. The backend owns the catalog: `schemas()` returns
+  `backend.generate_tool_schemas()` and `execute()` forwards to
+  `backend.invoke_action_detailed()` (which validates the call, logs committed actions,
+  and reports whether it committed — a call is `ok` only when it committed; every other
+  call counts toward `harness_tool_failures`). The surface adds only the harness
+  concerns: the resolve component's per-flow filter (bound by the action-prompt
+  component via `bind_action_filter`), injecting the actor argument (via
+  `backend.action_accepts_param`, shared with the resolve components), and recording
+  `harness_events.jsonl`. It is the single seam every adapter consumes, so harness
+  agents are backend-agnostic by construction. One-shot questions (probes, seed posts,
+  routing) never become harness turns; `HarnessAgent` answers them on its probe path.
 - **One adapter seam — `HarnessAdapter` (Protocol).** Concrete harnesses implement only
   `run_turn` (optionally `run_turn_async`/`run_probe`/`snapshot`/`restore`/
   `bind_model_proxy`). `FakeHarnessAdapter`/`FakeHarnessAgent` are the deterministic,
@@ -498,10 +504,12 @@ design is deliberately thin at the edges:
 - **One model plane — the Model Proxy (`agents/harness/proxy.py`).** A loopback
   OpenAI-compatible server the runtime starts when any harness class is configured
   (`setup_harness_proxy` in `agents/harness/runtime.py`, stopped in the session
-  `finally`). Harness model calls forward through it byte-for-byte; provider `usage`
-  folds into the SAME `llm_usage` as native agents via a duck-typed `UsageAccumulator`
-  added to the run's `models`. Real keys live only in the proxy; per-agent routing
-  tokens are the harness-side "api key".
+  `finally`). Harness request bodies are forwarded unchanged except that upstream calls
+  are forced non-streaming (a streaming client gets the reply replayed as SSE); provider
+  `usage` folds into the SAME `llm_usage` as native agents via a duck-typed
+  `UsageAccumulator` added to the run's `models`. Real keys live only in the proxy;
+  random per-agent routing tokens are the harness-side "api key". OpenClaw's live
+  gateway is unbuilt: `OpenClawAgent` raises at construction.
 - **Determinism:** harness agents are snapshot-restored, never replay-restored. Per-call
   detail is written to `harness_events.jsonl` (per-GM in multi-GM runs), indexed in the
   run manifest and exposed on `RunArtifact.iter_harness_events()`.
@@ -517,7 +525,10 @@ MoltBook facade, no live-internet tools (surfaces expose only backend catalogs).
 - `sim.checkpoint.source_run` (explicit prior output directory)
 - `sim.checkpoint.auto_resume` (default `true`): when `source_run` is unset, resume
   from this run's own output directory if it already contains checkpoints; a fresh
-  output directory still starts from scratch. Set `false` to force a fresh start.
+  output directory still starts from scratch. Set `false` to force a fresh start
+  (into a clean output directory: a fresh start refuses a directory that already
+  holds a run, and auto-resume refuses config drift — see docs/configuration.md →
+  "Fresh start vs resume").
 - `sim.checkpoint.restore`
 - Resume restores game-master and entity component state plus raw log.
 
@@ -598,6 +609,18 @@ rather than rediscovering the layout. Which built-ins are registered, the Mastod
 embed-and-replay exception, per-GM `restore` overrides, and restore-robustness
 guarantees are documented in
 [docs/configuration.md](docs/configuration.md) → "Checkpoint Restore".
+
+**Branch capability** (backend authors): `supports_checkpoint_branching = True` (class
+flag on `BackendApp`) promises that restoring the authoritative snapshot creates an
+independent world — it never reconnects to, mutates, or replays into shared external
+state (keep `False` for live servers such as Mastodon). Branches are validated by
+capability, never by backend name, on both sides: `resolve_branch_source` (parent) and
+`validate_branch_child` (inside the child, before restore), which also requires any
+backend `db_path` to resolve inside the child's output directory and the child's
+`effective_config.yaml` to match the parent's except launcher-owned paths and
+`sim.checkpoint.branch.override_keys`. Interventions before the checkpoint step are
+immutable in a branch. Branch logic lives in `runtime/execution/branching.py`; Studio
+(`studio/branches.py`) only reconstructs the launch command and queues ordinary runs.
 
 **Save layout** (`sim.checkpoint.save`, mirroring the restore slot): the payload
 always comes from `make_checkpoint_data` and `load_checkpoint_file` reassembles a
@@ -760,8 +783,9 @@ Start from these files to understand the flow:
 6. **Component slots**: `src/silisocs/environments/gm/components/` — Pluggable behavior
 7. **Backend actions**: `src/silisocs/environments/backends/twitter_like/app.py` — Example backend
 8. **Run loading**: `src/silisocs/evaluations/run_artifact.py` — `load_run`/`load_study`
-   typed artifact loaders (manifest-first with legacy fallback); Studio and
-   analysis tools load runs through this, never by rediscovering the file layout
+   typed artifact loaders (they require `run_manifest.json`; there is no legacy
+   fallback); Studio, analysis tools, and study evaluators load runs through this,
+   never by rediscovering the file layout
 
 ## 13) Session State
 

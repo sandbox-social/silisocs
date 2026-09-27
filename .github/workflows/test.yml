@@ -61,8 +61,11 @@ jobs:
        env:
          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
 
-     - name: Run tests
-       run: uv run pytest
+     # `coverage report` fails the job below `[tool.coverage.report] fail_under`.
+     - name: Run tests with coverage
+       run: |
+         uv run coverage run
+         uv run coverage report
        env:
          PYTHONPATH: ${{ github.workspace }}
          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}

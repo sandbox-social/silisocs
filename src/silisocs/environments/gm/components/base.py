@@ -10,6 +10,11 @@ from silisocs.runtime.types import ActionOutput, ActionSpec
 
 ComponentState = Mapping[str, Any]
 
+# Roles the ``swap_component`` intervention may hot-swap (stateless components only).
+# ``resolve``/``action_prompt`` are coupled to per-GM tool-calling compat and
+# ``initialize`` is meaningless mid-run. Single source for the GM and the validator.
+HOT_SWAPPABLE_ROLES: tuple[str, ...] = ("observe", "next_acting", "update")
+
 
 class BaseComponent:
     """Small native component base with optional checkpoint + runtime-tuning hooks."""
@@ -61,9 +66,21 @@ class InitializeComponent(BaseComponent, ABC):
 class NextActingComponent(BaseComponent, ABC):
     """Base class for components that select acting agents."""
 
+    def select_acting(self, candidates: Sequence[str], *, step: int) -> list[str]:
+        """Return the names among ``candidates`` that act at ``step``.
+
+        The game master's entry point, called once per scheduled batch (so possibly
+        several times per step, once per flow or chain hop). The default delegates
+        to :meth:`acting_agent_names`, keeping components written against that
+        original zero-argument surface working; the GM drops names outside
+        ``candidates`` either way.
+        """
+        del candidates, step
+        return self.acting_agent_names()
+
     @abstractmethod
     def acting_agent_names(self) -> list[str]:
-        """Return selected agent names for the current turn."""
+        """Return selected agent names (the legacy, candidate-unaware surface)."""
 
 
 class ActionPromptComponent(BaseComponent, ABC):

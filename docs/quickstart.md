@@ -110,7 +110,8 @@ uv sync --extra studio
 uv run silisocs-studio --output-root outputs
 ```
 
-Open `http://127.0.0.1:8765`. Studio authors the same scenario YAML used by the
+Open the tokenized URL it prints (`http://127.0.0.1:8765/?token=…`; see
+[Access control](studio.md#access-control)). Studio authors the same scenario YAML used by the
 CLI, validates and launches it through a persistent job queue, streams progress,
 starts any backend-declared platform viewer, and analyzes run artifacts.
 

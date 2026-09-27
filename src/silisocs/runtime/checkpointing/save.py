@@ -29,7 +29,11 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class
+from silisocs.runtime.class_loading import (
+    instantiate_with_supported_kwargs,
+    load_class,
+    slot_parts,
+)
 
 # Marker replacing a value extracted to a sidecar file in the sharded layout.
 FILE_REF_KEY = "__checkpoint_file_ref__"
@@ -86,6 +90,12 @@ class ShardedCheckpointSaveStrategy(CheckpointSaveStrategy):
             raise ValueError("Checkpoint payload field `objects` must be a mapping.")
         manifest = {key: value for key, value in checkpoint_data.items() if key != "objects"}
         manifest["format"] = "sharded"
+        checkpoint_file = os.path.join(checkpoint_path, f"step_{step}_checkpoint.json")
+        # Re-saving a step rewrites its shards in place: drop the old manifest
+        # first, so a crash mid-rewrite leaves no manifest pointing at half-written
+        # shards (resume then falls back to the previous step).
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(checkpoint_file)
 
         shard_files: list[str] = []
         names = list(objects)
@@ -110,7 +120,6 @@ class ShardedCheckpointSaveStrategy(CheckpointSaveStrategy):
                     f.write(json.dumps({"name": str(name), "object": entry}) + "\n")
         manifest["objects_shards"] = shard_files
 
-        checkpoint_file = os.path.join(checkpoint_path, f"step_{step}_checkpoint.json")
         # Atomic replace: the manifest is the discovery key (resume globs it),
         # so it must never exist half-written. Shards/sidecars are already on
         # disk by now; a crash before this point leaves no manifest and resume
@@ -244,6 +253,8 @@ def _write_json_atomic(payload: dict[str, Any], path: str) -> None:
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -260,19 +271,7 @@ def build_checkpoint_save_strategy(slot_cfg: Any | None) -> CheckpointSaveStrate
     """
     if slot_cfg is None:
         return MonolithicJsonSaveStrategy()
-
-    def _field(name: str) -> Any:
-        # Accept OmegaConf nodes AND plain mappings (programmatic callers).
-        return (
-            slot_cfg.get(name) if isinstance(slot_cfg, Mapping) else getattr(slot_cfg, name, None)
-        )
-
-    built_in = str(_field("built_in") or "").strip()
-    class_path = str(_field("class_path") or "").strip()
-    params = _field("params")
-    kwargs: dict[str, Any] = (
-        {str(key): value for key, value in params.items()} if isinstance(params, Mapping) else {}
-    )
+    built_in, class_path, kwargs = slot_parts(slot_cfg)
     if class_path:
         return _load_save_strategy(class_path, kwargs)
     built_ins: dict[str, type[CheckpointSaveStrategy]] = {

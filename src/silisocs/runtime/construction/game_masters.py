@@ -6,9 +6,10 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from silisocs.environments.backends.factory import resolve_backend_db_path
+from silisocs.runtime.class_loading import slot_parts
 from silisocs.runtime.configuration.projection import (
     RuntimeProjection,
     normalize_action_mode,
@@ -123,6 +124,31 @@ def _gm_components_cfg(cfg: DictConfig) -> dict[str, Any]:
     return components
 
 
+def _may_run_open_ended(cfg: DictConfig, gm_name: str) -> bool:
+    """Whether any turn policy that can drive ``gm_name`` is the built-in ``open_ended``.
+
+    Covers the global policy, this GM's ``gm_turn_policies`` entry, every per-flow
+    policy (a flow may hop onto any GM), and ``set_turn_policy`` interventions that
+    can reach this GM — the FINISHED control action must stay callable for all of
+    them, not only when the global policy is open_ended.
+    """
+    step_params = _plain_mapping(OmegaConf.select(cfg, "sim.engine.step.params", default={}))
+    slots: list[Any] = [
+        OmegaConf.select(cfg, "sim.engine.turn_policy", default=None),
+        _plain_mapping(step_params.get("gm_turn_policies")).get(gm_name),
+        *_plain_mapping(step_params.get("flow_turn_policies")).values(),
+    ]
+    raw_interventions = OmegaConf.select(cfg, "interventions", default=None)
+    if isinstance(raw_interventions, ListConfig):
+        raw_interventions = OmegaConf.to_container(raw_interventions, resolve=True)
+    for entry in raw_interventions or []:
+        for action in dict(entry or {}).get("actions") or []:
+            if action.get("kind") == "set_turn_policy" and action.get("gm") in (None, gm_name):
+                slots.append(action.get("slot"))
+    # (built_in, class_path): a class_path wins, so only a bare open_ended counts.
+    return any(slot_parts(slot)[:2] == ("open_ended", "") for slot in slots if slot is not None)
+
+
 def _backend_config(
     cfg: DictConfig,
     raw_backend: Mapping[str, Any],
@@ -146,9 +172,6 @@ def _backend_config(
         "enabled_actions": raw_backend.get("enabled_actions"),
         "excluded_actions": raw_backend.get("excluded_actions"),
         "action_aliases": _plain_mapping(raw_backend.get("action_aliases") or {}) or None,
-        "turn_policy_built_in": str(
-            OmegaConf.select(cfg, "sim.engine.turn_policy.built_in", default="") or ""
-        ),
     }
 
 
@@ -518,7 +541,10 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
     backend_configs = [
         (
             str(spec["gm_name"]),
-            _backend_config(cfg, spec["backend"], path=str(spec["backend_path"])),
+            {
+                **_backend_config(cfg, spec["backend"], path=str(spec["backend_path"])),
+                "keep_finished": _may_run_open_ended(cfg, str(spec["gm_name"])),
+            },
         )
         for spec in gm_specs
     ]
@@ -544,13 +570,12 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             normalize_tool_calling_mode(spec.get("tool_calling_mode"))
             or projection.tool_calling_mode
         )
-        resolve_built_in = str(
-            dict(gm_components_cfg.get("resolve", {}) or {}).get("built_in") or "parsed_action"
-        )
+        resolve_built_in, resolve_class_path, _ = slot_parts(gm_components_cfg.get("resolve") or {})
         validate_resolve_tool_calling(
             tool_calling_mode=eff_tool_calling_mode,
-            resolve_built_in=resolve_built_in,
+            resolve_built_in=resolve_built_in or "parsed_action",
             resolve_path=str(spec["resolve_path"]),
+            resolve_class_path=resolve_class_path,
         )
         action_prompt = _build_action_prompt(
             cfg,

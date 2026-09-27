@@ -26,19 +26,26 @@ def _entry_html(author: str, episode: int, text: Any, css: str) -> str:
     return (
         f'<article class="{css}">'
         '<header class="feed-author">'
-        f"{html.escape(author)}"
+        f"{html.escape(str(author or _EM_DASH))}"
         f'<span class="feed-meta">ep {episode}</span>'
         "</header>"
         f'<p class="feed-text">{_body(text)}</p>'
     )
 
 
-def _render_thread(item: dict[str, Any], children: dict[str, list[dict[str, Any]]]) -> str:
+def _render_thread(
+    item: dict[str, Any],
+    children: dict[str, list[dict[str, Any]]],
+    ancestors: frozenset[str] = frozenset(),
+) -> str:
     parts = [_entry_html(item["author"], item["episode"], item["text"], item["css"])]
-    nested = children.get(item["id"], [])
+    # Ids come from logged event data: a reply naming itself or an ancestor as its
+    # parent would otherwise recurse forever. Each id renders once per thread path.
+    path = ancestors | {item["id"]}
+    nested = [child for child in children.get(item["id"], []) if child["id"] not in path]
     if nested:
         parts.append('<div class="feed-replies">')
-        parts.extend(_render_thread(child, children) for child in nested)
+        parts.extend(_render_thread(child, children, path) for child in nested)
         parts.append("</div>")
     parts.append("</article>")
     return "".join(parts)

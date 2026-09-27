@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import typer
@@ -108,7 +107,8 @@ def cmd_new_study(
 
 
 def scenario_gen_cli() -> None:
-    """Entry point dispatched from runner.cli_main when argv[1] is a gen command."""
-    # Strip the subcommand name from argv so Typer sees: new-scenario --from-spec-json ...
-    sys.argv = [sys.argv[0]] + sys.argv[1:]
+    """Entry point dispatched from runner.cli_main when argv[1] is a gen command.
+
+    The subcommand stays in argv: Typer dispatches ``new-scenario``/``new-study`` on it.
+    """
     app()

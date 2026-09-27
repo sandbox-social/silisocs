@@ -137,6 +137,10 @@ class SimMetricsCollector:
             return self._counters.get(name, 0)
 
     def to_dict(self) -> dict[str, Any]:
+        with self._lock_data:
+            return self._to_dict_locked()
+
+    def _to_dict_locked(self) -> dict[str, Any]:
         total = None
         if self._sim_start is not None and self._sim_end is not None:
             total = round(self._sim_end - self._sim_start, 4)

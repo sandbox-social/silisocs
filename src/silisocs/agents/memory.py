@@ -93,8 +93,11 @@ class MemoryPolicy(ABC):
     def get_state(self) -> dict[str, Any]:
         return {"memories": self.all_memories()}
 
+    @abstractmethod
     def set_state(self, state: Mapping[str, Any]) -> None:
-        raise NotImplementedError
+        """Restore from :meth:`get_state` output (abstract, so a policy that cannot
+        resume fails at build, not at the first checkpoint restore).
+        """
 
 
 class WindowMemory(MemoryPolicy):
@@ -273,7 +276,7 @@ class SummarizingMemory(MemoryPolicy):
         # always rendered), so the pool is verbatim-minus-window and the three
         # sections are disjoint by construction — no content dedup needed.
         if query and self._retrieved_count > 0:
-            pool = self._memories[: -self._render_count] if self._render_count else []
+            pool = self._memories[: -self._render_count] if self._render_count else self._memories
             retrieved = _rank_by_overlap(list(enumerate(pool)), query, self._retrieved_count)
             if retrieved:
                 parts.append("Relevant past memories:\n" + "\n".join(t for _, t in retrieved))

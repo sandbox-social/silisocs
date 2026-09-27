@@ -7,7 +7,7 @@ import random
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Any, cast
 
 import httpx
@@ -30,14 +30,20 @@ _DEFAULT_MAX_RETRIES = 50
 _DEFAULT_BACKOFF_BASE_SECONDS = 5
 _DEFAULT_BACKOFF_MAX_SECONDS = 30.0
 _RETRY_HISTORY_WINDOW = 500
-DEFAULT_STATS_CHANNEL = "language_model_stats"
+_STRUCTURED_TIMEOUT_SECONDS = 120.0
+# HTTP statuses worth retrying: request timeout, conflict, rate limit (5xx too).
+# Every other 4xx (bad request, auth, unknown model, context overflow) fails the
+# same way on every attempt, so it raises at once instead of backing off.
+_RETRYABLE_STATUSES = frozenset({408, 409, 429})
 
 
-class Measurements:
-    """Small stand-in for usage metric publication."""
-
-    def publish_datum(self, channel: str, datum: Mapping[str, Any]) -> None:
-        del channel, datum
+def _is_retryable(exc: Exception, *, catch_all: bool) -> bool:
+    """Whether a failed request attempt is worth retrying."""
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code in _RETRYABLE_STATUSES or exc.status_code >= 500
+    if isinstance(exc, openai.APIError):  # connection/timeout, or an error body without status
+        return True
+    return catch_all
 
 
 def dynamically_adjust_temperature(attempt: int, max_attempts: int) -> float:
@@ -64,8 +70,6 @@ class OpenAILanguageModel(LanguageModel):
         api_key: str | None = None,
         api_base: str | None = None,
         temperature: float = 0.5,
-        measurements: Measurements | None = None,
-        channel: str = DEFAULT_STATS_CHANNEL,
         log_file: str = "prompts_and_outputs.jsonl",
         debug: bool | None = True,
         debug_log_max_chars: int = 20_000,
@@ -77,11 +81,12 @@ class OpenAILanguageModel(LanguageModel):
         self._api_base = api_base
         self._model_name = model_name
         self._temperature = temperature
-        self._measurements = measurements
-        self._channel = channel
         self._extra_kwargs = dict(extra_kwargs or {})
+        # max_retries=0: the bounded retry loop below owns retries; the SDK's own
+        # (default 2) would nest inside it and multiply every attempt.
         client_kwargs = {
             "api_key": self._api_key,
+            "max_retries": 0,
             "http_client": httpx.Client(
                 limits=httpx.Limits(max_connections=1024, max_keepalive_connections=256),
                 timeout=httpx.Timeout(timeout=180.0, connect=30.0),
@@ -158,6 +163,7 @@ class OpenAILanguageModel(LanguageModel):
                 if client is None or self._async_client_loop is not running_loop:
                     client_kwargs: dict[str, Any] = {
                         "api_key": self._api_key,
+                        "max_retries": 0,
                         "http_client": httpx.AsyncClient(
                             limits=httpx.Limits(
                                 max_connections=1024, max_keepalive_connections=256
@@ -197,14 +203,17 @@ class OpenAILanguageModel(LanguageModel):
                     break
             if not agent_name:
                 agent_name = "not found"
-        episode_idx = getattr(self._local, "episode_idx", self.meta_data.get("episode_idx", -1))
-        phase = getattr(self._local, "phase", self.meta_data.get("phase", ""))
-        action_tag = getattr(self._local, "tag", self.meta_data.get("tag", ""))
-        self.meta_data["agent_name"] = str(agent_name)
-        self.meta_data["episode_idx"] = _coerce_int(episode_idx, default=-1)
-        self.meta_data["phase"] = str(phase or "")
-        self.meta_data["tag"] = str(action_tag or "")
-        row: dict[str, Any] = {"prompt": prompt, "output": output} | self.meta_data
+        # A local row, never the shared ``meta_data``: concurrent turns log at once.
+        row: dict[str, Any] = {
+            "prompt": prompt,
+            "output": output,
+            "episode_idx": _coerce_int(
+                getattr(self._local, "episode_idx", self.meta_data.get("episode_idx", -1))
+            ),
+            "agent_name": str(agent_name),
+            "phase": str(getattr(self._local, "phase", self.meta_data.get("phase", "")) or ""),
+            "tag": str(getattr(self._local, "tag", self.meta_data.get("tag", "")) or ""),
+        }
         if usage is not None:
             row["prompt_tokens"], row["completion_tokens"] = usage
         write_jsonl_item(row, self._log_file)
@@ -242,14 +251,26 @@ class OpenAILanguageModel(LanguageModel):
                 index.setdefault(key, name)
         self._agent_name_index = index
 
+    def _accounting_phase(self) -> str:
+        """The telemetry bucket (probe/action/other) this call's retries and tokens land in.
+
+        The caller's per-turn runtime-context phase wins (the engine stamps each
+        turn, so concurrent turns never mislabel each other); otherwise the
+        model-wide phase the engine brackets around a probe or action sweep.
+        An unbucketed phase such as ``routing`` counts as ``other``.
+        """
+        phase = getattr(self._local, "phase", None) or self._retry_phase
+        return phase if phase in self._phase_counters else "other"
+
     def _record_retry_outcome(self, retries: int, success: bool) -> None:
+        phase = self._accounting_phase()
         with self._retry_stats_lock:
             self._retry_history.append(retries)
             self._failure_history.append(0 if success else 1)
             self._calls_total += 1
             self._failed_calls_total += 0 if success else 1
             self._retries_total += retries
-            phase_ctr = self._phase_counters.get(self._retry_phase)
+            phase_ctr = self._phase_counters.get(phase)
             if phase_ctr is not None:
                 phase_ctr["calls"] += 1
                 phase_ctr["failed"] += 0 if success else 1
@@ -286,19 +307,17 @@ class OpenAILanguageModel(LanguageModel):
         usage was reported, so ``_log`` can record per-call tokens only when real.
         """
         usage = getattr(response, "usage", None)
+        buckets = (self._usage_totals, self._phase_usage[self._accounting_phase()])
         if usage is None:
             with self._retry_stats_lock:
-                for bucket in (self._usage_totals, self._phase_usage.get(self._retry_phase)):
-                    if bucket is not None:
-                        bucket["calls_without_usage"] += 1
+                for bucket in buckets:
+                    bucket["calls_without_usage"] += 1
             return None
         prompt_toks = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion_toks = int(getattr(usage, "completion_tokens", 0) or 0)
         total_toks = int(getattr(usage, "total_tokens", 0) or 0) or (prompt_toks + completion_toks)
         with self._retry_stats_lock:
-            for bucket in (self._usage_totals, self._phase_usage.get(self._retry_phase)):
-                if bucket is None:
-                    continue
+            for bucket in buckets:
                 bucket["prompt_tokens"] += prompt_toks
                 bucket["completion_tokens"] += completion_toks
                 bucket["total_tokens"] += total_toks
@@ -328,7 +347,6 @@ class OpenAILanguageModel(LanguageModel):
         """
         if temperature is None:
             temperature = self._temperature
-        max_tokens = min(max_tokens, 4000)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": "You are a helpful, instruction-following assistant."}
         ]
@@ -358,8 +376,6 @@ class OpenAILanguageModel(LanguageModel):
         usage = self._record_usage(response)
         if answer is None:
             raise ValueError("Response content is None.")
-        if self._measurements is not None:
-            self._measurements.publish_datum(self._channel, {"raw_text_length": len(answer)})
         if self.debug:
             self._log(prompt, answer, usage=usage)
         return answer
@@ -426,8 +442,9 @@ class OpenAILanguageModel(LanguageModel):
         response = await self._retry_request_async(_attempt, label="LLM call")
         return self._finish_sample_text(prompt, response)
 
+    @staticmethod
     def _finish_choice_attempt(
-        self, sample: str, responses: Sequence[str], attempts: int
+        sample: str, responses: Sequence[str]
     ) -> tuple[int, str, dict[str, float]] | None:
         """Match one escalation attempt's sample against the allowed responses."""
         answer = extract_choice_response(sample)
@@ -435,8 +452,6 @@ class OpenAILanguageModel(LanguageModel):
             idx = responses.index(answer)
         except ValueError:
             return None
-        if self._measurements is not None:
-            self._measurements.publish_datum(self._channel, {"choices_calls": attempts})
         return idx, responses[idx], {}
 
     def sample_choice(
@@ -453,7 +468,7 @@ class OpenAILanguageModel(LanguageModel):
         for attempts in range(_MAX_MULTIPLE_CHOICE_ATTEMPTS):
             temperature = dynamically_adjust_temperature(attempts, _MAX_MULTIPLE_CHOICE_ATTEMPTS)
             sample = self.sample_text(prompt, temperature=temperature, seed=seed)
-            matched = self._finish_choice_attempt(sample, responses, attempts)
+            matched = self._finish_choice_attempt(sample, responses)
             if matched is not None:
                 return matched
         raise InvalidResponseError(
@@ -479,7 +494,7 @@ class OpenAILanguageModel(LanguageModel):
         for attempts in range(_MAX_MULTIPLE_CHOICE_ATTEMPTS):
             temperature = dynamically_adjust_temperature(attempts, _MAX_MULTIPLE_CHOICE_ATTEMPTS)
             sample = await self.sample_text_async(prompt, temperature=temperature, seed=seed)
-            matched = self._finish_choice_attempt(sample, responses, attempts)
+            matched = self._finish_choice_attempt(sample, responses)
             if matched is not None:
                 return matched
         raise InvalidResponseError(
@@ -512,9 +527,7 @@ class OpenAILanguageModel(LanguageModel):
             tool_choice="required",
             # Single mode wants exactly one call; multi mode allows several.
             parallel_tool_calls=multi,
-            temperature=0.5,
-            timeout=60,
-            **kwargs,
+            **{"temperature": self._temperature, "timeout": DEFAULT_TIMEOUT_SECONDS, **kwargs},
         )
         return request_kwargs, multi
 
@@ -552,8 +565,9 @@ class OpenAILanguageModel(LanguageModel):
 
         def _attempt(attempt: int) -> list[ToolCall]:
             response = cast(Any, self._client.chat.completions.create)(**request_kwargs)
+            calls = self._finish_tool_calls(prompt, response, multi)
             self._record_retry_outcome(attempt, success=True)
-            return self._finish_tool_calls(prompt, response, multi)
+            return calls
 
         return cast(
             list[ToolCall], self._retry_request(_attempt, label="Tool call", catch_all=True)
@@ -572,8 +586,9 @@ class OpenAILanguageModel(LanguageModel):
 
         async def _attempt(attempt: int) -> list[ToolCall]:
             response = await cast(Any, client.chat.completions.create)(**request_kwargs)
+            calls = self._finish_tool_calls(prompt, response, multi)
             self._record_retry_outcome(attempt, success=True)
-            return self._finish_tool_calls(prompt, response, multi)
+            return calls
 
         return cast(
             list[ToolCall],
@@ -603,38 +618,36 @@ class OpenAILanguageModel(LanguageModel):
             {"role": "user", "content": prompt},
         ]
 
-        def _attempt(attempt: int) -> dict[str, Any]:
-            kwargs = self._request_kwargs(
-                model=self._model_name,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=min(max_tokens, 4000),
-                timeout=120,
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": safe_schema_name,
-                        "schema": schema,
-                        "strict": False,
-                    },
-                },
-                **extra_request_kwargs,
+        response_format: dict[str, Any] = {
+            "type": "json_schema",
+            "json_schema": {"name": safe_schema_name, "schema": schema, "strict": False},
+        }
+
+        def _create() -> Any:
+            return cast(Any, self._client.chat.completions.create)(
+                **self._request_kwargs(
+                    model=self._model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=_STRUCTURED_TIMEOUT_SECONDS,
+                    response_format=response_format,
+                    **extra_request_kwargs,
+                )
             )
+
+        def _attempt(attempt: int) -> dict[str, Any]:
+            nonlocal response_format
             try:
-                response = cast(Any, self._client.chat.completions.create)(**kwargs)
+                response = _create()
             except openai.BadRequestError:
-                # On the first attempt, fall back to plain json_object mode before retrying.
-                if attempt == 0:
-                    fallback = self._sample_structured_json_object(
-                        messages, temperature, max_tokens
-                    )
-                    if fallback is not None:
-                        self._record_retry_outcome(attempt, success=True)
-                        self._log(prompt, json.dumps(fallback, ensure_ascii=True))
-                        return fallback
-                raise
+                if response_format["type"] == "json_object":
+                    raise
+                # The provider rejects json_schema: use plain json_object mode from now on.
+                response_format = {"type": "json_object"}
+                response = _create()
+            usage = self._record_usage(response)  # before parsing: the call was billed
             parsed = _parse_json_content(response.choices[0].message.content)
-            usage = self._record_usage(response)
             self._record_retry_outcome(attempt, success=True)
             self._log(prompt, json.dumps(parsed, ensure_ascii=True), usage=usage)
             return parsed
@@ -643,27 +656,6 @@ class OpenAILanguageModel(LanguageModel):
             dict[str, Any],
             self._retry_request(_attempt, label="Structured output", catch_all=True),
         )
-
-    def _sample_structured_json_object(
-        self,
-        messages: list[dict[str, str]],
-        temperature: float,
-        max_tokens: int,
-    ) -> dict[str, Any] | None:
-        try:
-            kwargs = {
-                "model": self._model_name,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": min(max_tokens, 4000),
-                "timeout": 120,
-                "response_format": {"type": "json_object"},
-            }
-            response = cast(Any, self._client.chat.completions.create)(**kwargs)
-            self._record_usage(response)  # this fallback is a real billed call
-            return _parse_json_content(response.choices[0].message.content)
-        except Exception:
-            return None
 
     def _backoff_delay_or_fail(self, attempt: int, label: str) -> float:
         """Return the next backoff delay, or raise once retries are exhausted
@@ -684,16 +676,12 @@ class OpenAILanguageModel(LanguageModel):
     def _sleep_or_fail(self, attempt: int, label: str) -> None:
         time.sleep(self._backoff_delay_or_fail(attempt, label))
 
-    @staticmethod
-    def _retry_exceptions(catch_all: bool) -> tuple[type[BaseException], ...]:
-        retry_excs: tuple[type[BaseException], ...] = (
-            openai.APIError,
-            openai.APIConnectionError,
-            openai.RateLimitError,
-        )
-        if catch_all:
-            retry_excs = (*retry_excs, Exception)
-        return retry_excs
+    def _check_retryable(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> None:
+        """Re-raise a permanent failure (counted as failed); report a retryable one."""
+        if not _is_retryable(exc, catch_all=catch_all):
+            self._record_retry_outcome(attempt, success=False)
+            raise exc
+        print(f"{label} error (attempt {attempt + 1}): {exc}")
 
     def _retry_request(
         self, attempt_fn: Callable[[int], Any], *, label: str, catch_all: bool = False
@@ -702,17 +690,17 @@ class OpenAILanguageModel(LanguageModel):
 
         ``attempt_fn(attempt)`` performs one request attempt and, on success,
         records the outcome (via ``_record_retry_outcome``) and returns its result.
-        Recognised OpenAI API exceptions — and, when ``catch_all`` is set, any other
-        exception — trigger a backoff and retry. When retries are exhausted,
-        ``_sleep_or_fail`` raises; the trailing ``RuntimeError`` is a defensive
-        backstop that the loop never reaches in practice.
+        Transient API failures (connection, timeout, 408/409/429, 5xx) — and, when
+        ``catch_all`` is set, any non-API exception such as an unparsable reply —
+        trigger a backoff and retry; a permanent API error (other 4xx) raises at
+        once. When retries are exhausted, ``_sleep_or_fail`` raises; the trailing
+        ``RuntimeError`` is a defensive backstop the loop never reaches in practice.
         """
-        retry_excs = self._retry_exceptions(catch_all)
         for attempt in range(self._max_retries + 1):
             try:
                 return attempt_fn(attempt)
-            except retry_excs as exc:
-                print(f"{label} error (attempt {attempt + 1}): {exc}")
+            except Exception as exc:
+                self._check_retryable(exc, attempt, label, catch_all)
             self._sleep_or_fail(attempt, label)
         raise RuntimeError(f"{label} did not produce a response.")
 
@@ -726,12 +714,11 @@ class OpenAILanguageModel(LanguageModel):
         """Async twin of :meth:`_retry_request`: same bounded retry/backoff
         semantics, but sleeps suspend the coroutine instead of blocking a thread.
         """
-        retry_excs = self._retry_exceptions(catch_all)
         for attempt in range(self._max_retries + 1):
             try:
                 return await attempt_fn(attempt)
-            except retry_excs as exc:
-                print(f"{label} error (attempt {attempt + 1}): {exc}")
+            except Exception as exc:
+                self._check_retryable(exc, attempt, label, catch_all)
             await asyncio.sleep(self._backoff_delay_or_fail(attempt, label))
         raise RuntimeError(f"{label} did not produce a response.")
 

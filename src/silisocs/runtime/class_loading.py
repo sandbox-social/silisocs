@@ -83,6 +83,23 @@ def load_class(class_path: str, *, what: str = "class") -> type[Any]:
     return cast(type[Any], loaded)
 
 
+def slot_parts(slot: Any) -> tuple[str, str, dict[str, Any]]:
+    """Split a ``{built_in | class_path, params}`` slot into its three parts.
+
+    Accepts an OmegaConf node, a plain mapping, or an attribute object (programmatic
+    callers). Returns ``(built_in, class_path, params)`` with blank strings for unset
+    names and ``{}`` for unset/null params; which one wins, and what an unknown
+    ``built_in`` means, stays the caller's decision.
+    """
+    field = slot.get if isinstance(slot, Mapping) else lambda name: getattr(slot, name, None)
+    params = field("params")
+    return (
+        str(field("built_in") or "").strip(),
+        str(field("class_path") or "").strip(),
+        {str(key): value for key, value in params.items()} if isinstance(params, Mapping) else {},
+    )
+
+
 def supported_kwargs(target: Any) -> set[str] | None:
     """Return the keyword names ``target`` accepts, or ``None`` for "accepts anything".
 

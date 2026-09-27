@@ -1,9 +1,10 @@
-"""Capability-based planning for independent checkpoint branches.
+"""Capability-based planning and validation for independent checkpoint branches.
 
 Branching is deliberately a construction concern: a child is a new run whose
 runtime is rebuilt from configuration and whose state is restored from one
-explicit checkpoint. This module validates that operation without importing
-Studio or naming any backend implementation.
+explicit checkpoint. This module plans that operation (parent side) and
+validates the composed child (child side) without importing Studio or naming
+any backend implementation.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from omegaconf import DictConfig, OmegaConf
 
 from silisocs.runtime.checkpointing import (
     checkpoint_has_backend_state,
@@ -33,7 +35,30 @@ _LAUNCHER_OWNED_PATHS = (
     "sim.checkpoint.branch",
     "sim.engine.control",
 )
+# Paths a child may differ from its parent in without a user override: run
+# identity, checkpoint cadence/ancestry, and run control are launcher concerns.
+_DRIFT_EXEMPT_PATHS = ("output_dir", "sim.checkpoint", "sim.engine.control")
+_LINEAGE_FIELDS = (
+    "id",
+    "group_id",
+    "parent_run_id",
+    "checkpoint_step",
+    "mode",
+    "continuation_seed",
+    "override_keys",
+)
 _OVERRIDE_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\]-]*$")
+_MISSING = object()
+
+
+@dataclass(frozen=True)
+class BranchSource:
+    """One resolved, isolation-checked parent checkpoint, shared by a batch."""
+
+    run: Path
+    checkpoint_path: Path
+    checkpoint_step: int
+    num_steps: Any
 
 
 @dataclass(frozen=True)
@@ -58,6 +83,11 @@ class BranchPlan:
             "overrides": list(self.overrides),
         }
 
+    @property
+    def override_keys(self) -> list[str]:
+        """Return the config keys this branch deliberately changes."""
+        return [override_key(item) for item in self.overrides]
+
 
 def override_key(override: str) -> str:
     """Return a normalized dotted key from one Hydra override."""
@@ -73,8 +103,8 @@ def override_key(override: str) -> str:
     return key
 
 
-def _owns_path(key: str, path: str) -> bool:
-    return key == path or key.startswith(f"{path}.")
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(f"{root}.")
 
 
 def _validate_overrides(overrides: tuple[str, ...]) -> None:
@@ -85,11 +115,20 @@ def _validate_overrides(overrides: tuple[str, ...]) -> None:
         if key in seen:
             raise ValueError(f"Branch override {key!r} is assigned more than once")
         seen.add(key)
-        if any(_owns_path(key, path) for path in _LAUNCHER_OWNED_PATHS):
+        # An ancestor (``sim.checkpoint={...}``) would reassign owned paths too.
+        if any(_under(key, path) or _under(path, key) for path in _LAUNCHER_OWNED_PATHS):
             raise ValueError(f"Branch override {key!r} is managed by the branch launcher")
 
 
-def _validate_backend_isolation(checkpoint: dict[str, Any]) -> None:
+def _require_steps_after(num_steps: Any, step: int) -> None:
+    if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps <= step:
+        raise ValueError(
+            f"num_steps must be an integer greater than checkpoint step {step} "
+            f"(got {num_steps!r}); a branch must run at least one step"
+        )
+
+
+def _validate_backend_isolation(checkpoint: Mapping[str, Any]) -> None:
     if not checkpoint_has_backend_state(checkpoint):
         raise ValueError(
             "This checkpoint does not contain authoritative state for every game master; "
@@ -111,15 +150,43 @@ def _validate_backend_isolation(checkpoint: dict[str, Any]) -> None:
         )
 
 
-def plan_checkpoint_branch(
-    source_run: str | Path,
+def _effective_config(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / "effective_config.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(f"Run has no effective_config.yaml: {path}")
+    parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Effective config must be a mapping: {path}")
+    return parsed
+
+
+def resolve_branch_source(
+    source_run: str | Path, checkpoint_step: int | None = None
+) -> BranchSource:
+    """Resolve and isolation-check one parent checkpoint without mutating the parent."""
+    source = Path(source_run).expanduser().resolve()
+    checkpoint_path = resolve_checkpoint_source(source, checkpoint_step)
+    checkpoint = load_checkpoint_file(checkpoint_path)
+    step = checkpoint.get("step")
+    if isinstance(step, bool) or not isinstance(step, int):
+        raise ValueError("Checkpoint is missing its integer step")
+    _validate_backend_isolation(checkpoint)
+    return BranchSource(
+        run=source,
+        checkpoint_path=checkpoint_path,
+        checkpoint_step=step,
+        num_steps=_effective_config(source).get("num_steps"),
+    )
+
+
+def plan_branch(
+    source: BranchSource,
     *,
-    checkpoint_step: int | None = None,
     mode: str = "exact",
     continuation_seed: int | None = None,
     overrides: tuple[str, ...] = (),
 ) -> BranchPlan:
-    """Validate and resolve a branch request without mutating the parent run."""
+    """Validate one branch request against an already resolved source."""
     branch_mode = str(mode).strip().lower()
     if branch_mode not in {"exact", "resample"}:
         raise ValueError("Branch mode must be 'exact' or 'resample'")
@@ -132,33 +199,66 @@ def plan_checkpoint_branch(
     ):
         raise ValueError("continuation_seed must be an integer")
 
-    source = Path(source_run).expanduser().resolve()
-    checkpoint_path = resolve_checkpoint_source(source, checkpoint_step)
-    checkpoint = load_checkpoint_file(checkpoint_path)
-    resolved_step = checkpoint.get("step")
-    if isinstance(resolved_step, bool) or not isinstance(resolved_step, int):
-        raise ValueError("Checkpoint is missing its integer step")
-    _validate_backend_isolation(checkpoint)
     normalized = tuple(str(item).strip() for item in overrides if str(item).strip())
     _validate_overrides(normalized)
-
+    num_steps = source.num_steps
     for override in normalized:
-        if override_key(override) != "num_steps":
-            continue
-        value = yaml.safe_load(override.split("=", 1)[1])
-        if isinstance(value, bool) or not isinstance(value, int) or value <= resolved_step:
-            raise ValueError(
-                f"num_steps must be an integer greater than checkpoint step {resolved_step}"
-            )
+        if override_key(override) == "num_steps":
+            try:
+                num_steps = yaml.safe_load(override.split("=", 1)[1])
+            except yaml.YAMLError as exc:
+                raise ValueError(f"Invalid num_steps override: {override!r}") from exc
+    _require_steps_after(num_steps, source.checkpoint_step)
 
     return BranchPlan(
-        source_run=source,
-        checkpoint_path=checkpoint_path,
-        checkpoint_step=resolved_step,
+        source_run=source.run,
+        checkpoint_path=source.checkpoint_path,
+        checkpoint_step=source.checkpoint_step,
         mode=branch_mode,
         continuation_seed=continuation_seed,
         overrides=normalized,
     )
+
+
+def plan_checkpoint_branch(
+    source_run: str | Path,
+    *,
+    checkpoint_step: int | None = None,
+    mode: str = "exact",
+    continuation_seed: int | None = None,
+    overrides: tuple[str, ...] = (),
+) -> BranchPlan:
+    """Resolve a parent checkpoint and validate one branch request against it."""
+    return plan_branch(
+        resolve_branch_source(source_run, checkpoint_step),
+        mode=mode,
+        continuation_seed=continuation_seed,
+        overrides=overrides,
+    )
+
+
+def branch_lineage(cfg: Any) -> dict[str, Any] | None:
+    """Project branch config into portable run-manifest lineage (``None`` for a root run)."""
+    raw = OmegaConf.select(cfg, "sim.checkpoint.branch")
+    if isinstance(raw, DictConfig):
+        raw = OmegaConf.to_container(raw, resolve=True)
+    if not isinstance(raw, Mapping) or not any(raw.get(key) for key in _LINEAGE_FIELDS):
+        return None
+    if not raw.get("id") or not OmegaConf.select(cfg, "sim.checkpoint.source_run"):
+        raise ValueError("sim.checkpoint.branch requires branch.id and sim.checkpoint.source_run")
+    return {key: raw.get(key) for key in _LINEAGE_FIELDS}
+
+
+def apply_branch_seed(cfg: DictConfig) -> int | None:
+    """Use a resampled branch's seed for future construction and randomness."""
+    lineage = branch_lineage(cfg)
+    if lineage is None or lineage["mode"] != "resample":
+        return None
+    value = lineage["continuation_seed"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("A resampled branch requires an integer continuation_seed")
+    OmegaConf.update(cfg, "seed", value, merge=False)
+    return value
 
 
 def _validate_component_records(name: Any, live_gm: Any, saved: dict[str, Any]) -> None:
@@ -207,45 +307,23 @@ def _validate_component_records(name: Any, live_gm: Any, saved: dict[str, Any]) 
             )
 
 
-def _validate_object_identity(runtime: Any, checkpoint: dict[str, Any]) -> dict[str, Any]:
+def _validate_roster(runtime: Any, checkpoint: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Require the same object names; per-object identity is checked by restore itself."""
     objects = checkpoint.get("objects")
-    if not isinstance(objects, dict):
+    if not isinstance(objects, Mapping):
         raise ValueError("Checkpoint objects must be a mapping")
-    live_specs = getattr(runtime, "object_specs", None)
-    if not isinstance(live_specs, dict):
-        raise ValueError("Runtime does not expose object_specs for branch validation")
+    live_names = {str(name) for name in runtime.object_specs}
     saved_names = {str(name) for name in objects}
-    live_names = {str(name) for name in live_specs}
     if saved_names != live_names:
         added = sorted(live_names - saved_names)
         removed = sorted(saved_names - live_names)
         raise ValueError(
             f"Branch cannot change the agent/game-master roster (added={added}, removed={removed})"
         )
-    for name, record in objects.items():
-        if not isinstance(record, Mapping):
-            raise ValueError(f"Checkpoint object {name!r} must be a mapping")
-        spec = live_specs[str(name)]
-        role = getattr(spec.role, "value", spec.role)
-        saved_identity = (
-            str(record.get("role") or ""),
-            str(record.get("class_path") or ""),
-            record.get("compat") or None,
-        )
-        live_identity = (
-            str(role),
-            str(spec.class_path),
-            spec.compat or None,
-        )
-        if saved_identity != live_identity:
-            raise ValueError(
-                f"Branch cannot change runtime object {name!r} identity: "
-                f"checkpoint={saved_identity}, child={live_identity}"
-            )
     return objects
 
 
-def _saved_game_masters(checkpoint: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _saved_game_masters(checkpoint: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     raw = checkpoint_runtime_metadata(checkpoint).get("game_masters")
     if not isinstance(raw, list):
         raise ValueError("Checkpoint is missing game-master branch metadata")
@@ -256,8 +334,13 @@ def _saved_game_masters(checkpoint: dict[str, Any]) -> dict[str, dict[str, Any]]
     }
 
 
-def _validate_game_master(
-    name: str, live_gm: Any, spec: Any, record: Mapping[str, Any], metadata: Mapping[str, Any]
+def _validate_game_master(  # noqa: PLR0913 - one GM's checkpoint contract
+    name: str,
+    live_gm: Any,
+    spec: Any,
+    record: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    output_dir: Path,
 ) -> None:
     saved = record.get("state")
     if not isinstance(saved, dict):
@@ -278,6 +361,15 @@ def _validate_game_master(
         raise ValueError(
             f"Branch cannot change game master {name!r} backend identity from "
             f"{saved_backend!r} to {live_backend_identity!r}"
+        )
+    # The class capability promises a clonable world; a configured absolute
+    # database path would still share one store between parent and children.
+    db_path = getattr(live_backend, "db_path", None)
+    if db_path and not Path(db_path).resolve().is_relative_to(output_dir.resolve()):
+        raise ValueError(
+            f"Game master {name!r} backend database {db_path} lies outside the branch "
+            f"output directory {output_dir}; restoring would overwrite a store shared with "
+            "the parent or sibling branches. Use a relative db_path."
         )
     saved_sequence = int(metadata.get("sequence", 0) or 0)
     live_sequence = int(spec.params.get("sequence", 0) or 0)
@@ -302,20 +394,107 @@ def _validate_game_master(
     _validate_component_records(name, live_gm, saved)
 
 
-def validate_runtime_branch_compatibility(runtime: Any, checkpoint: dict[str, Any]) -> None:
-    """Validate a composed child against checkpoint-owned runtime contracts.
+def validate_runtime_branch_compatibility(
+    runtime: Any, checkpoint: Mapping[str, Any], *, output_dir: str | Path
+) -> None:
+    """Validate a constructed child runtime against checkpoint-owned contracts.
 
-    This runs after the child runtime is constructed but before checkpoint state
-    is applied. Config keys are intentionally absent from this check: object
-    identity, backend identity, routing identity, and component state determine
-    compatibility, so custom implementations participate without registration.
+    Config keys are intentionally absent from this check: backend capability,
+    roster, backend identity and isolation, routing identity, and component state
+    determine compatibility, so custom implementations participate without
+    registration.
     """
+    _validate_backend_isolation(checkpoint)
+    objects = _validate_roster(runtime, checkpoint)
     game_masters = {str(gm.name): gm for gm in runtime.game_masters_by_sequence()}
-    objects = _validate_object_identity(runtime, checkpoint)
     metadata = _saved_game_masters(checkpoint)
     if set(metadata) != set(game_masters):
         raise ValueError("Branch cannot change the game-master topology")
     for name, live_gm in game_masters.items():
-        record = objects[name]
-        spec = runtime.object_specs[name]
-        _validate_game_master(name, live_gm, spec, record, metadata[name])
+        _validate_game_master(
+            name,
+            live_gm,
+            runtime.object_specs[name],
+            objects[name],
+            metadata[name],
+            Path(output_dir),
+        )
+
+
+def _leaves(node: Any, path: str = "") -> dict[str, Any]:
+    if not isinstance(node, Mapping) or not node:
+        return {path: node}
+    leaves: dict[str, Any] = {}
+    for key, value in node.items():
+        leaves.update(_leaves(value, f"{path}.{key}" if path else str(key)))
+    return leaves
+
+
+def _config_drift(
+    cfg: DictConfig, parent: Mapping[str, Any], child: Mapping[str, Any], exempt: list[str]
+) -> list[str]:
+    """Return config paths that differ from the parent without a declared override.
+
+    Interpolated values are skipped: they derive from paths compared directly.
+    """
+    derived = {
+        path
+        for path, value in _leaves(OmegaConf.to_container(cfg, resolve=False)).items()
+        if isinstance(value, str) and "${" in value
+    }
+    parent_leaves, child_leaves = _leaves(parent), _leaves(child)
+    return sorted(
+        path
+        for path in parent_leaves.keys() | child_leaves.keys()
+        if parent_leaves.get(path, _MISSING) != child_leaves.get(path, _MISSING)
+        and path not in derived
+        and not any(_under(path, root) for root in exempt)
+    )
+
+
+def _fired_interventions(config: Mapping[str, Any], step: int) -> list[Any]:
+    return [
+        entry
+        for entry in config.get("interventions") or []
+        if isinstance(entry, Mapping)
+        and isinstance(entry.get("at_step"), int)
+        and entry["at_step"] < step
+    ]
+
+
+def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str, Any]) -> None:
+    """Validate a composed branch child before checkpoint state is applied.
+
+    Runs in the child process after construction. Besides the runtime contracts,
+    the child's effective config must match its parent's except for launcher-owned
+    paths and the declared ``branch.override_keys``, so a scenario file edited since
+    the parent ran cannot silently change an "exact" continuation. Interventions
+    scheduled before the checkpoint already fired in the parent and stay fixed.
+    """
+    step = int(checkpoint["step"])
+    _require_steps_after(OmegaConf.select(cfg, "num_steps"), step)
+    output_dir = Path(str(cfg.output_dir))
+    validate_runtime_branch_compatibility(runtime, checkpoint, output_dir=output_dir)
+
+    source_run = Path(str(OmegaConf.select(cfg, "sim.checkpoint.source_run"))).expanduser()
+    parent = _effective_config(source_run.resolve())
+    child = _effective_config(output_dir)
+    branch = OmegaConf.select(cfg, "sim.checkpoint.branch")
+    exempt = [
+        *_DRIFT_EXEMPT_PATHS,
+        *(["seed"] if branch.mode == "resample" else []),
+        *(str(key).split("[", 1)[0] for key in branch.override_keys or []),
+    ]
+    drift = _config_drift(cfg, parent, child, exempt)
+    if drift:
+        raise ValueError(
+            "Branch config differs from its parent's effective config without a declared "
+            f"override: {', '.join(drift)}. The parent's scenario files likely changed since "
+            "it ran; re-express intended changes as branch overrides."
+        )
+    if _fired_interventions(parent, step) != _fired_interventions(child, step):
+        raise ValueError(
+            f"Branch cannot change interventions scheduled before checkpoint step {step}: "
+            "they already fired in the parent. Schedule new interventions at or after "
+            f"step {step}."
+        )

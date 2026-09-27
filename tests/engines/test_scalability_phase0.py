@@ -1,4 +1,4 @@
-"""Phase-0 scalability fixes (SCALABILITY_PLAN.md): behavior regression tests.
+"""Scalability defect fixes: behavior regression tests.
 
 Covers the observable behavior of the defect fixes: the bounded init pool, bulk
 backend setup (``create_users`` / ``add_follows``), Markov participation's

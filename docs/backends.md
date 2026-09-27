@@ -424,9 +424,14 @@ where the mistake is, rather than showing up as missing output later).
    the acting agent. Any other name is treated as an ordinary argument the agent
    must supply itself.
 4. **Return the commit outcome accurately.** Plain return values are committed
-   successes and are logged automatically. Return
-   `ActionResult(message, committed=False)` for rejected or idempotent calls.
-   Add `data={...}` when the logged payload needs derived or renamed values.
+   successes and are logged automatically. To reject a call, `raise ValueError(...)`
+   (the agent sees the message; nothing is committed or counted as an error) or
+   return `ActionResult(message, committed=False)` — also the way to report an
+   idempotent no-op. Any other exception is an unexpected failure, counted in
+   `backend_action_errors`. Add `data={...}` when the logged payload needs derived
+   or renamed values. Optional parameters you omit get your method's own default,
+   and the framework serializes every action and `observe()` call on a backend,
+   so you never need a lock of your own.
 5. **Accept the runtime's constructor kwargs, or `**kwargs`.** The factory passes
    `action_logger`, `app_description`, `db_path`, and `perform_operations` to
    constructors that name them (a dataclass field is the shipped pattern). You do
@@ -593,10 +598,12 @@ flag — restore support is expressed through the two paths above.)
 actions that committed a state change or performed a deliberate logged read.
 The invocation layer records a plain return or
 `ActionResult(committed=True)` exactly once. Return
-`ActionResult(committed=False)` after a rejected, failed, or idempotent call.
-This is a correctness contract: replay re-executes every logged row and
-evaluation metrics count every row. Raised errors remain observable through the
-returned message and `backend_action_errors` telemetry. Use
+`ActionResult(committed=False)` (or raise `ValueError`) after a rejected, failed,
+or idempotent call. This is a correctness contract: replay re-executes every
+logged row and evaluation metrics count every row. A rejection's message reaches
+the agent; any other raised exception is also counted in `backend_action_errors`.
+Checkpoint replay runs actions inside `backend.replaying(episode)`, which updates
+the committed-events mirror without writing the already-logged rows again. Use
 `invoke_action_detailed(name, kwargs) -> (committed, result)` when a caller needs
 the outcome; `invoke_action_with_kwargs` is the string-only view.
 

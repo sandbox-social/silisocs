@@ -24,11 +24,11 @@ class BackendError(SilisocError):
 class ActionError(BackendError):
     """Expected, user-facing action failure (bad target, invalid argument, ...).
 
-    Backend actions should raise this (or a subclass) for failures the acting
-    agent can understand and correct. The runtime converts it into an error
-    message returned to the agent. Any other exception type escaping a backend
-    action is treated as an unexpected error: it is logged with a traceback and
-    counted in run health metrics.
+    Raising this or a plain ``ValueError`` rejects the call: the runtime returns the
+    message to the agent and logs nothing as committed. ``ValueError`` is the idiom
+    backend authors reach for first; this subclass is optional. Any other exception
+    type escaping a backend action is treated as an unexpected error: it is logged
+    with a traceback and counted in run health metrics.
     """
 
 

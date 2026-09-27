@@ -92,7 +92,7 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
     _line(
         True if openclaw_bin else None,
         f"openclaw: binary {'found' if openclaw_bin else 'not found'} "
-        "(only needed when sim.harness.openclaw is configured)",
+        "(only needed for OpenClaw harness agents)",
     )
 
     print("\nModel provider API keys (set/unset only; values never shown):")

@@ -46,10 +46,10 @@ pip install "silisocs[studio]"    # unified visual workspace
 pip install "silisocs[analysis]"  # notebooks and extended analysis
 pip install "silisocs[hf]"        # Hugging Face persona sources
 pip install "silisocs[mastodon]"  # real Mastodon backend
-pip install "silisocs[all]"       # every extra except aws (includes docs)
+pip install "silisocs[all]"       # every extra (includes docs)
 ```
 
-The full extra-by-extra table (`recsys`, `concordia`, `hpc`, `aws`, `docs`, ...)
+The full extra-by-extra table (`recsys`, `concordia`, `hpc`, `docs`, ...)
 is in [docs/installation.md](docs/installation.md).
 
 For contributor work from a checkout:

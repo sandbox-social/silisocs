@@ -7,8 +7,6 @@
 # resolves handler annotations at registration time; keeping them real objects
 # is the contract the whole router surface relies on.
 
-import asyncio
-
 import yaml
 from fastapi import APIRouter, HTTPException, Request
 
@@ -24,7 +22,7 @@ from silisocs.studio.form_schema import (
     run_preview_provider,
 )
 from silisocs.studio.routes.lookups import scenario_or_404
-from silisocs.studio.routes.params import require_file_mapping
+from silisocs.studio.routes.params import JsonObject, require_file_mapping
 from silisocs.studio.routes.projections import choice_context
 from silisocs.studio.state import studio_state
 
@@ -32,9 +30,8 @@ router = APIRouter()
 
 
 @router.post("/api/compose")
-async def api_compose(request: Request):
+def api_compose(request: Request, payload: JsonObject):
     state = studio_state(request)
-    payload = await request.json()
     try:
         files = compose_files(dict(payload.get("files") or {}), dict(payload.get("updates") or {}))
         return {
@@ -51,14 +48,13 @@ async def api_compose(request: Request):
 
 
 @router.post("/api/preflight")
-async def api_preflight(request: Request):
+def api_preflight(request: Request, payload: JsonObject):
     # Per call, not module scope: preflight reads its scale estimate off the real
     # turn/participation policies, so it is the one composer module that imports
     # the engine tree. Binding Studio must not pay for it.
     from silisocs.studio.preflight import preflight_payload  # noqa: PLC0415
 
     state = studio_state(request)
-    payload = await request.json()
     files = payload.get("files")
     if files is None and payload.get("scenario"):
         loaded = scenario_or_404(
@@ -71,9 +67,8 @@ async def api_preflight(request: Request):
 
 
 @router.post("/api/form-preview")
-async def api_form_preview(request: Request):
+def api_form_preview(request: Request, payload: JsonObject):
     workspace = studio_state(request).workspace
-    payload = await request.json()
     files = payload.get("files") or {}
     provider = str(payload.get("provider") or "")
     item_key = str(payload.get("item_key") or "")
@@ -92,14 +87,13 @@ async def api_form_preview(request: Request):
 
 
 @router.post("/api/form-choices")
-async def api_form_choices(request: Request):
+def api_form_choices(request: Request, payload: JsonObject):
     state = studio_state(request)
-    payload = await request.json()
     files = require_file_mapping(payload.get("files") or {})
     provider = str(payload.get("provider") or "")
     try:
         context = choice_context(state, str(payload.get("source") or "workspace"))
-        choices = await asyncio.to_thread(run_choice_provider, provider, files, context)
+        choices = run_choice_provider(provider, files, context)
     except (ImportError, KeyError, OSError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"choices": choices, "items": choice_items(provider, choices, context)}

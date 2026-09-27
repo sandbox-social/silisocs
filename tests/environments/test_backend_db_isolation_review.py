@@ -62,11 +62,11 @@ def register_recording_backend(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
-def test_distinct_db_paths_do_not_raise_false_collision():
+def test_distinct_db_paths_do_not_raise_false_collision(tmp_path):
     """Same backend_type GMs that resolve to different db paths must not collide."""
     entries = [
-        ("alpha", {"backend_type": "twitter_like", "output_dir": "/tmp/run"}),
-        ("beta", {"backend_type": "twitter_like", "output_dir": "/tmp/run"}),
+        ("alpha", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
+        ("beta", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     # More than one GM => per-GM isolation nests output_dir; no collision.
     _isolate_backend_paths(entries)
@@ -74,17 +74,17 @@ def test_distinct_db_paths_do_not_raise_false_collision():
     assert roots[0] != roots[1]
 
 
-def test_same_db_path_raises_collision():
+def test_same_db_path_raises_collision(tmp_path):
     """Two GMs that resolve to the SAME db path must raise the collision error."""
     entries = [
-        ("dup", {"backend_type": "twitter_like", "output_dir": "/tmp/a"}),
-        ("dup", {"backend_type": "twitter_like", "output_dir": "/tmp/a"}),
+        ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
+        ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     with pytest.raises(ValueError, match="same backend database path"):
         _isolate_backend_paths(entries)
 
 
-def test_custom_db_path_override_distinct_does_not_collide():
+def test_custom_db_path_override_distinct_does_not_collide(tmp_path):
     """Distinct configured params.db_path values avoid a false collision.
 
     Both GMs share backend_type and (after isolation) the same root would yield
@@ -96,7 +96,7 @@ def test_custom_db_path_override_distinct_does_not_collide():
             "alpha",
             {
                 "backend_type": "twitter_like",
-                "output_dir": "/tmp/run",
+                "output_dir": str(tmp_path),
                 "params": {"db_path": "alpha_store.db"},
             },
         ),
@@ -104,7 +104,7 @@ def test_custom_db_path_override_distinct_does_not_collide():
             "beta",
             {
                 "backend_type": "twitter_like",
-                "output_dir": "/tmp/run",
+                "output_dir": str(tmp_path),
                 "params": {"db_path": "beta_store.db"},
             },
         ),
@@ -112,15 +112,15 @@ def test_custom_db_path_override_distinct_does_not_collide():
     _isolate_backend_paths(entries)  # must not raise
 
 
-def test_custom_db_path_override_same_raises_collision():
+def test_custom_db_path_override_same_raises_collision(tmp_path):
     """Identical absolute params.db_path overrides collide even across GM names."""
-    shared = "/tmp/shared/explicit.db"
+    shared = str(tmp_path / "shared" / "explicit.db")
     entries = [
         (
             "alpha",
             {
                 "backend_type": "twitter_like",
-                "output_dir": "/tmp/run",
+                "output_dir": str(tmp_path),
                 "params": {"db_path": shared},
             },
         ),
@@ -128,7 +128,7 @@ def test_custom_db_path_override_same_raises_collision():
             "beta",
             {
                 "backend_type": "twitter_like",
-                "output_dir": "/tmp/run",
+                "output_dir": str(tmp_path),
                 "params": {"db_path": shared},
             },
         ),
@@ -200,10 +200,10 @@ def test_guard_key_matches_create_backend_app_absolute_override(
     assert app.db_path == guard_path == override
 
 
-def test_no_duplicated_literal_default_filename():
+def test_no_duplicated_literal_default_filename(tmp_path):
     """Both call sites derive the default filename from the shared helper."""
     assert default_backend_db_filename("twitter_like") == "twitter_like.db"
     # Guard default key is composed from the same helper, not an inline literal.
-    assert resolve_backend_db_path("/tmp/run", "twitter_like") == os.path.join(
-        "/tmp/run", default_backend_db_filename("twitter_like")
+    assert resolve_backend_db_path(str(tmp_path), "twitter_like") == os.path.join(
+        str(tmp_path), default_backend_db_filename("twitter_like")
     )

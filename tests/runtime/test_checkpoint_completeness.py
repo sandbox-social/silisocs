@@ -340,43 +340,24 @@ def test_mastodon_replay_mapping_and_id_remap():
     assert app._replay_event_to_action("like_toot", {"toot_id": "OLD1"}) is None
 
 
-def test_mastodon_get_state_embeds_action_history(tmp_path):
-    """get_state reads the backend's own action log into replay events (actions only)."""
-    log = tmp_path / "action_events.jsonl"
-    _write_action_log(
-        log,
-        [
-            {
-                "event_type": "action",
-                "episode": 0,
-                "label": "post",
-                "source_user": "Alice",
-                "data": {"post_text": "hi"},
-            },
-            # Non-action bookkeeping rows are excluded.
-            {
-                "event_type": "timeline_retrieval",
-                "episode": 0,
-                "label": "get_home_feed",
-                "source_user": "Alice",
-                "data": {},
-            },
-        ],
-    )
-    app = SocialNetworkApp(action_logger=SimpleNamespace(output_filename=str(log)))
-    events = app.get_state()["replay_events"]
-    assert [e["label"] for e in events] == ["post"]
-    assert events[0] == {"label": "post", "source_user": "Alice", "data": {"post_text": "hi"}}
+def test_mastodon_get_state_embeds_committed_history():
+    """get_state embeds the committed-events mirror and the user mapping (no log re-read)."""
+    app = SocialNetworkApp(action_logger=None)
+    app.set_user_mapping({"Alice": "user0001", "Bob": "user0002"})
+    app.post_toot("Alice", "hi")
+    state = app.get_state()
+    assert [e["label"] for e in state["committed_events"]] == ["post"]
+    assert state["user_mapping"] == {"Alice": "user0001", "Bob": "user0002"}
 
 
 def test_mastodon_set_state_replays_as_original_user():
     """set_state maps each event and re-invokes it as its original user."""
-    app = SocialNetworkApp(action_logger=SimpleNamespace(output_filename=""))
+    app = SocialNetworkApp(action_logger=None)
     calls: list[tuple[str, dict]] = []
-    app.invoke_action_with_kwargs = lambda name, args: calls.append((name, dict(args))) or ""
+    app.invoke_action_detailed = lambda name, args: calls.append((name, dict(args))) or (True, "")
     app.set_state(
         {
-            "replay_events": [
+            "committed_events": [
                 {"label": "post", "source_user": "Alice", "data": {"post_text": "hi"}},
                 {"label": "follow", "source_user": "Bob", "data": {"target_user": "Alice"}},
             ]
@@ -386,10 +367,10 @@ def test_mastodon_set_state_replays_as_original_user():
         ("post_toot", {"status": "hi", "agent_name": "Alice"}),
         ("follow_user", {"target_user": "Alice", "agent_name": "Bob"}),
     ]
-    # Empty / absent replay events are a no-op (nothing to rebuild).
+    # Empty / absent history is a no-op (nothing to rebuild).
     calls.clear()
     app.set_state({})
-    app.set_state({"replay_events": []})
+    app.set_state({"committed_events": []})
     assert calls == []
 
 
@@ -494,31 +475,29 @@ def test_reddit_init_recsys_accepts_component_kwargs():
 # --------------------------------------------------------------------------- #
 
 
-def test_multi_gm_isolates_backend_paths():
+def test_multi_gm_isolates_backend_paths(tmp_path):
     """Multiple GMs get distinct per-GM backend output paths."""
     entries = [
-        ("alpha", {"backend_type": "twitter_like", "output_dir": "/tmp/run"}),
-        ("beta", {"backend_type": "twitter_like", "output_dir": "/tmp/run"}),
+        ("alpha", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
+        ("beta", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     _isolate_backend_paths(entries)
     roots = [cfg["output_dir"] for _, cfg in entries]
-    assert roots[0].endswith("/alpha")
-    assert roots[1].endswith("/beta")
-    assert roots[0] != roots[1]
+    assert roots == [str(tmp_path / "alpha"), str(tmp_path / "beta")]
 
 
-def test_single_gm_keeps_flat_layout():
+def test_single_gm_keeps_flat_layout(tmp_path):
     """A single GM keeps the flat output layout for backward compatibility."""
-    entries = [("solo", {"backend_type": "twitter_like", "output_dir": "/tmp/run"})]
+    entries = [("solo", {"backend_type": "twitter_like", "output_dir": str(tmp_path)})]
     _isolate_backend_paths(entries)
-    assert entries[0][1]["output_dir"] == "/tmp/run"
+    assert entries[0][1]["output_dir"] == str(tmp_path)
 
 
-def test_multi_gm_db_path_collision_raises():
+def test_multi_gm_db_path_collision_raises(tmp_path):
     """Two GMs resolving to the same backend DB path fail loudly."""
     entries = [
-        ("dup", {"backend_type": "twitter_like", "output_dir": "/tmp/a"}),
-        ("dup", {"backend_type": "twitter_like", "output_dir": "/tmp/a"}),
+        ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
+        ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     with pytest.raises(ValueError, match="same backend database path"):
         _isolate_backend_paths(entries)

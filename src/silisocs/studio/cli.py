@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import os
+import socket
 
 
 def main() -> int:
     """Launch the local Studio server."""
     parser = argparse.ArgumentParser(description="Launch Silisocs Studio")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Bind address (non-localhost requires STUDIO_AUTH_TOKEN)",
+        "--allow-host",
+        action="append",
+        default=[],
+        help="Extra host name browsers may use to reach Studio (repeatable)",
     )
     parser.add_argument("--port", type=int, default=8765, help="HTTP port")
     parser.add_argument(
@@ -43,11 +45,6 @@ def main() -> int:
         help="How many launched runs may execute at once (others queue)",
     )
     args = parser.parse_args()
-    if args.host not in {"127.0.0.1", "localhost", "::1"} and not os.environ.get(
-        "STUDIO_AUTH_TOKEN"
-    ):
-        print("Binding Studio beyond localhost requires STUDIO_AUTH_TOKEN.")
-        return 2
     try:
         import uvicorn
     except ImportError:
@@ -55,17 +52,25 @@ def main() -> int:
         return 1
     from silisocs.studio.app import create_app
 
-    uvicorn.run(
-        create_app(
-            args.output_root,
-            state_dir=args.state_dir,
-            repo_root=args.repo_root,
-            max_concurrent_runs=args.max_concurrent_runs,
-            scenario_repositories=tuple(args.scenario_repo),
-        ),
-        host=args.host,
-        port=args.port,
+    wildcard = args.host in {"0.0.0.0", "::"}
+    allowed = [args.host, *args.allow_host]
+    if wildcard:  # reachable by this machine's own names
+        allowed += [socket.gethostname(), socket.getfqdn()]
+    app = create_app(
+        args.output_root,
+        state_dir=args.state_dir,
+        repo_root=args.repo_root,
+        max_concurrent_runs=args.max_concurrent_runs,
+        scenario_repositories=tuple(args.scenario_repo),
+        allowed_hosts=allowed,
     )
+    shown = "127.0.0.1" if wildcard else args.host
+    shown = f"[{shown}]" if ":" in shown else shown
+    print(
+        f"Silisocs Studio: http://{shown}:{args.port}/?token={app.state.studio.auth_token}",
+        flush=True,
+    )
+    uvicorn.run(app, host=args.host, port=args.port)
     return 0
 
 

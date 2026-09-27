@@ -2,30 +2,35 @@
 
 Real harnesses (Hermes, OpenClaw) talk OpenAI-compatible HTTP to a ``base_url`` we
 control. :class:`HarnessModelProxy` is a loopback HTTP server that forwards each
-``/v1/chat/completions`` request *byte-for-byte* to the upstream provider — preserving
-the harness's exact request, which terminating into our ``sample_*`` API would distort —
-while observing everything: the provider's ``usage`` block flows into the SAME
-``llm_usage`` counters/by-phase buckets/pricing as native agents (via a duck-typed
-:class:`UsageAccumulator` the run summary picks up automatically), and every call is
-logged to ``prompts_and_responses.jsonl`` with agent/episode/phase.
+``/v1/chat/completions`` request body to the upstream provider unchanged except for
+streaming (the harness's own messages/tools/params, which terminating into our
+``sample_*`` API would distort) while observing everything: the provider's ``usage``
+block flows into the SAME ``llm_usage`` counters/by-phase buckets/pricing as native
+agents (via a duck-typed :class:`UsageAccumulator` the run summary picks up
+automatically), and every call is logged to ``prompts_and_responses.jsonl`` with agent
+and phase (not episode: the proxy sits outside the engine's per-turn context).
 
-Attribution rides a per-agent routing token (the harness-side "api_key"): the token maps
-to an :class:`Upstream` (agent name + real endpoint/key, or a ``scripted`` upstream for
-deterministic no-key tests). Real provider keys live only here — harness configs and
-workspaces hold routing tokens, never real credentials.
+Attribution rides a per-agent routing token (the harness-side "api_key", random and
+unguessable): the token maps to an :class:`Upstream` (agent name + real endpoint/key, or
+a ``scripted`` upstream for deterministic no-key tests). Real provider keys live only
+here — harness configs and workspaces hold routing tokens, never real credentials.
 
-v1 scope: OpenAI chat-completions protocol, non-streaming (adapters are configured for
-non-streaming); streaming pass-through with ``include_usage`` injection is a documented
-follow-up that lands with the streaming OpenClaw path.
+Scope: the OpenAI chat-completions protocol. Upstream calls are always non-streaming so
+the single JSON response carries ``usage``; a client that asked to stream gets that
+response replayed as a server-sent-event stream.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+import httpx
 
 _USAGE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _USAGE_PHASES = ("probe", "action", "other")
@@ -121,7 +126,8 @@ class Upstream:
 
     ``kind='http'`` forwards to ``base_url`` with ``api_key``; ``kind='scripted'``
     returns ``scripted_content`` locally (deterministic, no network, no key). ``phase``
-    tags the recorded usage bucket (probe/action/other). ``accumulator`` receives the
+    tags the recorded usage bucket (probe/action/other); the owning ``HarnessAgent``
+    switches it around harness-answered probes. ``accumulator`` receives the
     usage; agents on the same effective model share one accumulator (native-parity
     dedup).
     """
@@ -148,7 +154,7 @@ class HarnessModelProxy:
         self._accumulators: dict[str, UsageAccumulator] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._token_seq = 0
+        self._client: httpx.Client | None = None
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
@@ -176,11 +182,14 @@ class HarnessModelProxy:
         scripted_content: str = "Scripted proxy response.",
         extra_headers: dict[str, str] | None = None,
     ) -> str:
-        """Register an agent's upstream and return its routing token (its api_key)."""
+        """Register an agent's upstream and return its routing token (its api_key).
+
+        The token is random: the loopback port is reachable by every local user (a
+        shared HPC node), and a token is what spends the real provider key.
+        """
         accumulator = self.accumulator_for(model_label)
+        token = f"silisocs-harness-{secrets.token_urlsafe(32)}"
         with self._lock:
-            self._token_seq += 1
-            token = f"silisocs-harness-{self._token_seq}-{agent_name}"
             self._tokens[token] = Upstream(
                 agent_name=agent_name,
                 accumulator=accumulator,
@@ -222,20 +231,27 @@ class HarnessModelProxy:
         class _Handler(_ProxyRequestHandler):
             _proxy = proxy
 
-        self._server = ThreadingHTTPServer((self._host, 0), _Handler)
+        # One pooled client for every forwarded call (keep-alive, no per-call TLS setup).
+        self._client = httpx.Client(timeout=httpx.Timeout(180.0, connect=30.0))
+        self._server = _ProxyServer((self._host, 0), _Handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever, name="harness-model-proxy", daemon=True
         )
         self._thread.start()
 
     def stop(self) -> None:
-        server, thread = self._server, self._thread
-        self._server, self._thread = None, None
+        """Stop serving; ``server_close`` joins in-flight requests, so every call's
+        usage is recorded before the run summarizes it.
+        """
+        server, thread, client = self._server, self._thread, self._client
+        self._server, self._thread, self._client = None, None, None
         if server is not None:
             server.shutdown()
             server.server_close()
         if thread is not None:
             thread.join(timeout=5)
+        if client is not None:
+            client.close()
 
     def __enter__(self) -> HarnessModelProxy:
         self.start()
@@ -254,7 +270,7 @@ class HarnessModelProxy:
         """Forward (or script) one chat-completion; record usage; return (status, json)."""
         upstream = self.upstream_for_token(token)
         if upstream is None:
-            return 401, {"error": {"message": "Unknown harness routing token.", "type": "auth"}}
+            return 401, _error("Unknown harness routing token.", "auth")
 
         if upstream.kind == "scripted":
             status, response = self._scripted_response(upstream, body)
@@ -288,22 +304,30 @@ class HarnessModelProxy:
         return 200, response
 
     def _forward(self, upstream: Upstream, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        import httpx
-
+        if self._client is None:
+            raise RuntimeError("HarnessModelProxy is not started.")
         url = upstream.base_url.rstrip("/") + "/chat/completions"
         headers = {"Content-Type": "application/json"}
         if upstream.api_key:
             headers["Authorization"] = f"Bearer {upstream.api_key}"
         headers.update(upstream.extra_headers)
-        # Force non-streaming in v1 so usage is present in the single JSON response.
-        forwarded = {**body, "stream": False}
+        # Always non-streaming upstream so usage is in the single JSON response;
+        # ``stream_options`` is only legal alongside ``stream: true``.
+        forwarded = {key: value for key, value in body.items() if key != "stream_options"}
+        forwarded["stream"] = False
         try:
-            with httpx.Client(timeout=httpx.Timeout(180.0, connect=30.0)) as client:
-                resp = client.post(url, json=forwarded, headers=headers)
-            payload = resp.json() if resp.content else {}
-            return resp.status_code, payload if isinstance(payload, dict) else {}
-        except Exception as exc:  # network/timeout — surface as an OpenAI-shaped error
-            return 502, {"error": {"message": f"Upstream request failed: {exc}", "type": "proxy"}}
+            resp = self._client.post(url, json=forwarded, headers=headers)
+        except httpx.HTTPError as exc:  # network/timeout — an OpenAI-shaped error
+            return 502, _error(f"Upstream request failed: {exc}")
+        try:
+            payload = resp.json()
+        except ValueError:
+            return resp.status_code, _error(
+                f"Upstream returned a non-JSON body (HTTP {resp.status_code}): {resp.text[:200]}"
+            )
+        if not isinstance(payload, dict):
+            return resp.status_code, _error("Upstream returned JSON that is not an object.")
+        return resp.status_code, payload
 
     def _record(
         self,
@@ -355,6 +379,36 @@ class HarnessModelProxy:
         log(row)
 
 
+def _error(message: str, kind: str = "proxy") -> dict[str, Any]:
+    return {"error": {"message": message, "type": kind}}
+
+
+def _sse_chunks(response: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Replay one ``chat.completion`` as the ``chat.completion.chunk`` stream a
+    streaming client expects: a content/tool-call delta and a finish chunk per choice,
+    then a usage chunk (as ``stream_options.include_usage`` would produce).
+    """
+    base = {key: response[key] for key in ("id", "created", "model") if key in response}
+    base["object"] = "chat.completion.chunk"
+    for choice in response.get("choices") or []:
+        index = choice.get("index", 0)
+        delta = {k: v for k, v in (choice.get("message") or {}).items() if v is not None}
+        if "tool_calls" in delta:
+            delta["tool_calls"] = [
+                {"index": i, **call} for i, call in enumerate(delta["tool_calls"])
+            ]
+        yield {**base, "choices": [{"index": index, "delta": delta, "finish_reason": None}]}
+        finish = choice.get("finish_reason")
+        yield {**base, "choices": [{"index": index, "delta": {}, "finish_reason": finish}]}
+    if isinstance(response.get("usage"), dict):
+        yield {**base, "choices": [], "usage": response["usage"]}
+
+
+class _ProxyServer(ThreadingHTTPServer):
+    # Non-daemon request threads are tracked, so ``server_close`` joins in-flight calls.
+    daemon_threads = False
+
+
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
     """Minimal OpenAI-compatible request handler bound to a :class:`HarnessModelProxy`."""
 
@@ -371,6 +425,15 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_sse(self, response: dict[str, Any]) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()  # HTTP/1.0: closing the connection ends the stream
+        for chunk in _sse_chunks(response):
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+
     def _token(self) -> str:
         auth = self.headers.get("Authorization", "") or ""
         if auth.lower().startswith("bearer "):
@@ -381,18 +444,23 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         if self.path.rstrip("/").endswith("/models"):
             self._send_json(200, {"object": "list", "data": [{"id": "harness-model"}]})
             return
-        self._send_json(404, {"error": {"message": "Not found", "type": "proxy"}})
+        self._send_json(404, _error("Not found"))
 
     def do_POST(self) -> None:
         if not self.path.rstrip("/").endswith("/chat/completions"):
-            self._send_json(404, {"error": {"message": "Not found", "type": "proxy"}})
+            self._send_json(404, _error("Not found"))
             return
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length) if length else b""
         try:
             body = json.loads(raw or b"{}")
         except json.JSONDecodeError:
-            self._send_json(400, {"error": {"message": "Invalid JSON body.", "type": "proxy"}})
+            body = None
+        if not isinstance(body, dict):
+            self._send_json(400, _error("Request body must be a JSON object."))
             return
         status, payload = self._proxy.handle_chat_completion(self._token(), body)
-        self._send_json(status, payload)
+        if body.get("stream") and status == 200:
+            self._send_sse(payload)
+        else:
+            self._send_json(status, payload)

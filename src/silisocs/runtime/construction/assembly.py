@@ -14,6 +14,7 @@ from silisocs.runtime.class_loading import (
     load_attr,
     supported_kwargs,
 )
+from silisocs.runtime.construction.agent_builders.params import OFFERED_AGENT_PARAMS
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.telemetry import SimMetricsCollector
@@ -97,6 +98,16 @@ def build_runtime_objects(
     return runtime
 
 
+def _reject_duplicate_name(runtime: RuntimeObjects, name: str) -> None:
+    """Agents and game masters share one namespace (object specs, checkpoint objects)."""
+    existing = runtime.object_specs.get(name)
+    if existing is not None:
+        role = RuntimeRole(existing.role).value.replace("_", " ")
+        raise ValueError(
+            f"Duplicate {role} name: {name} (agent and game-master names share one namespace)"
+        )
+
+
 def add_agent(
     *,
     runtime: RuntimeObjects,
@@ -114,9 +125,7 @@ def add_agent(
         raise ValueError("Agent runtime specs must include a non-empty `name` param.")
     # O(1) via the spec index (every added object registers there); scanning
     # runtime.agents per insertion is O(N^2) across construction.
-    existing = runtime.object_specs.get(name)
-    if existing is not None and existing.role == RuntimeRole.AGENT:
-        raise ValueError(f"Duplicate agent name: {name}")
+    _reject_duplicate_name(runtime, name)
     model = models[object_to_model[name]]
     if spec.compat == "concordia":
         agent = _build_concordia_agent(spec=spec, model=model)
@@ -136,9 +145,12 @@ def add_agent(
         accepted = supported_kwargs(cls)
         if memory_factory is not None and (accepted is None or "memory_policy" in accepted):
             agent_kwargs["memory_policy"] = memory_factory
+        # Persona fields the builder offers every class are passed only when the
+        # class declares them; any other key must be accepted, so typos still fail.
         built = instantiate_with_supported_kwargs(
             cls,
             agent_kwargs,
+            strict_keys=set(agent_kwargs) - OFFERED_AGENT_PARAMS,
             config_path=f"agents.persona_pipeline params for agent '{name}'",
         )
         if not isinstance(built, Agent):
@@ -170,9 +182,7 @@ def add_game_master(
     if spec.role != RuntimeRole.GAME_MASTER:
         raise ValueError("Runtime spec role must be game_master.")
     name = str(spec.params["name"])
-    existing = runtime.object_specs.get(name)
-    if existing is not None and existing.role == RuntimeRole.GAME_MASTER:
-        raise ValueError(f"Duplicate game master name: {name}")
+    _reject_duplicate_name(runtime, name)
     model = models[object_to_model[name]]
     if spec.compat == "concordia":
         gm = _build_concordia_game_master(spec=spec, model=model, agents=runtime.agents)

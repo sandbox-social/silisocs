@@ -3050,17 +3050,6 @@ tbody tr:hover {
   font-size: 10px;
 }
 
-.settings-token {
-  max-width: 640px;
-  margin: 0;
-}
-
-.inline-control {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-sm);
-}
-
 .extension-rail {
   position: sticky;
   top: 90px;

@@ -32,7 +32,7 @@ class FormativeAgentInitializer(AgentInitializer):
             generated = self.generate_memories(
                 model=model,
                 player_name=agent.name,
-                shared_memories=list(context.shared_memories),
+                shared_memories=list(context.shared_memories_for(agent.name)),
                 player_context=str(context.player_specific_context.get(agent.name, "")),
             )
             agent.initialize(

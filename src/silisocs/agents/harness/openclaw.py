@@ -10,42 +10,36 @@ which is loop-native under the asyncio executor (thousands of in-flight waits ar
 The WebSocket transport is an injectable seam (``agent_call``): the turn LOGIC (bind the
 surface into the shared :class:`SurfaceRegistry` so MCP calls route back to it, dispatch,
 collect results, snapshot the workspace) is unit-tested with a fake transport that
-simulates OpenClaw calling MCP tools. The live WS client + gateway process lifecycle are
-the opt-in integration path (``SILISOCS_OPENCLAW_BIN``), kept out of the tested core so
-this module imports and is contract-tested with no Node runtime.
+simulates OpenClaw calling MCP tools.
+
+NOT YET BUILT: the live path — the gateway process lifecycle, the WebSocket client, and
+an MCP transport reachable from the gateway. :class:`OpenClawAgent` therefore refuses to
+build, so a run fails at construction instead of at its first turn.
 """
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
-from silisocs.agents.harness.base import HarnessAgent, compose_persona
-from silisocs.agents.harness.gateway import seed_workspace
-from silisocs.agents.harness.mcp_server import SurfaceRegistry
+from silisocs.agents.harness.base import HarnessAgent
+from silisocs.agents.harness.bridge import SurfaceRegistry
 from silisocs.agents.harness.types import HarnessTurnResult, extract_text, extract_usage
-from silisocs.runtime.language_models import LanguageModel
 
 # An async transport: given the turn message, drive one OpenClaw WS turn and return its
 # terminal snapshot (text or a dict carrying "output"/"usage").
-AgentCall = Callable[[str], Awaitable[Any]]
+AgentCall = Callable[[str], Coroutine[Any, Any, Any]]
 
 # Keys an OpenClaw WS turn result may carry its closing message under.
 _OPENCLAW_TEXT_KEYS = ("output", "text", "final", "content")
 
-
-def _run_coro_sync(coro: Any) -> Any:
-    """Run a coroutine to completion from sync code, even inside a running loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)  # no loop on this thread
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(lambda: asyncio.run(coro)).result()
+_NO_TRANSPORT = (
+    "OpenClawAdapter has no transport; inject agent_call (or bind_gateway). The live "
+    "OpenClaw gateway is not implemented yet — see docs/harness_agents.md."
+)
 
 
 class OpenClawAdapter:
@@ -90,17 +84,13 @@ class OpenClawAdapter:
 
     async def run_turn_async(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         if self._agent_call is None:
-            raise RuntimeError(
-                "OpenClawAdapter has no transport; bind a live gateway (SILISOCS_OPENCLAW_BIN) "
-                "or inject agent_call. See docs/harness_agents.md."
-            )
-        surface = request.surface
-        if surface is not None and self._registry is not None:
-            self._registry.bind(self._name, surface)
+            raise RuntimeError(_NO_TRANSPORT)
+        if self._registry is not None:
+            self._registry.bind(self._name, request.surface)
         try:
             result = await self._agent_call(self._compose(request))
         finally:
-            if surface is not None and self._registry is not None:
+            if self._registry is not None:
                 self._registry.clear(self._name)
         return HarnessTurnResult(
             final_text=extract_text(result, _OPENCLAW_TEXT_KEYS),
@@ -110,15 +100,17 @@ class OpenClawAdapter:
         )
 
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
-        return _run_coro_sync(self.run_turn_async(request))
+        # The sync floor runs on a worker thread (no loop there); the asyncio executor
+        # awaits run_turn_async directly.
+        return asyncio.run(self.run_turn_async(request))
 
     def run_probe(self, request: HarnessProbeRequest) -> str:
         if self._agent_call is None:
-            return ""
+            raise RuntimeError(_NO_TRANSPORT)
         instruction = request.prompt
         if request.options:
             instruction += "\nAnswer with exactly one of: " + ", ".join(request.options)
-        result = _run_coro_sync(self._agent_call(instruction))
+        result = asyncio.run(self._agent_call(instruction))
         return extract_text(result, _OPENCLAW_TEXT_KEYS)
 
     # ---- checkpoint (bounded workspace snapshot) -------------------------- #
@@ -141,34 +133,18 @@ class OpenClawAdapter:
 
 
 class OpenClawAgent(HarnessAgent):
-    """A silisocs agent backed by an out-of-process OpenClaw agent.
+    """Reserved class path for an out-of-process OpenClaw agent — not buildable yet.
 
-    Referenceable via ``persona_pipeline.classes.<class>.class_path``:
-    ``silisocs.agents.harness.openclaw.OpenClawAgent``. The persona-pipeline fields seed
-    the workspace ``SOUL.md`` (via :func:`~silisocs.agents.harness.gateway.seed_workspace`,
-    called by the gateway service at run start); the run's shared MCP registry and WS
-    transport are injected post-construction with ``adapter.bind_gateway``.
+    ``silisocs.agents.harness.openclaw.OpenClawAgent`` resolves, but constructing it
+    raises: without the live gateway/transport every turn would fail, so a run is
+    refused at build rather than at its first turn.
     """
 
-    def __init__(
-        self,
-        model: LanguageModel,
-        *,
-        name: str,
-        persona: str = "",
-        probe_mode: str = "model",
-        openclaw_model: str | None = None,
-        workspace_dir: str | None = None,
-        **persona_fields: Any,
-    ) -> None:
-        composed = compose_persona(persona, **persona_fields)
-        model_name = str(openclaw_model or getattr(model, "_model_name", "") or "gpt-4o-mini")
-        if workspace_dir:
-            seed_workspace(workspace_dir, agent_name=name, persona=composed)
-        adapter = OpenClawAdapter(
-            name=name,
-            persona=composed,
-            model_name=model_name,
-            workspace_dir=workspace_dir,
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        raise NotImplementedError(
+            "OpenClawAgent cannot run yet: the OpenClaw gateway process, its WebSocket "
+            "client, and an MCP transport reachable from it are not implemented (only the "
+            "transport-free turn logic in OpenClawAdapter is). Use HermesAgent or "
+            "FakeHarnessAgent; see docs/harness_agents.md."
         )
-        super().__init__(model, name=name, adapter=adapter, persona=composed, probe_mode=probe_mode)

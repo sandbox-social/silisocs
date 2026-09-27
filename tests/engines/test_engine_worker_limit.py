@@ -103,9 +103,6 @@ def test_update_adaptive_worker_cap_massive_scale_throttles_to_absolute_floor() 
 
 
 def test_failed_turn_is_isolated_counted_and_reported() -> None:
-    import concurrent.futures
-    from types import SimpleNamespace
-
     from silisocs.runtime.telemetry import SimMetricsCollector
     from silisocs.simulation_engines.base_engines import RuntimeEngine
 
@@ -121,14 +118,12 @@ def test_failed_turn_is_isolated_counted_and_reported() -> None:
 
     # Drive the production drain primitive on a worker-limited pool: a failing turn
     # is isolated (siblings still run), counted, and reported in failed_tasks.
-    engine = SimpleNamespace(_async_turns=False)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        RuntimeEngine._drain_tasks_on_pool(
-            engine,  # type: ignore[arg-type]
-            pool,
-            {"gm::Alice": _ok, "gm::Bob": _boom},
-            failed,
-        )
+    engine = RuntimeEngine()
+    try:
+        with engine._executor.phase(2):
+            engine._drain({"gm::Alice": _ok, "gm::Bob": _boom}, failed)
+    finally:
+        engine.close()
 
     assert ran == ["Alice"]
     assert failed == ["gm::Bob"]

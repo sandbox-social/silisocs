@@ -10,7 +10,7 @@ through the one shared implementation.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -152,7 +152,7 @@ def test_reddit_subreddit_actions_mirror_only_on_commit(tmp_path: Any) -> None:
 
     # A rejected create_subreddit (the platform's ValueError language) writes NO
     # action event and is absent from the mirror.
-    def _reject(*_a: Any, **_k: Any) -> None:
+    def _reject(*_a: Any, **_k: Any) -> NoReturn:
         raise ValueError("subreddit already exists")
 
     original = app._platform.create_subreddit
@@ -165,7 +165,7 @@ def test_reddit_subreddit_actions_mirror_only_on_commit(tmp_path: Any) -> None:
     # An UNEXPECTED exception is not a rejection: it propagates to the counted
     # invoke boundary instead of being disguised as a friendly message — and it
     # still leaves no committed row.
-    def _boom(*_a: Any, **_k: Any) -> None:
+    def _boom(*_a: Any, **_k: Any) -> NoReturn:
         raise RuntimeError("db down")
 
     app._platform.create_subreddit = _boom  # type: ignore[method-assign]

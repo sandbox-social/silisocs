@@ -1,6 +1,6 @@
 // Record the Studio tour video against a live silisocs-studio server.
 //
-//   STUDIO_URL=http://127.0.0.1:8765 HERO_RUN=misinformation/hero_run \
+//   STUDIO_URL=http://127.0.0.1:8765 STUDIO_TOKEN=<token> HERO_RUN=misinformation/hero_run \
 //   STUDY_ID=misinformation_cta_demo node record_studio.mjs
 //
 // Expects: the server already warm, the hero run + demo study already
@@ -21,6 +21,11 @@ mkdirSync(build, { recursive: true });
 const STUDIO = process.env.STUDIO_URL ?? "http://127.0.0.1:8765";
 const HERO = process.env.HERO_RUN ?? "misinformation/hero_run";
 const STUDY = process.env.STUDY_ID ?? "misinformation_cta_demo";
+const TOKEN = process.env.STUDIO_TOKEN;
+if (!TOKEN) throw new Error("Set STUDIO_TOKEN to the Studio server's control-plane token");
+/** GET a Studio JSON API route from Node, carrying the control-plane token. */
+const api = async (route) =>
+  (await fetch(`${STUDIO}${route}`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
 
 const { browser, context } = await recordingContext(build);
 const page = await context.newPage();
@@ -45,7 +50,7 @@ async function scrollTour(steps = 3, distance = 420, pause = 1400) {
 async function waitForJob(jobId, predicate, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const job = await (await fetch(`${STUDIO}/api/jobs/${jobId}`)).json();
+    const job = await api(`/api/jobs/${jobId}`);
     if (predicate(job)) return job;
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }
@@ -53,7 +58,7 @@ async function waitForJob(jobId, predicate, timeoutMs) {
 }
 
 // ---- 1. Home -----------------------------------------------------------------
-await go("/", "home");
+await go(`/?token=${TOKEN}`, "home"); // trades the token for Studio's session cookie
 await caption(page, "Silisocs Studio — scenarios, live runs, platform inspection, and studies in one workspace.", 4200);
 
 // ---- 2. Scenario editor ------------------------------------------------------

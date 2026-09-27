@@ -38,7 +38,6 @@ ROUTE_SURFACE = [
     ("GET", "/api/repositories"),
     ("GET", "/api/runs"),
     ("GET", "/api/runs/{run_id:path}"),
-    ("GET", "/api/runs/{run_id:path}/events/{stream}"),
     ("GET", "/api/runs/{run_id:path}/panels/{panel_name}"),
     ("GET", "/api/runs/{run_id:path}/report"),
     ("GET", "/api/runs/{run_id:path}/views/{view_name}"),
@@ -124,7 +123,6 @@ def test_no_route_is_registered_twice(tmp_path):
             ("GET", "/api/runs/{run_id:path}/panels/{panel_name}"),
         ),
         (("GET", "/api/runs/{run_id:path}"), ("GET", "/api/runs/{run_id:path}/report")),
-        (("GET", "/api/runs/{run_id:path}"), ("GET", "/api/runs/{run_id:path}/events/{stream}")),
         (("GET", "/api/runs/{run_id:path}"), ("POST", "/api/runs/{run_id:path}/branches")),
         (
             ("GET", "/api/runs/{run_id:path}"),

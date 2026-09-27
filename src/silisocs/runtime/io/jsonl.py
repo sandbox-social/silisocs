@@ -8,7 +8,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -17,50 +17,70 @@ from silisocs.runtime.io.json_safe import json_safe
 
 
 class _AsyncJsonlWriter:
-    """Single-file ordered JSONL writer with bounded queue and batched flushes."""
+    """Single-file ordered JSONL writer with bounded queue and batched flushes.
+
+    A write failure (e.g. a full disk) stops the writer thread; the error is
+    re-raised on the next ``write``/``flush``/``close`` instead of the queue
+    silently filling up and blocking the run forever.
+    """
 
     def __init__(self, output_filename: str, max_queue_size: int = 200_000) -> None:
         self._output_filename = output_filename
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max_queue_size)
-        self._stop_event = threading.Event()
+        self._error: BaseException | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
-        os.makedirs(os.path.dirname(self._output_filename) or ".", exist_ok=True)
-        with open(self._output_filename, "a", encoding="utf-8") as f:
-            while not self._stop_event.is_set() or not self._queue.empty():
-                try:
-                    item = self._queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if item is None:
-                    continue
-                batch: list[dict[str, Any]] = [item]
-                while len(batch) < 4096:
-                    try:
-                        nxt = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if nxt is not None:
-                        batch.append(nxt)
-                f.writelines(json.dumps(payload, ensure_ascii=True) + "\n" for payload in batch)
-                f.flush()
+        try:
+            os.makedirs(os.path.dirname(self._output_filename) or ".", exist_ok=True)
+            with open(self._output_filename, "a", encoding="utf-8") as f:
+                while True:
+                    batch = [self._queue.get()]
+                    while len(batch) < 4096:
+                        try:
+                            batch.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    rows = [payload for payload in batch if payload is not None]
+                    f.writelines(json.dumps(payload, ensure_ascii=True) + "\n" for payload in rows)
+                    f.flush()
+                    for _ in batch:
+                        self._queue.task_done()
+                    if len(rows) < len(batch):  # a None sentinel: close requested
+                        return
+        except BaseException as exc:
+            self._error = exc
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise RuntimeError(f"JSONL writer for {self._output_filename} failed") from self._error
 
     def write(self, payload: Mapping[str, Any]) -> None:
-        self._queue.put(dict(payload))
+        item = dict(payload)
+        while True:
+            self._raise_if_failed()
+            try:
+                self._queue.put(item, timeout=1.0)
+                return
+            except queue.Full:
+                continue
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Block until every queued row is on disk; raise if the writer died or timed out."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        while self._queue.unfinished_tasks:
+            self._raise_if_failed()
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"JSONL writer for {self._output_filename} did not drain")
+            time.sleep(0.01)
+        self._raise_if_failed()
 
     def close(self) -> None:
-        self._stop_event.set()
-        self._queue.put(None)
-        self._thread.join(timeout=5)
-
-    def flush(self, timeout_s: float = 5.0) -> None:
-        deadline = time.time() + max(0.1, float(timeout_s))
-        while time.time() < deadline:
-            if self._queue.empty():
-                return
-            time.sleep(0.01)
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
+        self._raise_if_failed()
 
 
 class _AsyncJsonlWriterRegistry:
@@ -76,14 +96,20 @@ class _AsyncJsonlWriterRegistry:
                 self._writers[output_filename] = writer
             return writer
 
-    def close_all(self) -> None:
+    def close(self, under: str | os.PathLike[str] | None = None) -> None:
+        """Drain and close the writers for files under ``under`` (all when None)."""
+        root = None if under is None else Path(under).resolve()
         with self._lock:
-            writers = list(self._writers.values())
-            self._writers.clear()
+            names = [
+                name
+                for name in self._writers
+                if root is None or Path(name).resolve().is_relative_to(root)
+            ]
+            writers = [self._writers.pop(name) for name in names]
         for writer in writers:
             writer.close()
 
-    def flush_all(self, timeout_s: float = 5.0) -> None:
+    def flush_all(self, timeout_s: float | None = None) -> None:
         with self._lock:
             writers = list(self._writers.values())
         for writer in writers:
@@ -91,7 +117,7 @@ class _AsyncJsonlWriterRegistry:
 
 
 _JSONL_WRITERS = _AsyncJsonlWriterRegistry()
-atexit.register(_JSONL_WRITERS.close_all)
+atexit.register(_JSONL_WRITERS.close)
 
 
 def write_jsonl_item(out_item: Mapping[str, Any], output_filename: str) -> None:
@@ -99,9 +125,32 @@ def write_jsonl_item(out_item: Mapping[str, Any], output_filename: str) -> None:
     _JSONL_WRITERS.get(output_filename).write(json_safe(out_item))
 
 
-def flush_jsonl_writers(timeout_s: float = 5.0) -> None:
-    """Flush buffered JSONL writes to disk."""
+def flush_jsonl_writers(timeout_s: float | None = None) -> None:
+    """Block until every buffered JSONL row is on disk (raises if a writer failed)."""
     _JSONL_WRITERS.flush_all(timeout_s=timeout_s)
+
+
+def close_jsonl_writers(under: str | os.PathLike[str] | None = None) -> None:
+    """Drain and close the writers for files under ``under`` (a run's output dir).
+
+    A run closes its own writers at the end, so a later run in the same process
+    reopens its files fresh instead of appending through a stale handle.
+    """
+    _JSONL_WRITERS.close(under)
+
+
+def rewrite_jsonl(path: Path, keep: Callable[[dict[str, Any]], bool]) -> None:
+    """Atomically rewrite ``path`` keeping only the rows ``keep`` accepts.
+
+    The caller guarantees no writer holds ``path`` open (see
+    :func:`close_jsonl_writers`); a writer would keep appending to the replaced file.
+    """
+    tmp_path = path.with_name(path.name + ".tmp")
+    with path.open(encoding="utf-8") as src, tmp_path.open("w", encoding="utf-8") as dst:
+        for line in src:
+            if line.strip() and keep(json.loads(line)):
+                dst.write(line if line.endswith("\n") else line + "\n")
+    os.replace(tmp_path, path)
 
 
 def append_jsonl_line(path: Path, item: Any, lock: threading.Lock | None = None) -> None:

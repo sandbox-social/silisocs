@@ -1,0 +1,63 @@
+"""The async JSONL writers: durable flush, loud failure, per-run close."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from silisocs.runtime.io import (
+    close_jsonl_writers,
+    flush_jsonl_writers,
+    rewrite_jsonl,
+    write_jsonl_item,
+)
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_flush_returns_only_once_every_row_is_on_disk(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    for index in range(5000):
+        write_jsonl_item({"i": index}, str(path))
+
+    flush_jsonl_writers()
+
+    assert [row["i"] for row in _lines(path)] == list(range(5000))
+    close_jsonl_writers(tmp_path)
+
+
+def test_close_under_a_run_dir_lets_the_next_run_write_a_fresh_file(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    write_jsonl_item({"run": 1}, str(path))
+    close_jsonl_writers(tmp_path)
+
+    path.unlink()  # the run dir is cleared between runs in one process
+    write_jsonl_item({"run": 2}, str(path))
+    close_jsonl_writers(tmp_path)
+
+    assert _lines(path) == [{"run": 2}]
+
+
+def test_a_failed_writer_raises_instead_of_silently_dropping_rows(tmp_path: Path) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("", encoding="utf-8")
+    path = blocker / "events.jsonl"  # its parent is a file, so the writer cannot open it
+
+    write_jsonl_item({"row": 1}, str(path))
+    with pytest.raises(RuntimeError, match="JSONL writer"):
+        flush_jsonl_writers()
+    with pytest.raises(RuntimeError, match="JSONL writer"):
+        close_jsonl_writers(tmp_path)
+
+
+def test_rewrite_jsonl_keeps_only_accepted_rows(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"episode": 0}\n\n{"episode": 5}\n', encoding="utf-8")
+
+    rewrite_jsonl(path, lambda row: row["episode"] < 1)
+
+    assert _lines(path) == [{"episode": 0}]

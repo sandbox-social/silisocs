@@ -37,12 +37,14 @@ asks each agent to pick a GM via a CHOICE action spec).
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from silisocs.agents.base_agent import Agent
+from silisocs.runtime.concurrency import run_tasks
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
 from silisocs.simulation_engines.policies._rng import stable_rng
@@ -138,6 +140,12 @@ class RandomChoiceRouter:
         self, agents: Sequence[Agent], gms: Mapping[str, Any], ctx: RouteInfo
     ) -> dict[str, str]:
         choices = list(gms)
+        unknown = sorted(set(self.weights) - set(choices))
+        if unknown:
+            raise ValueError(
+                f"random router weights name GM(s) {unknown} that are not choices of the "
+                f"branch in flow '{ctx.flow}' (choices: {choices})."
+            )
         weights = [max(0.0, float(self.weights.get(choice, 1.0))) for choice in choices]
         if sum(weights) <= 0.0:
             weights = [1.0] * len(choices)
@@ -177,8 +185,15 @@ class AgentChoiceRouter:
     def __call__(
         self, agents: Sequence[Agent], gms: Mapping[str, Any], ctx: RouteInfo
     ) -> dict[str, str]:
+        # Agents are asked concurrently (bounded); each answer depends only on its
+        # agent, so the assignment is identical to asking them one at a time.
         choices = tuple(gms)
-        return {agent.name: self._route_one(agent, choices, ctx) for agent in agents}
+        return run_tasks(
+            {
+                agent.name: functools.partial(self._route_one, agent, choices, ctx)
+                for agent in agents
+            }
+        )
 
     def _render(self, agent_name: str, choices: Sequence[str], ctx: RouteInfo) -> str:
         try:

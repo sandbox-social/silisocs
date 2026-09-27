@@ -31,7 +31,12 @@ class SeedPostProvider(abc.ABC):
 
 
 class AgentSeedPostProvider(SeedPostProvider):
-    """Ask agents to generate their own seed posts through ``act``."""
+    """Ask agents to generate their own seed posts through ``act``.
+
+    The spec is tagged ``seed_post`` so an agent can treat it as a one-shot question
+    rather than a turn (``FixedAgent`` answers with its configured ``seed_post`` and
+    consumes no plan item; harness agents answer on their probe path).
+    """
 
     def __init__(self, prompt: str = "Write one realistic first-person seed post.") -> None:
         self.prompt = str(prompt or "Write one realistic first-person seed post.")
@@ -79,10 +84,17 @@ class FileSeedPostProvider(SeedPostProvider):
         if not path.is_file():
             raise FileNotFoundError(f"Seed-post file not found: {path}")
         if self.file_type == "json":
-            return self._load_json(path, agents)
-        if self.file_type == "csv":
-            return self._load_csv(path, agents)
-        raise ValueError(f"Unsupported seed-post file_type: {self.file_type}")
+            posts = self._load_json(path, agents)
+        elif self.file_type == "csv":
+            posts = self._load_csv(path, agents)
+        else:
+            raise ValueError(f"Unsupported seed-post file_type: {self.file_type}")
+        if agents and not any(posts.values()):
+            raise ValueError(
+                f"Seed-post file {path} has no seed post for any of the run's agents "
+                f"(e.g. {agents[0].name!r}); check its name/username column or keys."
+            )
+        return posts
 
     def _load_json(self, path: Path, agents: Sequence[Agent]) -> dict[str, str]:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -108,7 +120,13 @@ class FileSeedPostProvider(SeedPostProvider):
                 name = str(row.get("name") or row.get("username") or "").strip()
                 if name not in names:
                     continue
-                result[name] = _seed_text_from_row(row)
+                try:
+                    result[name] = _seed_text_from_row(row)
+                except (ValueError, SyntaxError) as exc:
+                    raise ValueError(
+                        f"Seed-post CSV {path} line {reader.line_num} ({name!r}): "
+                        f"previous_tweets is not a valid list literal: {exc}"
+                    ) from exc
         return result
 
 

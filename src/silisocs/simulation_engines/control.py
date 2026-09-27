@@ -31,6 +31,8 @@ from typing import Any, Protocol, runtime_checkable
 
 import psutil
 
+from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class, slot_parts
+
 
 class StepGate:
     """Thread-safe permission gate consulted at each episode boundary.
@@ -248,8 +250,8 @@ def build_run_control(
     """
     if not isinstance(control_cfg, Mapping):
         return None, None
-    mode = str(control_cfg.get("built_in") or "none").strip()
-    class_path = str(control_cfg.get("class_path") or "").strip()
+    built_in, class_path, params = slot_parts(control_cfg)
+    mode = built_in or "none"
     if not class_path and mode == "none":
         return None, None
     start_paused = bool(control_cfg.get("start_paused"))
@@ -259,14 +261,9 @@ def build_run_control(
         # constructed with the shared gate plus its params, driving the run
         # through the gate's primitives exactly like the built-ins. Must expose
         # start()/close(), checked here rather than as an AttributeError mid-run.
-        from silisocs.runtime.class_loading import (
-            instantiate_with_supported_kwargs,
-            load_class,
-        )
-
         controller = instantiate_with_supported_kwargs(
             load_class(class_path, what="run controller"),
-            dict(control_cfg.get("params") or {}),
+            params,
             args=(gate,),
             config_path="sim.engine.control.params",
         )

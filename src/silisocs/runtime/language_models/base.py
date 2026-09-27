@@ -247,4 +247,6 @@ class ContextLocal:
 
 
 def extract_choice_response(sample: str) -> str:
-    return str(sample or "").strip().splitlines()[0].strip()
+    """The first non-blank line of ``sample`` (``""`` for an empty reply)."""
+    lines = str(sample or "").strip().splitlines()
+    return lines[0].strip() if lines else ""

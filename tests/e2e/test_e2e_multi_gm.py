@@ -13,8 +13,6 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-import pytest
-
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -218,27 +216,3 @@ class TestOrchestrationScenarios:
         assert component.get_flow_field("filter", "charlie") == "trending"
         assert component.get_flow_field("depth", "alice") == 5
         assert component.get_flow_field("depth", "bob") == 20
-
-
-# ============================================================================
-# ============================================================================
-# Test Suite Summary
-# ============================================================================
-
-
-class TestSuite:
-    """Summary of all test coverage."""
-
-    def test_suite_overview(self):
-        """Document test coverage."""
-        coverage = {
-            "Component Multi-Field": 3,
-            "Orchestration Scenarios": 3,
-            "End-to-End with LLM": 3,
-            "Total": 9,
-        }
-        _LOGGER.info(f"Test suite coverage: {coverage}")
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])

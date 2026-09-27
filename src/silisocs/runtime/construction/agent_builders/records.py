@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from silisocs.runtime.configuration.scenario_files import scenario_file_candidates
 from silisocs.runtime.construction.agent_builders.common import (
     extract_path,
     normalize_memories,
@@ -14,8 +15,10 @@ from silisocs.runtime.construction.agent_builders.common import (
     to_plain,
 )
 
-_PACKAGE_ROOT = Path(__file__).resolve().parents[3]
-_PROJECT_ROOT = _PACKAGE_ROOT.parents[1]
+_PROJECT_ROOT = Path(__file__).resolve().parents[5]
+
+# Suffixes that mark a bare memory string as a file reference rather than memory text.
+_MEMORY_FILE_SUFFIXES = frozenset({".txt", ".json", ".jsonl", ".md", ".csv", ".yaml", ".yml"})
 
 
 class RecordLoader:
@@ -149,8 +152,8 @@ class RecordLoader:
         file_path = self.resolve_file_path(str(path))
         records: list[dict[str, Any]] = []
         with open(file_path, encoding="utf-8") as f:
-            for idx, row in enumerate(csv.DictReader(f)):
-                if max_records and idx >= max_records:
+            for row in csv.DictReader(f):
+                if max_records is not None and len(records) >= max_records:
                     break
                 records.append(dict(row))
         return records
@@ -159,8 +162,8 @@ class RecordLoader:
         file_path = self.resolve_file_path(str(path))
         records: list[dict[str, Any]] = []
         with open(file_path, encoding="utf-8") as f:
-            for idx, raw in enumerate(f):
-                if max_records and idx >= max_records:
+            for raw in f:
+                if max_records is not None and len(records) >= max_records:
                     break
                 line = raw.strip()
                 if not line:
@@ -170,22 +173,13 @@ class RecordLoader:
         return records
 
     def scenario_paths(self, path_str: str) -> list[Path]:
+        """Candidate locations for a scenario data file, in resolution order."""
         try:
             raw = Path(path_str)
         except (TypeError, ValueError, OSError):
             return []
-        if raw.is_absolute():
-            return [raw]
-
-        scenario = str(self.scenario_name or "default")
-        pkg_scenario = _PACKAGE_ROOT / "scenarios" / scenario
-        top_scenario = self.project_root / "scenarios" / scenario
-        subdirs = ["", "input", "input/personas", "input/news_data"]
-        candidates = [raw, _PACKAGE_ROOT / raw]
-        for base in (pkg_scenario, top_scenario):
-            for subdir in subdirs:
-                candidates.append(base / subdir / raw if subdir else base / raw)
-        return candidates
+        scenario_dir = self.project_root / "scenarios" / str(self.scenario_name or "default")
+        return scenario_file_candidates(raw, scenario_dir)
 
     def resolve_file_path(self, path_str: str) -> Path:
         for candidate in self.scenario_paths(path_str):
@@ -216,4 +210,11 @@ class RecordLoader:
                         return normalize_memories(json.load(f))
                 with open(candidate) as f:
                     return [line.strip() for line in f if line.strip()]
+        text = value.strip()
+        if not any(ch.isspace() for ch in text) and Path(text).suffix.lower() in (
+            _MEMORY_FILE_SUFFIXES
+        ):
+            # A single token with a file suffix is a file reference, not memory text: a
+            # misspelled path must not silently become the literal memory "memorys.txt".
+            raise FileNotFoundError(f"Unable to resolve memory file: {value}")
         return normalize_memories(value)

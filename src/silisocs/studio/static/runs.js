@@ -69,7 +69,7 @@ function initRunControl({url, initialEpisode = -1}, events) {
   const done = () => finished + 1;
   const inFlight = () => started > finished;
   const render = () => {
-    if (state) state.textContent = inFlight() ? `running episode ${started}` : `paused · ${done()} done`;
+    if (state) state.textContent = inFlight() ? `running episode ${started + 1}` : `paused · ${done()} done`;
   };
   // Through apiFetch: a rejected command (401 without a token, 422 on a job
   // that already ended) used to be a button that simply did nothing.
@@ -96,11 +96,12 @@ function initRunControl({url, initialEpisode = -1}, events) {
 /* ---- run page: platform viewer ------------------------------------------- */
 function initPlatformTab(data) {
   const platformEmpty = () => document.getElementById("platform-empty");
-  function showViewer(url) {
+  function showViewer(url, {embedded = false} = {}) {
     const frame = document.getElementById("platform-frame");
     const target = new URL(url, location.origin);
     target.searchParams.set("theme", document.documentElement.dataset.theme);
     platformEmpty().classList.add("hidden");
+    sandboxViewerFrame(frame, embedded);
     frame.src = target;
     frame.classList.remove("hidden");
   }
@@ -143,7 +144,7 @@ function initPlatformTab(data) {
     const result = await response.json();
     // Embedded viewers are mounted inside Studio — already serving, nothing to await.
     if (result.mode === "embedded") {
-      showViewer(result.url);
+      showViewer(result.url, {embedded: true});
       return;
     }
     try {
@@ -164,48 +165,41 @@ function initWatchStream(data, log) {
     document.getElementById("watch-elapsed").textContent =
       `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} elapsed`;
   };
-  async function updateUsage() {
-    const response = await fetch(data.runApi);
-    if (!response.ok) return;
-    const usage = (await response.json()).llm_usage || {};
-    const tokens = usage.totals?.total_tokens;
-    const cost = usage.estimated_cost_usd;
-    document.getElementById("watch-usage").textContent =
-      cost != null
-        ? `$${Number(cost).toFixed(4)} estimated`
-        : tokens != null
-          ? `${Number(tokens).toLocaleString()} tokens`
-          : "Usage pending";
-  }
+  // Growth can arrive every poll; refresh the panels that read a stream at most
+  // this often, so a long run is not re-parsed on every appended row.
+  const stale = new Set();
+  let refreshTimer = null;
+  const scheduleRefresh = stream => {
+    stale.add(stream);
+    refreshTimer ??= setTimeout(() => {
+      refreshTimer = null;
+      for (const name of stale) document.querySelectorAll(`[data-requires*="${name}_events"]`).forEach(refreshPanel);
+      stale.clear();
+    }, 3000);
+  };
   updateElapsed();
   const clock = setInterval(updateElapsed, 1000);
+  // Every label below is worded by the server (the same functions that render
+  // the ribbon), so the page and the stream never disagree.
+  const label = (id, event) => {
+    document.getElementById(id).textContent = JSON.parse(event.data).label;
+  };
   events.addEventListener("log_line", event => log.append(JSON.parse(event.data).line || ""));
   events.addEventListener("artifact_grown", event => {
     const payload = JSON.parse(event.data);
-    if (payload.stream === "action") {
-      const sources = Object.entries(payload.sources || {}).filter(([name]) => name);
-      const detail = sources.length > 1 ? ` (${sources.map(([name, count]) => `${name} ${count}`).join(" · ")})` : "";
-      document.getElementById("watch-actions").textContent = `${payload.new_count} actions${detail}`;
-    }
-    // Live placeholders: a panel skipped only because its stream had no rows yet
-    // matches on data-requires and refreshes in as soon as that stream grows.
-    document.querySelectorAll(`[data-requires*="${payload.stream}_events"]`).forEach(refreshPanel);
-    updateUsage();
+    if (payload.stream === "action") label("watch-actions", event);
+    scheduleRefresh(payload.stream);
   });
-  events.addEventListener("step_started", event => {
-    document.getElementById("watch-step").textContent = `Episode ${JSON.parse(event.data).step} running`;
-  });
-  events.addEventListener("step_finished", event => {
-    document.getElementById("watch-step").textContent = `Episode ${JSON.parse(event.data).step} complete`;
-  });
+  events.addEventListener("step_started", event => label("watch-step", event));
+  events.addEventListener("step_finished", event => label("watch-step", event));
   events.addEventListener("status_changed", event => {
     document.getElementById("watch-status").textContent = JSON.parse(event.data).status;
   });
   events.addEventListener("done", () => {
     clearInterval(clock);
-    updateElapsed();
-    updateUsage();
     events.close();
+    // The final manifest (status, usage) is rendered by the server.
+    setTimeout(() => location.reload(), 700);
   });
   window.stopWatchJob = () => apiFetch(watch.stopUrl, {method: "POST"});
   return events;
@@ -273,25 +267,25 @@ function initRunPage(data) {
 /* ---- live job page ------------------------------------------------------- */
 function initLivePage(data) {
   const log = logView("live-log", "live-follow");
+  log.hydrate();
   const autoWatch = new URL(location).searchParams.has("autowatch");
   const events = new EventSource(data.stream);
   events.addEventListener("log_line", event => log.append(JSON.parse(event.data).line || ""));
   events.addEventListener("status_changed", event => {
     document.getElementById("job-status").textContent = JSON.parse(event.data).status;
   });
-  // The job knows its output directory before the run index does; poll until the
-  // artifact is discoverable, then offer (or take) the handoff to the run page.
+  // The job API names the run once its manifest exists; ask until it does,
+  // then offer (or take) the handoff to the run page.
+  let runHref = null;
   async function attachRun() {
+    if (runHref) return;
     const job = await (await fetch(data.jobApi)).json();
-    if (!job.output_dir) return;
-    const runs = await (await fetch("/api/runs")).json();
-    const run = runs.items.find(item => item.path === job.output_dir);
-    if (!run) return;
-    const href = "/runs/" + run.id + "?tab=watch&view=overview";
+    if (!job.run_id) return;
+    runHref = `/runs/${job.run_id}?tab=watch&view=overview`;
     const link = document.getElementById("run-link");
-    link.href = href;
+    link.href = runHref;
     link.classList.remove("hidden");
-    if (autoWatch) location.replace(href);
+    if (autoWatch) location.replace(runHref);
   }
   events.addEventListener("output_discovered", attachRun);
   events.addEventListener("artifact_grown", attachRun);

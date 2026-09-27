@@ -18,6 +18,7 @@ from silisocs.environments.gm.components.base import (
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs,
+    slot_parts,
     supported_kwargs,
 )
 from silisocs.runtime.class_loading import load_class as _load_class
@@ -119,29 +120,22 @@ def _build_from_slot(
     role named — instead of as a late ``AttributeError`` mid-run. Built-ins are trusted
     and never re-checked.
     """
-    cfg = dict(slot_cfg or {})
-    class_path = cfg.get("class_path")
-    params = dict(cfg.get("params") or {})
-
+    built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
-        cls = _load_class(str(class_path))
+        cls = _load_class(class_path)
         if expected_base is not None and not issubclass(cls, expected_base):
             raise TypeError(
                 f"Component class_path '{class_path}' must subclass "
                 f"{expected_base.__name__} to fill this slot."
             )
-        all_kwargs = dict(runtime_kwargs or {})
-        all_kwargs.update(params)
-        return _instantiate_with_supported_kwargs(cls, all_kwargs, config_param_keys=params.keys())
-
-    built_in = str(cfg.get("built_in") or default_built_in)
-    if built_in not in built_ins:
-        options = ", ".join(sorted(built_ins))
-        raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
-    target = built_ins[built_in]
-    cls = _load_class(target) if isinstance(target, str) else target
-    all_kwargs = dict(runtime_kwargs or {})
-    all_kwargs.update(params)
+    else:
+        built_in = built_in or default_built_in
+        if built_in not in built_ins:
+            options = ", ".join(sorted(built_ins))
+            raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
+        target = built_ins[built_in]
+        cls = _load_class(target) if isinstance(target, str) else target
+    all_kwargs = {**(runtime_kwargs or {}), **params}
     return _instantiate_with_supported_kwargs(cls, all_kwargs, config_param_keys=params.keys())
 
 

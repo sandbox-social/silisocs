@@ -27,10 +27,9 @@ RUN_EVENTS_SCHEMA_VERSION = 1
 class RunEventLog:
     """Append-only JSONL feed of run lifecycle events (never raises).
 
-    ``fresh_start=True`` truncates any previous run's feed (the default job
-    directory has no timestamp, so re-running the same parameters reuses it):
-    stale step rows would otherwise replay into observers whose monotonic
-    guards then suppress the new run's real events. A resumed run appends.
+    ``fresh_start=True`` truncates any stale feed at the path: stale step rows
+    would otherwise replay into observers whose monotonic guards then suppress
+    the new run's real events. A resumed run appends.
     """
 
     def __init__(self, output_dir: str | Path, *, fresh_start: bool = False) -> None:

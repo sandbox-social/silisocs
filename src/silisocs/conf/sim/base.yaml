@@ -63,6 +63,7 @@ checkpoint:
     checkpoint_step: null
     mode: null                 # exact | resample; set by branch launchers
     continuation_seed: null
+    override_keys: []          # config keys the branch deliberately changes; others must match the parent
   save:
     # On-disk checkpoint layout: monolithic_json (one JSON per step, the
     # long-standing format) | sharded (manifest + NDJSON object shards + raw DB

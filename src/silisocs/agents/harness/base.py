@@ -8,27 +8,37 @@ policy), so for a harness class the effective turn policy is ``single_action`` a
 one complete harness run.
 
 This class is backend/GM/engine-agnostic: it reads the per-turn :class:`ToolSurface`
-from the action spec (bound by the ``harness`` action-prompt component), buffers
-observations, dispatches probes, snapshots adapter state for checkpoints, and packages
-the turn into an ``ActionOutput`` whose ``structured['harness_turn']`` payload the
-``harness`` resolve component records. Everything harness-specific lives behind the
-:class:`HarnessAdapter`.
+from the action spec (bound by the default action-prompt component), buffers
+observations, answers one-shot questions (probes, seed posts, routing choices) without
+running a turn, snapshots adapter state for checkpoints, and packages the turn into an
+``ActionOutput`` whose ``structured['harness_turn']`` payload the shared resolve base
+records. Everything harness-specific lives behind the :class:`HarnessAdapter`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from silisocs.agents.base_agent import Agent
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.bridge import ToolSurface
+from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
+from silisocs.agents.native import history_size
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
 
-# Output types answered via the probe path rather than a harness turn.
+# One-shot questions are answered on the probe path (``probe_mode``), never as a harness
+# turn: a turn would drain the buffered observations, write the question into the
+# harness's own memory, and book its tokens as simulation spend.
 _PROBE_OUTPUT_TYPES = frozenset({OutputType.CHOICE, OutputType.STRUCTURED, OutputType.FLOAT})
+_PROBE_TAGS = frozenset({"probe", "structured_probe"})
+_ONE_SHOT_TAGS = _PROBE_TAGS | {"routing", "seed_post"}
 
 
 def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
@@ -40,9 +50,9 @@ def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
 
 
 # Persona-pipeline fields a concrete harness agent folds into its persona/SOUL text, in
-# render order. Concrete agents (FakeHarnessAgent, HermesAgent, ...) accept the full
-# persona-pipeline param surface via ``**persona_fields`` and call this so the harness's
-# identity is seeded from the same declarative persona data native agents use.
+# render order. Concrete agents (FakeHarnessAgent, HermesAgent, ...) declare the ones they
+# use and call this so the harness's identity is seeded from the same declarative persona
+# data native agents use.
 _PERSONA_FIELDS = ("context", "persona_context", "bio", "goal", "style", "instructions")
 
 
@@ -65,6 +75,23 @@ def compose_persona(explicit: str = "", **persona_fields: Any) -> str:
     return "\n\n".join(dict.fromkeys(parts))
 
 
+def _match_choice(answer: str, options: list[str]) -> str:
+    """The single option ``answer`` names (whole-word match), or raise ``ValueError``."""
+    lowered = answer.strip().lower()
+    exact = [option for option in options if option.strip().lower() == lowered]
+    if exact:
+        return exact[0]
+    named = [
+        option
+        for option in options
+        if option.strip()
+        and re.search(rf"(?<!\w){re.escape(option.strip().lower())}(?!\w)", lowered)
+    ]
+    if len(named) != 1:
+        raise ValueError(f"Harness probe answer names {len(named)} of {options}: {answer!r}")
+    return named[0]
+
+
 class HarnessAgent(Agent):
     """An ``Agent`` whose turns are run by an embedded/out-of-process harness."""
 
@@ -81,6 +108,7 @@ class HarnessAgent(Agent):
         adapter: Any,
         persona: str = "",
         probe_mode: str = "model",
+        observation_history: int | None = 100,
     ) -> None:
         super().__init__(model)
         self._name = str(name)
@@ -89,8 +117,12 @@ class HarnessAgent(Agent):
         self._probe_mode = str(probe_mode or "model").strip().lower()
         if self._probe_mode not in {"model", "harness"}:
             raise ValueError("probe_mode must be 'model' or 'harness'.")
+        # Observations buffer between turns; an agent that rarely acts keeps only the
+        # most recent ones (same knob and default as NativeAgent).
+        self._observation_history = history_size(observation_history, 100)
         self._pending_observations: list[str] = []
         self._last_turn_summary: str = ""
+        self._proxy_route: Upstream | None = None
 
     @property
     def name(self) -> str:
@@ -100,18 +132,19 @@ class HarnessAgent(Agent):
     def adapter(self) -> Any:
         return self._adapter
 
-    def bind_model_proxy(self, base_url: str, api_key: str) -> None:
-        """Point this agent's harness at the run's Model Proxy (base_url + routing token).
+    def bind_model_proxy(self, proxy: HarnessModelProxy, token: str) -> None:
+        """Point this agent's harness at the run's Model Proxy under its routing token.
 
         Called once at runtime assembly after the proxy is up (the port is allocated
-        then). Forwarded to the adapter when it exposes ``bind_model_proxy`` — real
-        adapters (Hermes/OpenClaw) build their model client against the proxy so all
-        harness model calls flow through the unified telemetry plane; the fake adapter
-        makes no model calls and ignores it.
+        then). Forwarded to the adapter as ``bind_model_proxy(base_url, token)`` when it
+        exposes one — real adapters (Hermes/OpenClaw) build their model client against
+        the proxy so all harness model calls flow through the unified telemetry plane;
+        the fake adapter makes no model calls and has none.
         """
+        self._proxy_route = proxy.upstream_for_token(token)
         binder = getattr(self._adapter, "bind_model_proxy", None)
         if callable(binder):
-            binder(base_url, api_key)
+            binder(proxy.base_url, token)
 
     # ------------------------------------------------------------------ #
     # Observation buffering
@@ -121,6 +154,7 @@ class HarnessAgent(Agent):
         text = str(observation or "").strip()
         if text:
             self._pending_observations.append(text)
+            del self._pending_observations[: -self._observation_history]
 
     def _drain_observations(self) -> str:
         text = "\n".join(self._pending_observations)
@@ -131,28 +165,39 @@ class HarnessAgent(Agent):
     # Acting
     # ------------------------------------------------------------------ #
 
+    @staticmethod
+    def _is_one_shot(action_spec: ActionSpec) -> bool:
+        return action_spec.output_type in _PROBE_OUTPUT_TYPES or action_spec.tag in _ONE_SHOT_TAGS
+
     def act(self, action_spec: ActionSpec) -> ActionOutput:
-        if action_spec.output_type in _PROBE_OUTPUT_TYPES:
+        if self._is_one_shot(action_spec):
             return self._act_probe(action_spec)
         request = self._build_turn_request(action_spec)
         result = self._coerce_turn_result(self._adapter.run_turn(request))
         return self._turn_to_output(result, request.surface)
 
     async def act_async(self, action_spec: ActionSpec) -> ActionOutput:
-        if action_spec.output_type in _PROBE_OUTPUT_TYPES:
+        if self._is_one_shot(action_spec):
             return await asyncio.to_thread(self._act_probe, action_spec)
         request = self._build_turn_request(action_spec)
         run_turn_async = getattr(self._adapter, "run_turn_async", None)
         if callable(run_turn_async):
             result = self._coerce_turn_result(await run_turn_async(request))
-            return self._turn_to_output(result, request.surface)
-        result = self._coerce_turn_result(await asyncio.to_thread(self._adapter.run_turn, request))
+        else:
+            result = self._coerce_turn_result(
+                await asyncio.to_thread(self._adapter.run_turn, request)
+            )
         return self._turn_to_output(result, request.surface)
 
     def _build_turn_request(self, action_spec: ActionSpec) -> HarnessTurnRequest:
         surface = action_spec.extra_args.get("tool_surface")
-        if surface is not None and not isinstance(surface, ToolSurface):
-            surface = None
+        if not isinstance(surface, ToolSurface):
+            raise TypeError(
+                f"Harness agent '{self._name}' got a turn without a Tool Bridge "
+                "(ActionSpec.extra_args['tool_surface']). The GM's action_prompt component "
+                "must bind one for agents declaring `wants_tool_surface` (the default "
+                "component does)."
+            )
         return HarnessTurnRequest(
             agent_name=self._name,
             prompt=action_spec.prompt,
@@ -164,16 +209,12 @@ class HarnessAgent(Agent):
     def _coerce_turn_result(result: Any) -> HarnessTurnResult:
         if isinstance(result, HarnessTurnResult):
             return result
-        # An adapter that returns a bare string is treated as a tool-free text turn.
+        # An adapter that returns a bare string is treated as a closing text message.
         return HarnessTurnResult(final_text=str(result or ""))
 
-    def _turn_to_output(
-        self, result: HarnessTurnResult, surface: ToolSurface | None
-    ) -> ActionOutput:
-        # The Tool Bridge is the authoritative record of what executed (every call
-        # routes through it); fall back to the adapter's own list only when no surface
-        # was bound (tool-free turns).
-        executed = tuple(surface.executed) if surface is not None else tuple(result.executed)
+    def _turn_to_output(self, result: HarnessTurnResult, surface: ToolSurface) -> ActionOutput:
+        # The Tool Bridge is the authoritative record of what executed.
+        executed = surface.executed
         text = result.final_text.strip() or summarize_executed(executed)
         self._last_turn_summary = text
         payload = {
@@ -189,7 +230,7 @@ class HarnessAgent(Agent):
         return ActionOutput(output_type=OutputType.TEXT, text=text, structured=payload)
 
     # ------------------------------------------------------------------ #
-    # Probes
+    # Probes and other one-shot questions
     # ------------------------------------------------------------------ #
 
     def _act_probe(self, action_spec: ActionSpec) -> ActionOutput:
@@ -200,36 +241,49 @@ class HarnessAgent(Agent):
                 prompt=action_spec.prompt,
                 options=tuple(action_spec.options),
             )
-            answer = str(run_probe(request) or "")
+            phase = "probe" if action_spec.tag in _PROBE_TAGS else "other"
+            with self._proxy_phase(phase):
+                answer = str(run_probe(request) or "")
             return self._probe_answer_to_output(action_spec, answer)
         # Default 'model' mode: answer through our own LanguageModel with a summary of
         # the agent's state as context, so probe usage is fully telemetered.
         return self._call_model(self._probe_context(), action_spec)
 
+    @contextmanager
+    def _proxy_phase(self, phase: str) -> Iterator[None]:
+        """Book this agent's proxied model calls under ``phase`` for the block.
+
+        Safe without a lock: one agent never runs a probe and a turn at once.
+        """
+        route = self._proxy_route
+        if route is None:
+            yield
+            return
+        previous, route.phase = route.phase, phase
+        try:
+            yield
+        finally:
+            route.phase = previous
+
     def _probe_answer_to_output(self, action_spec: ActionSpec, answer: str) -> ActionOutput:
+        """Parse a free-text harness answer; an unparseable one raises (the probe runner
+        records it as a failed probe) instead of being coerced to a default.
+        """
         output_type = action_spec.output_type
         if output_type == OutputType.CHOICE:
-            options = list(action_spec.options)
-            lowered = answer.strip().lower()
-            for option in options:
-                if str(option).strip().lower() in lowered:
-                    return ActionOutput.choice_response(str(option), raw=answer)
-            return ActionOutput.choice_response(str(options[0]) if options else "", raw=answer)
+            choice = _match_choice(answer, [str(option) for option in action_spec.options])
+            return ActionOutput.choice_response(choice, raw=answer)
         if output_type == OutputType.FLOAT:
             try:
-                return ActionOutput.float_response(float(answer.strip()), raw=answer)
-            except ValueError:
-                return ActionOutput.float_response(0.0, raw=answer)
+                value = float(answer.strip())
+            except ValueError as exc:
+                raise ValueError(f"Harness probe answer is not a number: {answer!r}") from exc
+            return ActionOutput.float_response(value, raw=answer)
         if output_type == OutputType.STRUCTURED:
-            import json
-
-            try:
-                parsed = json.loads(answer)
-            except (ValueError, TypeError):
-                parsed = None
-            if isinstance(parsed, dict):
-                return ActionOutput.structured_response(parsed, raw=answer)
-            return ActionOutput.structured_response({"answer": answer}, raw=answer)
+            parsed = json.loads(answer)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Harness probe answer is not a JSON object: {answer!r}")
+            return ActionOutput.structured_response(parsed, raw=answer)
         return ActionOutput.from_text(answer, raw=answer)
 
     def _probe_context(self) -> str:
@@ -258,7 +312,9 @@ class HarnessAgent(Agent):
     def set_state(self, state: dict[str, Any]) -> None:
         if not state:
             return
-        self._pending_observations = [str(item) for item in state.get("observations", [])]
+        self._pending_observations = [str(item) for item in state.get("observations", [])][
+            -self._observation_history :
+        ]
         self._last_turn_summary = str(state.get("last_turn_summary", "") or "")
         restore = getattr(self._adapter, "restore", None)
         adapter_state = state.get("adapter")

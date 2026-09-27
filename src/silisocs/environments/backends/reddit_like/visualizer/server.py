@@ -37,7 +37,8 @@ _POST_COLUMNS = [
 
 def create_viewer_app(db_path: str | Path) -> FastAPI:  # noqa: C901, PLR0915 - a viewer is a flat list of read-only routes
     """Build an isolated read-only viewer over one run database."""
-    platform = RedditLikePlatform(str(db_path), use_queue=False)
+    # Read-only: viewing a run never creates or migrates its database.
+    platform = RedditLikePlatform(str(db_path), read_only=True)
 
     def register_routes(app: FastAPI, platform: RedditLikePlatform) -> None:  # noqa: C901, PLR0915
         # -------------------------------------------------------------------
@@ -118,11 +119,7 @@ def create_viewer_app(db_path: str | Path) -> FastAPI:  # noqa: C901, PLR0915 - 
 
         @app.get("/api/post/{post_id}/comments")
         def get_comments(post_id: int):
-            try:
-                comments = platform.get_post_comments(post_id)
-                return {"comments": comments}
-            except Exception as e:
-                return JSONResponse(status_code=500, content={"error": str(e)})
+            return {"comments": platform.get_post_comments(post_id)}
 
         # -------------------------------------------------------------------
         # User APIs

@@ -49,18 +49,19 @@ SiliSocS should make each simulator layer replaceable through a defined shape:
 5. **Configuration discoverability**
    - Document `env.gm.backend.class_path` and `env.gm.backend.params`.
    - Document component slot `params` and `flows`.
-   - Add generated or checked config tables once the schema settles.
+   - Keep the generated [Config Reference](config_reference.md) in sync (a test
+     enforces it).
 
 ## Feature Backlog
 
+Shipped items are removed from this table (strict `params` validation,
+reference-world backends, the generated config reference, and `plugins:` /
+`class_path` discovery have landed; see [Upgrading](upgrading.md)).
+
 | Priority | Feature | Why it matters |
 |---|---|---|
-| P0 | Strict constructor validation for extension `params` | Prevents silent YAML typos and broken custom components |
-| P0 | Reference-world backend docs and samples | Shows SiliSocS as a general social-simulation framework, with social media as one domain |
 | P1 | Capability matrix for backends | Makes optional timeline/recsys/live-server features explicit |
 | P1 | Public/internal API labels | Helps extension authors avoid unstable modules |
-| P1 | Typed config schema or generated config reference | Reduces drift between YAML defaults and docs |
-| P1 | Plugin-style discovery for backends/components | Avoids editing core factories for every extension |
 | P2 | Deterministic replay harness | Improves experiment auditability and regression tests |
 | P2 | Benchmark world suite | Tracks runtime, cost, scale, and behavioral regressions |
 | P2 | Rich evaluator registry | Makes study analysis as configurable as simulation setup |

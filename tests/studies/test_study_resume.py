@@ -11,7 +11,11 @@ from typing import Any
 import pytest
 
 from silisocs.studies.cli import _confirm_run_count
-from silisocs.studies.execute import RUN_COMPLETE_MARKER, partition_completed_runs
+from silisocs.studies.execute import (
+    RUN_COMPLETE_MARKER,
+    _resume_complete_spec,
+    partition_completed_runs,
+)
 from silisocs.studies.plan import expand_runs, planned_run_dir, preflight_summary
 from silisocs.studies.study_artifacts import (
     _combine_eval_payloads,
@@ -86,13 +90,11 @@ def test_partition_skips_run_with_complete_marker(tmp_path: Path) -> None:
     spec = _make_spec(str(run_dir))
     _write_complete_run_dir(run_dir, spec.run_id)
 
-    pending, skipped = partition_completed_runs(
-        [spec], tmp_path, tmp_path / "generated", force=False
-    )
+    pending, complete = partition_completed_runs([spec], tmp_path, force=False)
 
     assert pending == []
-    assert len(skipped) == 1
-    record = skipped[0]
+    assert complete == [(spec, run_dir)]
+    record = _resume_complete_spec(spec, run_dir, tmp_path, tmp_path / "generated", None)
     assert record["status"] == "skipped_complete"
     assert record["run_id"] == spec.run_id
     assert record["run_dir"] == str(run_dir)
@@ -105,12 +107,10 @@ def test_partition_force_reruns_completed_run(tmp_path: Path) -> None:
     spec = _make_spec(str(run_dir))
     _write_complete_run_dir(run_dir, spec.run_id)
 
-    pending, skipped = partition_completed_runs(
-        [spec], tmp_path, tmp_path / "generated", force=True
-    )
+    pending, complete = partition_completed_runs([spec], tmp_path, force=True)
 
     assert pending == [spec]
-    assert skipped == []
+    assert complete == []
 
 
 def test_partition_keeps_run_without_marker(tmp_path: Path) -> None:
@@ -118,23 +118,19 @@ def test_partition_keeps_run_without_marker(tmp_path: Path) -> None:
     run_dir.mkdir(parents=True)
     spec = _make_spec(str(run_dir))
 
-    pending, skipped = partition_completed_runs(
-        [spec], tmp_path, tmp_path / "generated", force=False
-    )
+    pending, complete = partition_completed_runs([spec], tmp_path, force=False)
 
     assert pending == [spec]
-    assert skipped == []
+    assert complete == []
 
 
 def test_partition_never_skips_reuse_existing(tmp_path: Path) -> None:
     spec = _make_spec(None, execution_mode="reuse_existing", reused_source="old/run")
 
-    pending, skipped = partition_completed_runs(
-        [spec], tmp_path, tmp_path / "generated", force=False
-    )
+    pending, complete = partition_completed_runs([spec], tmp_path, force=False)
 
     assert pending == [spec]
-    assert skipped == []
+    assert complete == []
 
 
 def test_planned_run_dir_resolves_relative_rootname(tmp_path: Path) -> None:
@@ -158,9 +154,8 @@ def test_skipped_record_relinks_existing_eval_outputs(tmp_path: Path) -> None:
     eval_output.parent.mkdir(parents=True)
     eval_output.write_text("{}", encoding="utf-8")
 
-    _, skipped = partition_completed_runs([spec], tmp_path, generated_dir, force=False)
+    record = _resume_complete_spec(spec, run_dir, tmp_path, generated_dir, None)
 
-    record = skipped[0]
     assert record["eval_paths"] == {"myeval": str(eval_output)}
     assert record["evaluations"][0]["status"] == "reused"
 
@@ -256,34 +251,29 @@ def test_t_critical_table_and_normal_fallback() -> None:
     assert _t_critical_95(1) == pytest.approx(12.706)
     assert _t_critical_95(2) == pytest.approx(4.303)
     assert _t_critical_95(30) == pytest.approx(2.042)
-    assert _t_critical_95(31) == pytest.approx(1.96)
-    assert _t_critical_95(1000) == pytest.approx(1.96)
+    # Beyond the table: the t quantile, not the normal 1.96 (~4% too narrow at df=31).
+    assert _t_critical_95(31) == pytest.approx(2.0395, abs=1e-4)
+    assert _t_critical_95(60) == pytest.approx(2.0003, abs=1e-4)
+    assert _t_critical_95(1000) == pytest.approx(1.9623, abs=1e-4)
 
 
-def test_combine_eval_payloads_adds_stats_and_keeps_means() -> None:
+def test_combine_eval_payloads_never_averages_across_evaluators() -> None:
+    """Two evaluators of ONE run measure different things: keep both, namespaced."""
     payloads = [
-        {"aggregated": {"m": 1.0}, "summary": {"posts": 2}, "agents": {}},
-        {"aggregated": {"m": 3.0}, "summary": {"posts": 4}, "agents": {}},
+        ("a", {"aggregated": {"m": 1.0, "only_a": 5.0}, "summary": {"posts": 2}, "agents": {}}),
+        ("b", {"aggregated": {"m": 3.0}, "summary": {"posts": 4}, "agents": {}}),
     ]
 
     combined = _combine_eval_payloads(payloads)
 
-    # Existing keys are unchanged.
-    assert combined["aggregated"]["m"] == pytest.approx(2.0)
-    assert combined["summary"]["posts"] == 6
-
-    stats = combined["aggregated_stats"]["m"]
-    assert stats["n"] == 2
-    assert stats["mean"] == pytest.approx(2.0)
-    assert stats["stdev"] == pytest.approx(math.sqrt(2.0))
-    assert stats["ci95_low"] == pytest.approx(2.0 - 12.706)
-    assert stats["ci95_high"] == pytest.approx(2.0 + 12.706)
+    assert combined["aggregated"] == {"a/m": 1.0, "only_a": 5.0, "b/m": 3.0}
+    assert combined["summary"] == {"a/posts": 2, "b/posts": 4}
+    assert "aggregated_stats" not in combined
 
 
-def test_combine_eval_payloads_single_payload_backcompat() -> None:
-    combined = _combine_eval_payloads([{"aggregated": {"m": 1.0}}])
+def test_combine_eval_payloads_single_payload_keeps_names() -> None:
+    combined = _combine_eval_payloads([("a", {"aggregated": {"m": 1.0}})])
     assert combined["aggregated"] == {"m": 1.0}
-    assert combined["aggregated_stats"] == {}
 
 
 def test_build_summary_reports_cross_replicate_stats() -> None:

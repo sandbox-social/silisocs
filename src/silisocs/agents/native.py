@@ -36,7 +36,6 @@ class NativeAgent(Agent):
         observation_history: int | None = 100,
         memory_history: int | None = 1000,
         memory_policy: MemoryPolicyFactory | None = None,
-        **extra_params: Any,
     ) -> None:
         super().__init__(model)
         self._name = str(name)
@@ -49,7 +48,6 @@ class NativeAgent(Agent):
         self.seed_post = str(seed_post or "")
         self.sim_role = dict(sim_role or {})
         self.flow_tag = flow_tag
-        self.extra_params = dict(extra_params)
         # No ``or <default>``: an explicitly configured 0 must clamp to 1, not
         # silently become the default. An explicit YAML ``null`` means "unset",
         # so it takes the default instead of raising on ``int(None)``.
@@ -92,8 +90,13 @@ class NativeAgent(Agent):
             memories = _normalize_text_items(raw)
         else:
             memories = _normalize_text_items(context)
+        # Initialization memories are memories, not observations; the constructor may
+        # already have seeded the same shared/specific memories from params.
+        seeded = set(self._memory.all_memories())
         for memory in memories:
-            self.observe(memory)
+            if memory not in seeded:
+                seeded.add(memory)
+                self._memory.record(memory)
 
     def get_all_memories_as_text(self) -> list[str]:
         """Return all stored memory text for logs and tests."""

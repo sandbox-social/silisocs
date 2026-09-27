@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from silisocs.runtime.execution.session import _REDACTED_SECRET, _redact_secrets
+from silisocs.runtime.io.redaction import REDACTED as _REDACTED_SECRET
+from silisocs.runtime.io.redaction import redact_secrets as _redact_secrets
 
 
 def test_redact_secrets_masks_every_api_key() -> None:

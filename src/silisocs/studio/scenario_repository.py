@@ -82,7 +82,7 @@ class ScenarioRepository:
     @staticmethod
     def validate_name(name: str) -> str:
         clean = str(name).strip()
-        if not clean or any(part in clean for part in ("/", "\\", "..")):
+        if not clean or any(part in clean for part in ("/", "\\", "..")) or clean.startswith("."):
             raise ValueError("Scenario name must be a safe directory name")
         return clean
 

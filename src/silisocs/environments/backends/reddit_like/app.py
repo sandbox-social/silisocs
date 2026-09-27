@@ -23,6 +23,7 @@ from silisocs.environments.backends.base import (
 )
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
+from silisocs.environments.backends.social.identity import username_for, username_mapping
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
@@ -97,8 +98,8 @@ class RedditLikeApp(PlatformBackedSocialApp):
         roots={"post"},
         replies={"comment"},
         reactions={"upvote", "downvote"},
-        follows={"mute_user", "unmute_user"},
-        negative={"downvote", "dislike_post", "report_post"},
+        follows=set(),
+        negative={"downvote", "dislike_post", "report_post", "mute_user"},
         reads={"get_home_feed", "get_post_comments", "get_trending", "timeline_retrieval"},
         content_ids=("post_id",),
         response_ids=("comment_id",),
@@ -118,6 +119,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
     db_path: str = "reddit_like.db"
     _platform: RedditLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
     _user_mapping: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
+    _default_subreddit: str = dataclasses.field(default="general", init=False)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -196,9 +198,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
 
         # Create users in ONE bulk transaction (N serialized create round-trips
         # otherwise dominate init), then log the per-user init events.
-        for display_name in agent_names:
-            username = self._display_name_to_username(display_name)
-            self._user_mapping[display_name] = username
+        self._user_mapping.update(username_mapping(agent_names))
         self._platform.create_users(
             [
                 (self._user_mapping[display_name], str(agent_bios.get(display_name, "")))
@@ -217,6 +217,9 @@ class RedditLikeApp(PlatformBackedSocialApp):
                 sub_cfg = {"name": str(sub_cfg), "roles": "all"}
             sub_name = _subreddit_name(sub_cfg)
             allowed_roles = sub_cfg.get("roles", "all")
+            if isinstance(allowed_roles, str) and allowed_roles != "all":
+                # A single role name, not a substring pool ("" or "vote" must not match "voter").
+                allowed_roles = [allowed_roles]
 
             for display_name in agent_names:
                 agent_role = sim_roles.get(display_name, "")
@@ -234,7 +237,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
             "num_subreddits": len(subreddit_configs),
             "num_subscriptions": sub_count,
         }
-        self._default_subreddit = str(default_subreddit)
+        self._default_subreddit = _subreddit_name(default_subreddit)
         self._print(
             f"Initialized {len(agent_names)} users, "
             f"{len(subreddit_configs)} subreddits, {sub_count} subscriptions",
@@ -342,12 +345,11 @@ class RedditLikeApp(PlatformBackedSocialApp):
         try:
             if action_type in {"finished", "finish", "finish_action_episode"}:
                 return self.finish_action_episode()
-            if action_type == "post":
-                # Default to "general" subreddit; content is used as both title and body
-                return self.create_reddit_post(user_name, "general", content[:100], content)
-            if action_type == "create_reddit_post":
-                # Explicit action name for post creation
-                return self.create_reddit_post(user_name, "general", content[:100], content)
+            if action_type in {"post", "create_reddit_post"}:
+                # Posts go to the scenario's default subreddit; content is title and body.
+                return self.create_reddit_post(
+                    user_name, self._default_subreddit, content[:100], content
+                )
             if action_type == "comment":
                 return self.create_comment(user_name, numeric_target, content)
             if action_type == "create_comment":
@@ -383,18 +385,11 @@ class RedditLikeApp(PlatformBackedSocialApp):
     # Helper methods
     # ------------------------------------------------------------------ #
 
-    def _display_name_to_username(self, display_name: str) -> str:
-        """Convert a display name to a platform username."""
-        parts = display_name.strip().split()
-        if len(parts) >= 2:
-            return f"{parts[0]}{parts[1]}".lower()
-        return parts[0].lower() if parts else display_name.lower()
-
     def _get_username(self, display_name: str) -> str:
         """Look up the platform username for a display name."""
         if display_name in self._user_mapping:
             return self._user_mapping[display_name]
-        username = self._display_name_to_username(display_name)
+        username = username_for(display_name)
         if username in set(self._user_mapping.values()):
             return username
         raise ValueError(f"No username found for display name: {display_name}")
@@ -408,7 +403,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
         return {
             "db_snapshot_b64": snapshot_sqlite_database(self.db_path),
             "user_mapping": dict(self._user_mapping),
-            "default_subreddit": str(getattr(self, "_default_subreddit", "general")),
+            "default_subreddit": self._default_subreddit,
             "last_initialization_stats": dict(getattr(self, "_last_initialization_stats", {})),
             "committed_events": self._committed_events_state(),
         }
@@ -651,8 +646,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
                 msg = (
                     f"Profile of {target_user_full} (@{tgt_username}):\n"
                     f"  Bio: {profile.get('bio', '')}\n"
-                    f"  Post Karma: {profile.get('post_karma', 0)}\n"
-                    f"  Comment Karma: {profile.get('comment_karma', 0)}\n"
+                    f"  Karma: {profile.get('karma', 0)}\n"
                 )
             else:
                 self._print(f"Profile not found for {target_user_full}.", emoji="👤")
@@ -890,8 +884,8 @@ class RedditLikeApp(PlatformBackedSocialApp):
                 for post in results:
                     engagement = post.get("engagement_score", 0)
                     msg += (
-                        f"  ID:{post['id']} | r/{post.get('community', 'unknown')}: "
-                        f"{post['content'][:60]}... (engagement: {engagement:.1f})\n"
+                        f"  ID:{post['id']} | @{post['username']}: "
+                        f"{post['title'][:60]} (engagement: {engagement:.1f})\n"
                     )
             else:
                 msg = "No trending posts found."
@@ -943,8 +937,12 @@ class RedditLikeApp(PlatformBackedSocialApp):
         actor_display_name = str(agent_name)
         try:
             sub_id = self._platform.create_subreddit(subreddit_name, description)
-            msg = f"{actor_display_name} created subreddit r/{subreddit_name} (ID: {sub_id})."
-            committed = True
+            committed = sub_id is not False
+            msg = (
+                f"{actor_display_name} created subreddit r/{subreddit_name} (ID: {sub_id})."
+                if committed
+                else f"Subreddit r/{subreddit_name} already exists."
+            )
         except ValueError as e:
             msg = f"Error creating subreddit: {e}"
             committed = False
@@ -969,9 +967,12 @@ class RedditLikeApp(PlatformBackedSocialApp):
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
         try:
-            self._platform.join_subreddit(username, subreddit_name)
-            msg = f"{actor_display_name} joined r/{subreddit_name}."
-            committed = True
+            committed = self._platform.join_subreddit(username, subreddit_name)
+            msg = (
+                f"{actor_display_name} joined r/{subreddit_name}."
+                if committed
+                else f"{actor_display_name} is already a member of r/{subreddit_name}."
+            )
         except ValueError as e:
             msg = f"Error joining subreddit: {e}"
             committed = False
@@ -996,9 +997,12 @@ class RedditLikeApp(PlatformBackedSocialApp):
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
         try:
-            self._platform.leave_subreddit(username, subreddit_name)
-            msg = f"{actor_display_name} left r/{subreddit_name}."
-            committed = True
+            committed = self._platform.leave_subreddit(username, subreddit_name)
+            msg = (
+                f"{actor_display_name} left r/{subreddit_name}."
+                if committed
+                else f"{actor_display_name} is not a member of r/{subreddit_name}."
+            )
         except ValueError as e:
             msg = f"Error leaving subreddit: {e}"
             committed = False

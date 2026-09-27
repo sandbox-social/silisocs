@@ -9,6 +9,9 @@ from typing import Any
 
 from silisocs.environments.backends.base import ActionResult, BackendApp, app_action
 
+# Events kept for observations; older ones are dropped.
+_EVENT_HISTORY = 1000
+
 
 @dataclass
 class RoomTask:
@@ -49,7 +52,9 @@ class VirtualSpaceApp(BackendApp):
         self._locations: dict[str, str] = {}
         self._notes: dict[str, list[str]] = {}
         self._tasks: dict[str, RoomTask] = {}
-        self._events: list[str] = []
+        # Each event: {"text": ..., "rooms": [...]} — shown only to agents in one of
+        # those rooms; an empty room list is a space-wide event.
+        self._events: list[dict[str, Any]] = []
 
     def name(self) -> str:
         return "virtual_space"
@@ -62,9 +67,10 @@ class VirtualSpaceApp(BackendApp):
         self._locations = dict.fromkeys(agent_names, self.starting_room)
         self._notes = {room: [] for room in self.rooms}
         self._tasks = self._build_tasks()
-        self._events = [
+        self._events = []
+        self._record(
             f"Virtual space opened with {len(agent_names)} agents in {self.starting_room}."
-        ]
+        )
 
     def get_state(self) -> dict[str, Any]:
         """Return serializable backend state for checkpoints."""
@@ -72,7 +78,7 @@ class VirtualSpaceApp(BackendApp):
             "locations": dict(self._locations),
             "notes": {room: list(notes) for room, notes in self._notes.items()},
             "tasks": {task_id: dataclasses.asdict(task) for task_id, task in self._tasks.items()},
-            "events": list(self._events),
+            "events": [dict(event, rooms=list(event["rooms"])) for event in self._events],
             "committed_events": self._committed_events_state(),
         }
 
@@ -108,7 +114,13 @@ class VirtualSpaceApp(BackendApp):
                 completion_message=str(raw.get("completion_message") or ""),
             )
             self._tasks[task.task_id] = task
-        self._events = [str(event) for event in state.get("events", [])]
+        # Checkpoints written before room-scoped events stored plain strings.
+        self._events = [
+            {"text": str(event["text"]), "rooms": [str(r) for r in event.get("rooms", [])]}
+            if isinstance(event, Mapping)
+            else {"text": str(event), "rooms": []}
+            for event in state.get("events", [])
+        ]
         self._restore_committed_events(state.get("committed_events"))
 
     def observe(self, actor_name: str, **kwargs: Any) -> str:
@@ -127,7 +139,14 @@ class VirtualSpaceApp(BackendApp):
         note_text = "\n".join(f"  {note}" for note in notes) if notes else "none"
         tasks = [task for task in self._tasks.values() if task.room == location]
         task_text = "\n".join(f"  {self._format_task(task)}" for task in tasks) if tasks else "none"
-        events = self._events[-limit:] if limit > 0 else []
+        # Only what could be seen or heard from here: this room's events and
+        # space-wide announcements.
+        visible = [
+            event["text"]
+            for event in self._events
+            if not event["rooms"] or location in event["rooms"]
+        ]
+        events = visible[-limit:] if limit > 0 else []
         event_text = "\n".join(f"  {event}" for event in events) if events else "none"
         return (
             "VIRTUAL SPACE STATE\n"
@@ -141,9 +160,10 @@ class VirtualSpaceApp(BackendApp):
             f"Recent events:\n{event_text}"
         )
 
-    def _record(self, event: str) -> None:
-        """Add an event to the room feed."""
-        self._events.append(event)
+    def _record(self, event: str, *rooms: str) -> None:
+        """Add an event visible in ``rooms`` (everywhere when none are given)."""
+        self._events.append({"text": event, "rooms": list(rooms)})
+        del self._events[:-_EVENT_HISTORY]
 
     def _ensure_agent(self, agent_name: str) -> str | None:
         if agent_name not in self._locations:
@@ -187,7 +207,9 @@ class VirtualSpaceApp(BackendApp):
         status = "complete" if task.complete else f"{task.progress}/{task.required_effort}"
         return f"{task.task_id}: {task.description} [{status}]"
 
-    @app_action(selectable_name="LOOK", description="Inspect the current room", log=False)
+    # A deliberate logged read, like INSPECT_MARKET: it counts as committed, so it
+    # is also logged (the log and the commit count must agree).
+    @app_action(selectable_name="LOOK", description="Inspect the current room")
     def look(self, agent_name: str) -> ActionResult:
         """Inspect the current room, nearby agents, exits, and recent events."""
         error = self._ensure_agent(agent_name)
@@ -222,7 +244,7 @@ class VirtualSpaceApp(BackendApp):
 
         self._locations[agent_name] = destination
         event = f"{agent_name} moved from {current_room} to {destination}."
-        self._record(event)
+        self._record(event, current_room, destination)
         return ActionResult(
             event,
             data={"room": destination, "from_room": current_room},
@@ -246,7 +268,7 @@ class VirtualSpaceApp(BackendApp):
         note = f"{agent_name}: {message}"
         self._notes.setdefault(room, []).append(note)
         event = f"{agent_name} left a note in {room}: {message}"
-        self._record(event)
+        self._record(event, room)
         return ActionResult(
             event,
             data={"room": room, "text": message, "message": event},
@@ -285,7 +307,7 @@ class VirtualSpaceApp(BackendApp):
                 f"{agent_name} worked on task {task.task_id} "
                 f"({task.progress}/{task.required_effort})."
             )
-        self._record(event)
+        self._record(event, room)
         return ActionResult(
             event,
             data={
@@ -330,7 +352,7 @@ class VirtualSpaceApp(BackendApp):
             return ActionResult("Message must not be empty.", committed=False)
 
         event = f"{agent_name} told {target_user}: {message}"
-        self._record(event)
+        self._record(event, current_room)
         return ActionResult(
             event,
             data={

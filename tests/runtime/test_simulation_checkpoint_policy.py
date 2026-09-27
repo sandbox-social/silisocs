@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import random
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 from silisocs.runtime.checkpointing import (
     CHECKPOINT_SCHEMA_VERSION,
@@ -16,7 +19,7 @@ from silisocs.runtime.construction.assembly import RuntimeObjects
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
 
 
-def _checkpoint_config(*, every_n_steps: int | None, explicit_steps: list[int]) -> SimpleNamespace:
+def _checkpoint_config(*, every_n_steps: Any, explicit_steps: Any) -> SimpleNamespace:
     return SimpleNamespace(
         every_n_steps=every_n_steps,
         explicit_steps=explicit_steps,
@@ -52,7 +55,7 @@ def test_save_checkpoint_writes_step_metadata(tmp_path) -> None:
     assert payload["schema_version"] == CHECKPOINT_SCHEMA_VERSION
     assert payload["step"] == 12
     assert "runtime_metadata" in payload
-    assert "rng_state_b64" in payload["runtime_metadata"]
+    assert isinstance(payload["runtime_metadata"]["rng_state"], list)
 
 
 def test_checkpoint_detects_game_master_backend_state() -> None:
@@ -74,22 +77,19 @@ def test_checkpoint_detects_game_master_backend_state() -> None:
     assert checkpoint_has_backend_state(checkpoint) is True
 
 
-def test_checkpoint_runtime_metadata_records_every_game_master() -> None:
+def test_checkpoint_runtime_metadata_records_every_game_master(tmp_path) -> None:
+    events_file = str(tmp_path / "action_events.jsonl")
     runtime = RuntimeObjects()
     runtime.game_masters = [
         SimpleNamespace(
             name="later_gm",
             backend_type="reddit_like",
-            backend=SimpleNamespace(
-                action_logger=SimpleNamespace(output_filename="/tmp/run/action_events.jsonl")
-            ),
+            backend=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
         ),
         SimpleNamespace(
             name="first_gm",
             backend_type="twitter_like",
-            backend=SimpleNamespace(
-                action_logger=SimpleNamespace(output_filename="/tmp/run/action_events.jsonl")
-            ),
+            backend=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
         ),
     ]
     runtime.object_specs["later_gm"] = RuntimeSpec(
@@ -110,16 +110,16 @@ def test_checkpoint_runtime_metadata_records_every_game_master() -> None:
             "name": "first_gm",
             "backend_type": "twitter_like",
             "sequence": 0,
-            "action_events_file": "/tmp/run/action_events.jsonl",
-            "output_dir": "/tmp/run",
+            "action_events_file": events_file,
+            "output_dir": str(tmp_path),
             "supports_checkpoint_branching": False,
         },
         {
             "name": "later_gm",
             "backend_type": "reddit_like",
             "sequence": 1,
-            "action_events_file": "/tmp/run/action_events.jsonl",
-            "output_dir": "/tmp/run",
+            "action_events_file": events_file,
+            "output_dir": str(tmp_path),
             "supports_checkpoint_branching": False,
         },
     ]
@@ -136,13 +136,53 @@ def test_restore_rng_state_from_metadata_restores_python_random() -> None:
     checkpoint_state = random.getstate()
     random.random()
     random.random()
-    import base64
-    import pickle
+    version, internal, gauss_next = checkpoint_state
 
-    payload = {"rng_state_b64": base64.b64encode(pickle.dumps(checkpoint_state)).decode("ascii")}
+    # Round-trips through JSON: the state is plain data, never a pickle.
+    payload = json.loads(json.dumps({"rng_state": [version, list(internal), gauss_next]}))
     restore_rng_state_from_metadata(payload)
 
     assert random.random() == expected_first
+
+
+def test_restore_rng_state_rejects_malformed_state() -> None:
+    with pytest.raises(ValueError, match="rng_state"):
+        restore_rng_state_from_metadata({"rng_state": "not-a-state"})
+
+
+def test_v7_pickled_rng_state_is_skipped_with_a_warning_never_unpickled(caplog) -> None:
+    random.seed(5)
+    state_before = random.getstate()
+    # A payload that would run code if unpickled; it must not even be decoded.
+    with caplog.at_level("WARNING"):
+        restore_rng_state_from_metadata({"rng_state_b64": "Y29zCnN5c3RlbQo="})
+    assert random.getstate() == state_before
+    assert "random`-module draws after this resume will not match" in caplog.text
+
+
+@pytest.mark.parametrize(("version", "loads"), [(6, False), (7, True), (8, True)])
+def test_restore_loads_v7_and_v8_checkpoints_and_refuses_older(version: int, loads: bool) -> None:
+    from silisocs.runtime.checkpointing.state import load_checkpoint_into_runtime
+
+    checkpoint = {"schema_version": version, "objects": {}}
+    if loads:
+        load_checkpoint_into_runtime(RuntimeObjects(), checkpoint, models={}, object_to_model={})
+    else:
+        with pytest.raises(ValueError, match="Unsupported checkpoint schema version 6"):
+            load_checkpoint_into_runtime(
+                RuntimeObjects(), checkpoint, models={}, object_to_model={}
+            )
+
+
+def test_checkpoint_schedule_rejects_malformed_values() -> None:
+    with pytest.raises(ValueError, match="every_n_steps"):
+        should_save_checkpoint(1, _checkpoint_config(every_n_steps=0, explicit_steps=[]))
+    with pytest.raises(ValueError, match="every_n_steps"):
+        should_save_checkpoint(1, _checkpoint_config(every_n_steps="2", explicit_steps=[]))
+    with pytest.raises(ValueError, match="explicit_steps"):
+        should_save_checkpoint(1, _checkpoint_config(every_n_steps=None, explicit_steps=["5x"]))
+    with pytest.raises(ValueError, match="explicit_steps"):
+        should_save_checkpoint(1, _checkpoint_config(every_n_steps=None, explicit_steps=5))
 
 
 def test_invalid_checkpoint_leaves_runtime_untouched() -> None:
@@ -155,7 +195,7 @@ def test_invalid_checkpoint_leaves_runtime_untouched() -> None:
     from silisocs.runtime.language_models.base import NoLanguageModel
 
     model = NoLanguageModel()
-    agent = FixedAgent(model=model, name="Alice", actions=[])
+    agent = FixedAgent(model=model, name="Alice")
     runtime = RuntimeObjects(
         agents=[agent],
         game_masters=[],

@@ -16,7 +16,12 @@ from typing import Any
 
 import yaml
 
-from silisocs.evaluations.study_matrix import resolve_scenarios, resolve_seeds, string_list
+from silisocs.evaluations.study_matrix import (
+    default_run_dir,
+    resolve_scenarios,
+    resolve_seeds,
+    string_list,
+)
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 
 # NOTE: iterate HEALTH_COUNTERS at use time — it is a live registry
@@ -89,6 +94,20 @@ class RunArtifact:
         """Return the manifest's ``[{name, backend_type}]`` layout."""
         layout = self.manifest.get("game_masters")
         return layout if isinstance(layout, list) else []
+
+    @property
+    def action_labels(self) -> list[str]:
+        """Every action label the run's backends declare in their event semantics.
+
+        The run's action vocabulary: evaluators count each label, 0 when unused,
+        so a label one replicate never used reads 0 there instead of missing.
+        """
+        labels: set[str] = set()
+        for layout in self.game_masters:
+            semantics = layout.get("event_semantics") if isinstance(layout, dict) else None
+            declared = semantics.get("labels") if isinstance(semantics, dict) else None
+            labels.update(declared or ())
+        return sorted(labels)
 
     @property
     def llm_usage(self) -> dict[str, Any] | None:
@@ -279,8 +298,8 @@ class StudyArtifact:
         ``seed_repeats`` (not only ``seed_start``+``seed_repeats``), scenarios from
         condition ``scenarios`` else study ``scenarios``/``base_scenarios``/
         run-default ``scenario``. Cases whose on-disk path this projection cannot
-        model — ``reuse_existing`` conditions and ``output_root_override`` custom
-        run-dir templates — are marked (``reused``/``skipped``) rather than
+        model — ``reuse_existing`` conditions, ``output_root_override`` custom
+        run-dir templates, and a ``working_directory`` — are marked (``reused``/``skipped``) rather than
         reported as false ``pending`` runs.
         """
         definition = self.definition or {}
@@ -302,10 +321,12 @@ class StudyArtifact:
                 execution = condition.get("execution")
                 execution = execution if isinstance(execution, dict) else {}
                 mode = str(execution.get("mode", "run"))
+                # A working_directory moves the default layout with the run's cwd,
+                # so it makes the path as unknown here as an override does.
                 output_override = condition.get(
                     "output_root_override",
                     execution.get("output_root_override", default_output_override),
-                )
+                ) or condition.get("working_directory", run_defaults.get("working_directory"))
 
                 if mode == "reuse_existing":
                     rows.extend(self._reuse_progress_rows(hypothesis_id, condition_id, condition))
@@ -343,15 +364,7 @@ class StudyArtifact:
         the marker is absent does an override mean "path unknown": reported
         ``skipped``, never falsely ``pending``.
         """
-        run_dir = (
-            self.study_dir
-            / "runs"
-            / hypothesis_id
-            / condition_id
-            / scenario
-            / f"seed_{seed}"
-            / "run"
-        )
+        run_dir = self.study_dir / default_run_dir(hypothesis_id, condition_id, scenario, seed)
         if (run_dir / "RUN_COMPLETE.json").is_file():
             status = "complete"
         elif has_output_override:

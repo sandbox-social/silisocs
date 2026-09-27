@@ -167,6 +167,9 @@ class FixedStepsLoopStrategy(LoopStrategy):
         probe_anchors = _probe_anchors_in_use(getattr(engine, "probe_runner", None))
         interventions = getattr(engine, "interventions", None)
         if interventions:
+            interventions.validate_targets(
+                agent_names=[agent.name for agent in agents], max_steps=int(max_steps)
+            )
             # Reconstruct persistent intervention state (participation/ban/recsys
             # swaps) that isn't in the checkpoint. No-op on a fresh run.
             interventions.replay_persistent(

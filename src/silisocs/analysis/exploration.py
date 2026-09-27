@@ -33,11 +33,13 @@ _STREAM_READERS = {
     "probe": "iter_probes",
     "harness": "iter_harness_events",
 }
-_STREAM_REQUIREMENTS = {
-    "action_events": "action",
-    "exposure_events": "exposure",
-    "probe_events": "probe",
-    "harness_events": "harness",
+# Resolved through the artifact, never the manifest's artifact list: a running
+# run's provisional manifest predates the streams it creates later.
+_STREAM_FILES = {
+    "action": "action_event_files",
+    "exposure": "exposure_event_files",
+    "probe": "probe_event_files",
+    "harness": "harness_event_files",
 }
 
 
@@ -328,15 +330,12 @@ def _panel_json(panel: Any, *, reason: str = "") -> dict[str, Any]:
     }
 
 
+def _stream_files(artifact: RunArtifact, stream: str) -> list[Path]:
+    return getattr(artifact, _STREAM_FILES[stream])()
+
+
 def _recorded_streams(artifact: RunArtifact) -> tuple[str, ...]:
-    artifacts = artifact.manifest.get("artifacts")
-    if not isinstance(artifacts, Mapping):
-        return ()
-    return tuple(
-        stream
-        for requirement, stream in _STREAM_REQUIREMENTS.items()
-        if isinstance(artifacts.get(requirement), list) and artifacts[requirement]
-    )
+    return tuple(stream for stream in _STREAM_FILES if _stream_files(artifact, stream))
 
 
 def _viewer_backends(artifact: RunArtifact) -> tuple[str, ...]:
@@ -460,22 +459,10 @@ def _paths_fingerprint(paths: Iterable[Path]) -> str:
 
 
 def _artifact_fingerprint(artifact: RunArtifact) -> str:
-    parts: list[tuple[str, int, int]] = []
-    artifacts = artifact.manifest.get("artifacts")
-    for entries in artifacts.values() if isinstance(artifacts, Mapping) else ():
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, str):
-                continue
-            path = artifact.run_dir / entry
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            parts.append((entry, stat.st_size, stat.st_mtime_ns))
-    payload = json.dumps(sorted(parts), separators=(",", ":")).encode()
-    return hashlib.blake2b(payload, digest_size=12).hexdigest()
+    """Fingerprint the event files the queries read (live-resolved; see _STREAM_FILES)."""
+    return _paths_fingerprint(
+        sorted(path for stream in _STREAM_FILES for path in _stream_files(artifact, stream))
+    )
 
 
 # One shared, bounded memo for the heavy artifact queries. The key includes the

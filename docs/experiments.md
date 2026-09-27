@@ -41,7 +41,7 @@ uv run silisocs-study --study experiments/studies/misinformation_cta_demo summar
 | `plan` | Expand the study into concrete runs, print the plan (plus the preflight summary), and compose every unique condition config. Executes nothing, but **exits 1 if any condition fails to compose** — see [Plan-time config check](#plan-time-config-check) |
 | `generate-bash` | Write a bash script of the plan to the **required** `--output` path, so the same runs can be executed outside the runner (`run` itself also records its plan as `generated/run_study.sh`) |
 | `run` | Execute runs, run evaluators, write reproducibility artifacts, and rebuild the organized tree. **Exits 1 if any run OR any evaluator failed** — see [Exit status](#exit-status-and-evaluator-reporting) |
-| `organize` | Rebuild only `generated/organized/` from an existing `repro_lock.json` (idempotent; safe after editing `study.yaml`) |
+| `organize` | Rebuild only `generated/organized/` from the run records in `repro_lock.jsonl` (idempotent; safe after editing `study.yaml`) |
 | `summary-append` | Append a dated finding to the study's summary log and `SUMMARY.md` |
 | `submitit` / `slurm-array` | Dispatch the same filtered plan to a cluster (see [Cluster dispatch](#cluster-dispatch)) |
 
@@ -70,6 +70,13 @@ When `run` executes, the pipeline is:
 
 `run` builds both the raw and organized outputs; `organize` rebuilds just the
 organized view later.
+
+Every `run` invocation appends its records to the append-only
+`generated/repro_lock.jsonl`, then rebuilds `repro_lock.json`, `study_index.json`,
+`study_enriched.yaml`, and `organized/` from **every** run's latest record in that
+log (under a lock on `generated/`). So a filtered `run` (`--only-condition c2`),
+or parallel Slurm/submitit tasks, add to the study instead of replacing it.
+`plan.json` and `run_study.sh` always describe the whole unfiltered plan.
 
 ### Selection filters
 
@@ -171,6 +178,22 @@ Keys that already exist in the base config (`num_steps`, `sim.llm.name`,
 …) need no prefix. When in doubt, run `plan` — the config check reports it
 before you spend anything.
 
+How override maps become Hydra tokens:
+
+- Layers merge `run_defaults` → hypothesis → condition, matched by config path
+  (so a condition's `++sim.x` replaces a default `sim.x`), and are emitted in
+  that order, most specific last — Hydra keeps the last value of a path.
+- Values keep their YAML type: a string such as `"true"`, `"123"`, `"café"`, or
+  `"a, b"` reaches the run as that exact string (it is quoted in Hydra's
+  grammar), and dict keys must be plain identifiers Hydra would not retype.
+- `seed`, `run_name`, `output_dir`, and `experiment_name` are set by the
+  planner from the run matrix; overriding them (with or without `+`/`++`) is an
+  error — use `seeds`/`seed`, `run_name_template`, or `output_root_override`.
+- A plain (undotted) `run_defaults` key the planner does not know is an error
+  (a dotted key is an inline override), and so are two runs sharing a run id or
+  output directory (duplicate seeds, or an `output_root_override` missing a
+  varying placeholder).
+
 ### Exit status and evaluator reporting
 
 At the end of `run` the runner prints:
@@ -252,11 +275,16 @@ stderr, because it splits the study's artifacts across two directories.
 
 After every successful run the runner writes a `RUN_COMPLETE.json` marker into
 the run directory containing `run_id`, `finished_at`, `effective_config_sha256`,
-and `return_code`. On the next `run` invocation, any run whose planned output
-directory already contains this marker is skipped instead of re-executed: it is
-recorded with `status: skipped_complete` (counted as a success in the summary),
-the existing `effective_config.yaml` is re-hashed into the repro lock, and any
-prior evaluator outputs under `generated/eval/` are re-linked. The runner prints
+`return_code`, and each evaluator's outcome (`evaluations: {id: status}`). On
+the next `run` invocation, any run whose planned output directory already
+contains this marker is skipped instead of re-executed: it is recorded with
+`status: skipped_complete` (counted as a success in the summary), the existing
+`effective_config.yaml` is re-hashed into the repro lock, and prior evaluator
+outputs under `generated/eval/` are re-linked. An evaluator whose output is
+missing, or that the marker records as failed, is **re-run** against the
+existing run directory, so a fixed evaluator never needs `--force` (which
+re-runs the simulation). An evaluator counts as successful only when it exits 0
+**and** writes its output file. The runner prints
 `Skipped N already-complete runs (use --force to re-run)` at the end.
 
 ```sh
@@ -269,8 +297,18 @@ uv run silisocs-study --study experiments/studies/my_study run --force
 
 Resume applies only to runs with a deterministic planned output directory (the
 default `experiments/studies/{study_id}/runs/...` layout or an explicit
-`output_root_override`). Failed or timed-out runs never write a marker, so they
-re-run automatically.
+`output_root_override`), resolved against the run's `working_directory` exactly
+as the runner resolves it. Failed or timed-out runs never write a marker, so
+they re-run automatically. A timed-out or interrupted run is killed together
+with every process it spawned.
+
+The runtime refuses a fresh start into a non-empty output directory, and resumes
+one that holds a checkpoint. So before launching a pending run whose planned
+directory is non-empty, `run` checks it: with a checkpoint (and no `--force`) it
+is left for the runtime to auto-resume; without one — the run died before its
+first checkpoint — or under `--force`, it is **renamed** to
+`<dir>.stale-<timestamp>` (never deleted) and the run starts fresh. The run's
+repro record notes the new location as `set_aside_dir`.
 
 ### Cost/scale preflight
 
@@ -552,7 +590,18 @@ uv run silisocs-study \
 ```
 
 SiliSocS treats those hooks as user-owned shell commands; it does not ship
-model-specific vLLM or cluster defaults.
+model-specific vLLM or cluster defaults. The setup command is a **prelude**: it
+runs in the same `bash -l` shell as the server command, and again in the same
+shell as the study command, so what it sets up (`module load`, an activated
+venv) applies to both — a setup run in a shell of its own would lose it. The
+server leads its own process group, which is killed as a whole when the job
+ends, so nothing it spawned is orphaned; a server that exits before its ready
+URL answers fails the job.
+
+Each submitted group runs `silisocs-study run --yes` with the group's filters
+**added to** the submission's own `--only-*` filters, so a group never runs rows
+the submission excluded (e.g. `--array-mode hypothesis --only-condition c1`
+submits only `c1` runs).
 
 ### Generic Slurm templates
 
@@ -579,8 +628,15 @@ Both templates support the same optional hook environment variables:
 
 `slurm-array` accepts the same study filters as local execution, plus
 `--runner-python` and the same hook options (`--setup-command`,
-`--server-command`, `--server-ready-url`, `--server-timeout-seconds`), which it
-exports to the generic template.
+`--server-command`, `--server-ready-url`, `--server-timeout-seconds`). It writes
+those values to a shell-quoted `logs/study_<study_id>_<mode>_<timestamp>_<pid>.env`
+file next to the plan JSON and submits with
+`--export=ALL,SILISOCS_STUDY_ENV=<that file>`: `sbatch --export` splits its list
+on commas (so a `--only-seed 1,2` filter or a hook command could not travel in
+it), and `ALL` keeps your submitting shell's environment — `PATH`, API keys — in
+the job. The template sources the file, applies the setup prelude as above, and
+runs each task's `run` with `--yes` (a batch task has no TTY for the preflight
+prompt).
 
 ### Array modes
 

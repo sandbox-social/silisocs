@@ -39,8 +39,15 @@ def validate_resolve_tool_calling(
     tool_calling_mode: str,
     resolve_built_in: str,
     resolve_path: str,
+    resolve_class_path: str = "",
 ) -> None:
-    """Assert tool-calling mode and resolver selection stay aligned (single source)."""
+    """Assert tool-calling mode and resolver selection stay aligned (single source).
+
+    A custom resolve (``class_path``, which wins over ``built_in``) owns how it
+    handles tool calls, so it is not checked.
+    """
+    if str(resolve_class_path or "").strip():
+        return
     mode_uses_tool_calling = str(tool_calling_mode).strip().lower() not in {"", "none"}
     resolve_uses_tool_calling = str(resolve_built_in).strip() == "tool_calling"
     if mode_uses_tool_calling != resolve_uses_tool_calling:
@@ -122,6 +129,11 @@ def _gm_has_tool_calling_override(cfg: DictConfig, prefix: str) -> bool:
     return bool(str(alias).strip())
 
 
+def _custom_resolve(cfg: DictConfig, prefix: str) -> bool:
+    """True if the GM at ``prefix`` selects a custom resolve via ``class_path``."""
+    return bool(str(OmegaConf.select(cfg, f"{prefix}.components.resolve.class_path") or "").strip())
+
+
 def _resolve_slot_built_ins(cfg: DictConfig) -> dict[str, str]:
     """Return resolve-slot built-ins governed by the global tool_calling mode.
 
@@ -134,12 +146,12 @@ def _resolve_slot_built_ins(cfg: DictConfig) -> dict[str, str]:
         slots: dict[str, str] = {}
         for idx, _gm in enumerate(gms):
             prefix = f"env.gm_orchestration.gms.{idx}"
-            if _gm_has_tool_calling_override(cfg, prefix):
+            if _gm_has_tool_calling_override(cfg, prefix) or _custom_resolve(cfg, prefix):
                 continue
             path = f"{prefix}.components.resolve.built_in"
             slots[path] = str(OmegaConf.select(cfg, path) or "parsed_action").strip()
         return slots
-    if _gm_has_tool_calling_override(cfg, "env.gm"):
+    if _gm_has_tool_calling_override(cfg, "env.gm") or _custom_resolve(cfg, "env.gm"):
         return {}
     return {
         "env.gm.components.resolve.built_in": str(

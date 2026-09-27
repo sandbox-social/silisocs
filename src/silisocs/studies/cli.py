@@ -14,12 +14,12 @@ is a thin adapter: it resolves paths from the parsed namespace, calls
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import random
 import shlex
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ from silisocs.studies.execute import (
     write_study_index,
 )
 from silisocs.studies.plan import (
+    FILTER_KEYS,
     PLAN_PREVIEW_ROWS,
     build_submitit_job_commands,
     count_array_tasks,
@@ -52,13 +53,17 @@ from silisocs.studies.plan import (
     validate_condition_configs,
 )
 from silisocs.studies.study_artifacts import (
+    load_lock_records,
     organize_study_outputs,
     resolve_study_definition_path,
+    study_artifacts_lock,
     write_json,
     write_yaml,
 )
 from silisocs.studies.study_types import (
     SCHEMA_VERSION,
+    EvalSpec,
+    RunSpec,
     StudyConfigError,
     ensure_mapping,
     now_iso,
@@ -66,6 +71,35 @@ from silisocs.studies.study_types import (
 )
 
 PREFLIGHT_CONFIRM_RUN_COUNT = 50
+
+
+@dataclass(frozen=True)
+class _LoadedStudy:
+    """One verb's view of a study: the full expanded plan and its filtered subset."""
+
+    path: Path
+    repo_root: Path
+    data: dict[str, Any]
+    study: dict[str, Any]
+    eval_specs: tuple[EvalSpec, ...]
+    all_specs: list[RunSpec]
+    specs: list[RunSpec]
+
+
+def _selection_filters(args: argparse.Namespace) -> dict[str, str | None]:
+    return {key: getattr(args, key, None) for key in FILTER_KEYS}
+
+
+def _load_study(args: argparse.Namespace) -> _LoadedStudy:
+    """Load, expand, and filter the study named by ``--study`` / ``--repo-root``."""
+    path = resolve_study_definition_path(Path(args.study).resolve())
+    data = load_yaml(path)
+    all_specs, eval_specs, study = expand_runs(path, data)
+    filters = _selection_filters(args)
+    specs = filter_run_specs(all_specs, **filters)
+    return _LoadedStudy(
+        path, Path(args.repo_root).resolve(), data, study, eval_specs, all_specs, specs
+    )
 
 
 def _confirm_run_count(run_count: int, assume_yes: bool) -> bool:
@@ -174,22 +208,12 @@ def _report_config_failures(failures: list[dict[str, str]], checked: int) -> Non
 
 def cmd_plan(args: argparse.Namespace) -> int:
     """Validate and expand a study file into a deterministic run plan."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
-    study_data = load_yaml(study_path)
-    run_specs, eval_specs, study = expand_runs(study_path, study_data)
-    run_specs = filter_run_specs(
-        run_specs,
-        args.only_hypothesis,
-        args.only_condition,
-        args.only_sub_experiment,
-        args.only_seed,
-        getattr(args, "only_run_id", None),
-    )
+    loaded = _load_study(args)
+    run_specs = loaded.specs
 
-    print(f"Study: {study['name']}")
+    print(f"Study: {loaded.study['name']}")
     print(f"Schema version: {SCHEMA_VERSION}")
-    print(f"Global evaluators: {len(eval_specs)}")
+    print(f"Global evaluators: {len(loaded.eval_specs)}")
     print(f"Total expanded runs: {len(run_specs)}")
     for line in preflight_summary(run_specs):
         print(line)
@@ -216,34 +240,21 @@ def cmd_plan(args: argparse.Namespace) -> int:
     # A plan that "looks fine" while every run dies at Hydra composition is the
     # exact failure this catches.
     checkable = unique_condition_configs(run_specs)
-    failures = validate_condition_configs(run_specs, repo_root)
+    failures = validate_condition_configs(run_specs, loaded.repo_root)
     _report_config_failures(failures, len(checkable))
     return 1 if failures else 0
 
 
 def cmd_generate_bash(args: argparse.Namespace) -> int:
     """Render all runnable study commands into a portable bash script."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
-    study_data = load_yaml(study_path)
-    run_specs, _, study = expand_runs(study_path, study_data)
-    run_specs = filter_run_specs(
-        run_specs,
-        args.only_hypothesis,
-        args.only_condition,
-        args.only_sub_experiment,
-        args.only_seed,
-        getattr(args, "only_run_id", None),
-    )
-
+    loaded = _load_study(args)
     out = Path(args.output).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    content = render_bash_script(run_specs, repo_root)
-    out.write_text(content, encoding="utf-8")
+    out.write_text(render_bash_script(loaded.specs, loaded.repo_root), encoding="utf-8")
     os.chmod(out, 0o755)
 
-    print(f"Generated bash script for study '{study['name']}': {out}")
-    print(f"Commands: {sum(1 for s in run_specs if s.execution_mode == 'run')}")
+    print(f"Generated bash script for study '{loaded.study['name']}': {out}")
+    print(f"Commands: {sum(1 for s in loaded.specs if s.execution_mode == 'run')}")
     return 0
 
 
@@ -267,44 +278,53 @@ def _count_evaluator_outcomes(records: list[dict[str, Any]]) -> tuple[int, int]:
     return attempted, failed
 
 
+def _record_study(
+    loaded: _LoadedStudy, generated_dir: Path, provenance: dict[str, Any]
+) -> tuple[list[dict[str, Any]], Path]:
+    """Rebuild the study-wide lock/index/organized artifacts from every run's latest record.
+
+    Records come from the append-only ``repro_lock.jsonl`` (all invocations), not
+    just this one, so a filtered or parallel ``run`` never erases other runs; the
+    artifact lock serializes concurrent rebuilds.
+    """
+    with study_artifacts_lock(generated_dir):
+        records = load_lock_records(generated_dir)
+        write_json(
+            generated_dir / "repro_lock.json",
+            {"schema_version": SCHEMA_VERSION, "environment": provenance, "records": records},
+        )
+        write_study_index(generated_dir / "study_index.json", loaded.data, records)
+        write_yaml(
+            generated_dir / "study_enriched.yaml", enrich_study_with_results(loaded.data, records)
+        )
+        organized_dir = organize_study_outputs(loaded.repo_root, loaded.data, records)
+    return records, organized_dir
+
+
 def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
     """Execute the expanded study plan and write reproducibility artifacts."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
+    loaded = _load_study(args)
+    run_specs = loaded.specs
+    repo_root = loaded.repo_root
 
-    study_data = load_yaml(study_path)
-    run_specs, eval_specs, study = expand_runs(study_path, study_data)
-    run_specs = filter_run_specs(
-        run_specs,
-        args.only_hypothesis,
-        args.only_condition,
-        args.only_sub_experiment,
-        args.only_seed,
-        getattr(args, "only_run_id", None),
-    )
-
-    generated_dir = study_generated_dir(repo_root, study)
+    generated_dir = study_generated_dir(repo_root, loaded.study)
     generated_dir.mkdir(parents=True, exist_ok=True)
-
     lock_jsonl = generated_dir / "repro_lock.jsonl"
-    lock_json = generated_dir / "repro_lock.json"
-    study_index = generated_dir / "study_index.json"
-    enriched_yaml = generated_dir / "study_enriched.yaml"
 
+    # The whole plan, not this invocation's filter: every invocation (including
+    # parallel array tasks) writes identical content, so these stay study-wide.
     bash_out = generated_dir / "run_study.sh"
-    bash_out.write_text(render_bash_script(run_specs, repo_root), encoding="utf-8")
+    bash_out.write_text(render_bash_script(loaded.all_specs, repo_root), encoding="utf-8")
     os.chmod(bash_out, 0o755)
-
-    # Every run records what it was about to launch, not only --dry-run.
     plan_json = generated_dir / "plan.json"
-    write_json(plan_json, {"schema_version": SCHEMA_VERSION, "plan": plan_rows(run_specs)})
+    write_json(plan_json, {"schema_version": SCHEMA_VERSION, "plan": plan_rows(loaded.all_specs)})
 
     max_concurrent = int(args.max_concurrent)
     timeout_seconds = int(args.timeout_seconds) if args.timeout_seconds > 0 else None
     gpu_ids = resolve_gpu_ids_for_run()
 
-    pending_specs, skipped_records = partition_completed_runs(
-        run_specs, repo_root, generated_dir, force=bool(args.force)
+    pending_specs, complete_runs = partition_completed_runs(
+        run_specs, repo_root, force=bool(args.force)
     )
 
     gpu_bindings: dict[str, str] = {}
@@ -315,17 +335,17 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
             gpu_bindings[spec.run_id] = gpu_ids[idx % len(gpu_ids)]
 
     provenance = _environment_provenance(repo_root)
-    print(f"Study: {study['name']}")
+    print(f"Study: {loaded.study['name']}")
     print(f"Schema version: {SCHEMA_VERSION}")
     print(f"Git commit: {provenance.get('git_commit') or 'unknown'}")
     if provenance.get("git_dirty"):
         print("⚠ Working tree has uncommitted changes; repro lock records git_dirty=true")
     print(f"Expanded runs: {len(run_specs)}")
-    if skipped_records:
-        print(f"Already complete (will skip): {len(skipped_records)}")
+    if complete_runs:
+        print(f"Already complete (will skip): {len(complete_runs)}")
     for line in preflight_summary(pending_specs):
         print(line)
-    print(f"Global evaluators: {[e.eval_id for e in eval_specs]}")
+    print(f"Global evaluators: {[e.eval_id for e in loaded.eval_specs]}")
     print(f"Max concurrency: {max_concurrent}")
     if gpu_bindings:
         print(
@@ -348,26 +368,16 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
 
     records = execute_pending_runs(
         pending_specs,
-        skipped_records,
+        complete_runs,
         repo_root,
         generated_dir,
         timeout_seconds,
         max_concurrent,
         gpu_bindings,
         lock_jsonl,
+        force=bool(args.force),
     )
-
-    records.sort(key=lambda r: str(r.get("run_id", "")))
-    write_json(
-        lock_json,
-        {
-            "schema_version": SCHEMA_VERSION,
-            "environment": provenance,
-            "records": records,
-        },
-    )
-    write_study_index(study_index, study_data, records)
-    write_yaml(enriched_yaml, enrich_study_with_results(study_data, records))
+    _, organized_dir = _record_study(loaded, generated_dir, provenance)
 
     success = sum(
         1 for r in records if r.get("status") in {"success", "reused", "skipped_complete"}
@@ -387,18 +397,11 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
             f"see {generated_dir / 'eval'} (per-evaluator .log next to each output)",
             file=sys.stderr,
         )
-    print(f"Skipped {len(skipped_records)} already-complete runs (use --force to re-run)")
+    print(f"Skipped {len(complete_runs)} already-complete runs (use --force to re-run)")
     print(f"Repro lock JSONL: {lock_jsonl}")
-    print(f"Repro lock JSON: {lock_json}")
-    print(f"Study index JSON: {study_index}")
-    print(f"Enriched study YAML: {enriched_yaml}")
-
-    organized_dir = organize_study_outputs(
-        repo_root,
-        study_data,
-        records,
-        dry_run=args.dry_run,
-    )
+    print(f"Repro lock JSON: {generated_dir / 'repro_lock.json'}")
+    print(f"Study index JSON: {generated_dir / 'study_index.json'}")
+    print(f"Enriched study YAML: {generated_dir / 'study_enriched.yaml'}")
     print(f"Organized study tree: {organized_dir}")
 
     return 1 if (failed or evals_failed) else 0
@@ -411,49 +414,43 @@ def cmd_organize(args: argparse.Namespace) -> int:
 
     study_data = load_yaml(study_path)
     generated_dir = study_generated_dir(repo_root, ensure_mapping("study", study_data.get("study")))
-    lock_json = generated_dir / "repro_lock.json"
-
-    if not lock_json.is_file():
-        raise StudyConfigError(f"Missing repro_lock.json: {lock_json}")
-
-    with lock_json.open("r", encoding="utf-8") as f:
-        payload = json.load(f)
-
-    records = payload.get("records", [])
-    if not isinstance(records, list):
-        raise StudyConfigError(f"Invalid repro_lock.json records payload: {lock_json}")
-
-    organized_dir = organize_study_outputs(
-        repo_root,
-        study_data,
-        records,
-        dry_run=args.dry_run,
-        clean=not args.keep_existing,
-    )
+    with study_artifacts_lock(generated_dir):
+        records = load_lock_records(generated_dir)
+        if not records:
+            raise StudyConfigError(f"No run records (repro_lock.jsonl/.json) in {generated_dir}")
+        organized_dir = organize_study_outputs(
+            repo_root,
+            study_data,
+            records,
+            dry_run=args.dry_run,
+            clean=not args.keep_existing,
+        )
     print(f"Organized study tree: {organized_dir}")
     return 0
 
 
+def _write_array_env(path: Path, values: dict[str, str]) -> None:
+    """Write the array task's environment as a sourceable, shell-quoted file.
+
+    ``sbatch --export`` splits its list on commas with no escaping, so values
+    (comma-separated id filters, hook commands) travel in this file instead.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(f"export {key}={shlex.quote(value)}\n" for key, value in values.items()),
+        encoding="utf-8",
+    )
+
+
 def cmd_slurm_array(args: argparse.Namespace) -> int:
     """Generate (and optionally submit) a Slurm sbatch command from filtered study runs."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
     base_script = Path(args.base_script).resolve()
-
     if not base_script.is_file():
         raise StudyConfigError(f"Base script not found: {base_script}")
 
-    study_data = load_yaml(study_path)
-    run_specs, _, _ = expand_runs(study_path, study_data)
-    run_specs = filter_run_specs(
-        run_specs,
-        args.only_hypothesis,
-        args.only_condition,
-        args.only_sub_experiment,
-        args.only_seed,
-        getattr(args, "only_run_id", None),
-    )
-
+    loaded = _load_study(args)
+    run_specs = loaded.specs
+    repo_root = loaded.repo_root
     if not run_specs:
         print("No runs matched filters; nothing to submit.")
         return 0
@@ -462,36 +459,40 @@ def cmd_slurm_array(args: argparse.Namespace) -> int:
     total_tasks = count_array_tasks(run_specs, array_mode)
     array_spec = f"0-{total_tasks - 1}"
 
-    study_rel = os.path.relpath(study_path, repo_root)
-    plan_json = (
-        repo_root / "logs" / f"study_plan_{Path(study_rel).stem}_{array_mode}_{now_iso()}.json"
-    )
-    plan_json.parent.mkdir(parents=True, exist_ok=True)
+    stem = f"study_{resolve_study_id(loaded.study)}_{array_mode}_{now_iso()}_{os.getpid()}"
+    plan_json = repo_root / "logs" / f"{stem}.json"
     write_json(plan_json, {"schema_version": SCHEMA_VERSION, "plan": plan_rows(run_specs)})
 
-    export_parts = {
-        "REPO_ROOT": str(repo_root),
-        "STUDY_FILE": study_rel,
-        "PLAN_JSON": str(plan_json),
-        "ARRAY_MODE": array_mode,
-        "HYPOTHESIS_IDS": csv_compact(args.only_hypothesis),
-        "CONDITION_IDS": csv_compact(args.only_condition),
-        "SUB_EXPERIMENT_IDS": csv_compact(args.only_sub_experiment),
-        "SEED_IDS": csv_compact(args.only_seed),
-        "RUN_IDS": csv_compact(args.only_run_id),
-        "MAX_CONCURRENT": str(int(args.max_concurrent)),
-        "RUNNER_PYTHON": str(args.runner_python),
-        "SILISOCS_HPC_SETUP_COMMAND": str(args.setup_command or ""),
-        "SILISOCS_HPC_SERVER_COMMAND": str(args.server_command or ""),
-        "SILISOCS_HPC_SERVER_READY_URL": str(args.server_ready_url or ""),
-        "SILISOCS_HPC_SERVER_TIMEOUT_SECONDS": str(int(args.server_timeout_seconds)),
-    }
-    export_arg = ",".join(f"{k}={v}" for k, v in export_parts.items())
+    env_file = repo_root / "logs" / f"{stem}.env"
+    if "," in str(env_file):
+        raise StudyConfigError(f"sbatch --export cannot carry a path containing ',': {env_file}")
+    filters = _selection_filters(args)
+    _write_array_env(
+        env_file,
+        {
+            "REPO_ROOT": str(repo_root),
+            "STUDY_FILE": os.path.relpath(loaded.path, repo_root),
+            "PLAN_JSON": str(plan_json),
+            "ARRAY_MODE": array_mode,
+            "HYPOTHESIS_IDS": csv_compact(filters["only_hypothesis"]),
+            "CONDITION_IDS": csv_compact(filters["only_condition"]),
+            "SUB_EXPERIMENT_IDS": csv_compact(filters["only_sub_experiment"]),
+            "SEED_IDS": csv_compact(filters["only_seed"]),
+            "RUN_IDS": csv_compact(filters["only_run_id"]),
+            "MAX_CONCURRENT": str(int(args.max_concurrent)),
+            "RUNNER_PYTHON": str(args.runner_python),
+            "SILISOCS_HPC_SETUP_COMMAND": str(args.setup_command or ""),
+            "SILISOCS_HPC_SERVER_COMMAND": str(args.server_command or ""),
+            "SILISOCS_HPC_SERVER_READY_URL": str(args.server_ready_url or ""),
+            "SILISOCS_HPC_SERVER_TIMEOUT_SECONDS": str(int(args.server_timeout_seconds)),
+        },
+    )
 
+    # ALL keeps the submitting shell's environment (PATH, API keys) in the job.
     sbatch_cmd = [
         "sbatch",
         f"--array={array_spec}",
-        f"--export={export_arg}",
+        f"--export=ALL,SILISOCS_STUDY_ENV={env_file}",
         str(base_script),
     ]
 
@@ -500,8 +501,10 @@ def cmd_slurm_array(args: argparse.Namespace) -> int:
     print(f"Array tasks: {total_tasks}")
     print(f"Array spec: {array_spec}")
     print(f"Plan JSON: {plan_json}")
+    print(f"Array environment ({env_file}):")
+    print(env_file.read_text(encoding="utf-8"), end="")
     print("Prepared sbatch command:")
-    print(" ".join(shlex.quote(part) for part in sbatch_cmd))
+    print(shlex.join(sbatch_cmd))
 
     if not args.submit:
         print("Dry mode: add --submit to dispatch the job.")
@@ -549,37 +552,27 @@ def _submitit_parameters(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_submitit(args: argparse.Namespace) -> int:
     """Submit study run groups with Submitit while preserving study-runner semantics."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
-    study_data = load_yaml(study_path)
-    run_specs, _, study = expand_runs(study_path, study_data)
-    run_specs = filter_run_specs(
-        run_specs,
-        args.only_hypothesis,
-        args.only_condition,
-        args.only_sub_experiment,
-        args.only_seed,
-        args.only_run_id,
-    )
+    loaded = _load_study(args)
+    run_specs = loaded.specs
     if not run_specs:
         print("No runs matched filters; nothing to submit.")
         return 0
 
     array_mode = str(args.array_mode).strip().lower()
-    groups = submitit_group_filters(run_specs, array_mode)
     commands = build_submitit_job_commands(
-        study_path=study_path,
-        repo_root=repo_root,
-        groups=groups,
+        study_path=loaded.path,
+        repo_root=loaded.repo_root,
+        groups=submitit_group_filters(run_specs, array_mode),
         max_concurrent=int(args.max_concurrent),
         timeout_seconds=int(args.timeout_seconds),
+        base_filters=_selection_filters(args),
     )
 
-    print(f"Study: {study['name']}")
+    print(f"Study: {loaded.study['name']}")
     print(f"Matched expanded runs: {len(run_specs)}")
     print(f"Submitit groups ({array_mode}): {len(commands)}")
     for command in commands[: min(len(commands), PLAN_PREVIEW_ROWS)]:
-        print(" ".join(shlex.quote(part) for part in command))
+        print(shlex.join(command))
     if len(commands) > PLAN_PREVIEW_ROWS:
         print(f"... and {len(commands) - PLAN_PREVIEW_ROWS} more")
     if args.dry_run:
@@ -602,7 +595,7 @@ def cmd_submitit(args: argparse.Namespace) -> int:
         executor.submit(
             run_command_with_optional_hooks,
             command,
-            str(repo_root),
+            str(loaded.repo_root),
             args.setup_command,
             args.server_command,
             args.server_ready_url,
@@ -614,6 +607,54 @@ def cmd_submitit(args: argparse.Namespace) -> int:
     for job in jobs:
         print(f"- {job.job_id}")
     return 0
+
+
+def _add_filter_args(parser: argparse.ArgumentParser) -> None:
+    """The ``--only-*`` selection filters every run-selecting verb accepts."""
+    helps = {
+        "only_hypothesis": "hypothesis IDs",
+        "only_condition": "condition IDs",
+        "only_sub_experiment": "sub_experiment labels",
+        "only_seed": "seed values",
+        "only_run_id": "expanded run IDs",
+    }
+    for key in FILTER_KEYS:
+        parser.add_argument(
+            f"--{key.replace('_', '-')}",
+            default=None,
+            help=f"Optional comma-separated {helps[key]} to include",
+        )
+
+
+def _add_hook_args(parser: argparse.ArgumentParser, unit: str) -> None:
+    parser.add_argument(
+        "--setup-command",
+        default=None,
+        help=(
+            f"Optional user-owned shell prelude for each {unit}, run in the same shell "
+            "as the server and study commands so its environment applies to them"
+        ),
+    )
+    parser.add_argument(
+        "--server-command",
+        default=None,
+        help=f"Optional user-owned long-running server command started for each {unit}",
+    )
+    parser.add_argument(
+        "--server-ready-url",
+        default=None,
+        help=f"Optional URL polled before running each {unit}",
+    )
+    parser.add_argument("--server-timeout-seconds", type=int, default=600)
+
+
+def _add_array_mode_arg(parser: argparse.ArgumentParser, label: str) -> None:
+    parser.add_argument(
+        "--array-mode",
+        choices=["case", "seed", "hypothesis", "run"],
+        default="case",
+        help=f"{label}: case(default), seed, hypothesis, or run",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -634,31 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser("plan", help="Validate and expand study into concrete runs")
     p_plan.add_argument("--output", help="Optional output JSON path for expanded plan")
-    p_plan.add_argument(
-        "--only-hypothesis",
-        default=None,
-        help="Optional comma-separated hypothesis IDs to include",
-    )
-    p_plan.add_argument(
-        "--only-condition",
-        default=None,
-        help="Optional comma-separated condition IDs to include",
-    )
-    p_plan.add_argument(
-        "--only-sub-experiment",
-        default=None,
-        help="Optional comma-separated sub_experiment labels to include",
-    )
-    p_plan.add_argument(
-        "--only-seed",
-        default=None,
-        help="Optional comma-separated seed values to include",
-    )
-    p_plan.add_argument(
-        "--only-run-id",
-        default=None,
-        help="Optional comma-separated expanded run IDs to include",
-    )
+    _add_filter_args(p_plan)
     p_plan.add_argument(
         "--skip-config-check",
         action="store_true",
@@ -671,31 +688,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bash = sub.add_parser("generate-bash", help="Generate runnable bash script")
     p_bash.add_argument("--output", required=True, help="Output path for generated bash script")
-    p_bash.add_argument(
-        "--only-hypothesis",
-        default=None,
-        help="Optional comma-separated hypothesis IDs to include",
-    )
-    p_bash.add_argument(
-        "--only-condition",
-        default=None,
-        help="Optional comma-separated condition IDs to include",
-    )
-    p_bash.add_argument(
-        "--only-sub-experiment",
-        default=None,
-        help="Optional comma-separated sub_experiment labels to include",
-    )
-    p_bash.add_argument(
-        "--only-seed",
-        default=None,
-        help="Optional comma-separated seed values to include",
-    )
-    p_bash.add_argument(
-        "--only-run-id",
-        default=None,
-        help="Optional comma-separated expanded run IDs to include",
-    )
+    _add_filter_args(p_bash)
     p_bash.set_defaults(func=cmd_generate_bash)
 
     p_run = sub.add_parser("run", help="Execute study with optional eval hooks")
@@ -724,31 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"{PREFLIGHT_CONFIRM_RUN_COUNT} runs would launch"
         ),
     )
-    p_run.add_argument(
-        "--only-hypothesis",
-        default=None,
-        help="Optional comma-separated hypothesis IDs to include",
-    )
-    p_run.add_argument(
-        "--only-condition",
-        default=None,
-        help="Optional comma-separated condition IDs to include",
-    )
-    p_run.add_argument(
-        "--only-sub-experiment",
-        default=None,
-        help="Optional comma-separated sub_experiment labels to include",
-    )
-    p_run.add_argument(
-        "--only-seed",
-        default=None,
-        help="Optional comma-separated seed values to include",
-    )
-    p_run.add_argument(
-        "--only-run-id",
-        default=None,
-        help="Optional comma-separated expanded run IDs to include",
-    )
+    _add_filter_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
     p_org = sub.add_parser("organize", help="Rebuild organized study artifacts")
@@ -773,12 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Base Slurm script path (required)",
     )
-    p_slurm.add_argument(
-        "--array-mode",
-        choices=["case", "seed", "hypothesis", "run"],
-        default="case",
-        help="Array granularity: case(default), seed, hypothesis, or run",
-    )
+    _add_array_mode_arg(p_slurm, "Array granularity")
     p_slurm.add_argument(
         "--max-concurrent",
         type=int,
@@ -790,64 +754,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=sys.executable,
         help="Python executable used by the generic array template",
     )
-    p_slurm.add_argument(
-        "--only-hypothesis",
-        default=None,
-        help="Optional comma-separated hypothesis IDs to include",
-    )
-    p_slurm.add_argument(
-        "--only-condition",
-        default=None,
-        help="Optional comma-separated condition IDs to include",
-    )
-    p_slurm.add_argument(
-        "--only-sub-experiment",
-        default=None,
-        help="Optional comma-separated sub_experiment labels to include",
-    )
-    p_slurm.add_argument(
-        "--only-seed",
-        default=None,
-        help="Optional comma-separated seed values to include",
-    )
-    p_slurm.add_argument(
-        "--only-run-id",
-        default=None,
-        help="Optional comma-separated expanded run IDs to include",
-    )
+    _add_filter_args(p_slurm)
     p_slurm.add_argument(
         "--submit",
         action="store_true",
         help="Submit to Slurm via sbatch. Otherwise prints command only.",
     )
-    p_slurm.add_argument(
-        "--setup-command",
-        default=None,
-        help="Optional user-owned shell command run before each array task",
-    )
-    p_slurm.add_argument(
-        "--server-command",
-        default=None,
-        help="Optional user-owned long-running server command started before each array task",
-    )
-    p_slurm.add_argument(
-        "--server-ready-url",
-        default=None,
-        help="Optional URL polled before running each array task",
-    )
-    p_slurm.add_argument("--server-timeout-seconds", type=int, default=600)
+    _add_hook_args(p_slurm, "array task")
     p_slurm.set_defaults(func=cmd_slurm_array)
 
     p_submitit = sub.add_parser(
         "submitit",
         help="Submit study run groups with optional hpc dependencies",
     )
-    p_submitit.add_argument(
-        "--array-mode",
-        choices=["case", "seed", "hypothesis", "run"],
-        default="case",
-        help="Submission granularity: case(default), seed, hypothesis, or run",
-    )
+    _add_array_mode_arg(p_submitit, "Submission granularity")
     p_submitit.add_argument(
         "--folder",
         default="logs/submitit",
@@ -876,27 +796,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_submitit.add_argument("--account", default=None)
     p_submitit.add_argument("--constraint", default=None)
     p_submitit.add_argument("--slurm-comment", default=None)
-    p_submitit.add_argument(
-        "--setup-command",
-        default=None,
-        help="Optional user-owned shell command run before each submitted group",
-    )
-    p_submitit.add_argument(
-        "--server-command",
-        default=None,
-        help="Optional user-owned long-running server command started for each submitted group",
-    )
-    p_submitit.add_argument(
-        "--server-ready-url",
-        default=None,
-        help="Optional URL polled before running the submitted group",
-    )
-    p_submitit.add_argument("--server-timeout-seconds", type=int, default=600)
-    p_submitit.add_argument("--only-hypothesis", default=None)
-    p_submitit.add_argument("--only-condition", default=None)
-    p_submitit.add_argument("--only-sub-experiment", default=None)
-    p_submitit.add_argument("--only-seed", default=None)
-    p_submitit.add_argument("--only-run-id", default=None)
+    _add_hook_args(p_submitit, "submitted group")
+    _add_filter_args(p_submitit)
     p_submitit.add_argument(
         "--dry-run",
         action="store_true",

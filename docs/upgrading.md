@@ -47,8 +47,7 @@ bumps are listed in the release notes below when they happen.
 - **Studio replaces the Streamlit and Dash apps (BREAKING).** `silisocs.dashboard`
   and `silisocs.evaluations.analysis.dashboard` are gone, along with the
   `dashboard` and `viz` extras. Install `silisocs[studio]` and run
-  `silisocs-studio` (localhost by default; binding wider requires
-  `STUDIO_AUTH_TOKEN`). Studio covers what the two apps did — scenario browsing,
+  `silisocs-studio`. Studio covers what the two apps did — scenario browsing,
   launch, run inspection, analysis — plus study drill-down, live run control, and
   the platform viewers, which previously needed the separate `viz` extra. See
   [Studio](studio.md). `silisocs-report` renders a run's analysis panels to a
@@ -118,14 +117,6 @@ bumps are listed in the release notes below when they happen.
               active_to_inactive: 0.3
   ```
 
-- **`flow_order: []` means "no serial prefix" (BREAKING, and silent).** An empty
-  list used to be indistinguishable from an absent key, so it collapsed back to
-  the default prefix (`["fixed_pre", "default"]`) and quietly reinstated the
-  barrier the scenario had deliberately removed. An explicit `[]` is now
-  preserved: every flow runs as an independent pipeline with no serial prefix. An
-  absent `flow_order` still gets the default. A non-list value (a bare string, a
-  number) now raises at build time instead of being coerced. If a scenario of
-  yours set `flow_order: []` and relied on the default, spell the two flows out.
 - **Unmatched activity rates fail the run (BREAKING for misconfigured runs).**
   Under `activity_probability` / `activity_markov`, every agent must match an
   `activity_transition_rates` entry (by agent name or sim role) declaring
@@ -135,60 +126,6 @@ bumps are listed in the release notes below when they happen.
   `active_probability` for one global rate (`activity_probability` only), or use
   `sim.engine.participation.built_in: all`. Runs whose rates already covered their
   roles — including every bundled scenario — are unaffected.
-
-### Config keys
-
-- **Checkpoint schema v7.** Checkpoints persist the game master's backend config,
-  which now carries `output_dir` (formerly `output_rootname`), so the schema
-  version was bumped: a pre-rename (v6) checkpoint refuses to restore with a
-  version error instead of silently rebuilding its backend against an empty
-  output directory. Per the compatibility policy above, re-run rather than
-  migrate.
-- **`silisocs.studies.run_study` is now an entry-point shim.** The study runner
-  lives in `silisocs.studies.plan` (pure planning), `silisocs.studies.execute`,
-  and `silisocs.studies.cli`. The shim keeps `silisocs-study`,
-  `python -m silisocs.studies.run_study`, and the public names (`RunSpec`,
-  `EvalSpec`, `StudyConfigError`, `RUN_COMPLETE_MARKER`, ...) importable; code
-  importing private `_helpers` from `run_study` must import them from their new
-  module.
-
-- **`silisocs.runtime.execution.concurrency` moved to
-  `silisocs.runtime.concurrency` (BREAKING for direct importers).** The module is
-  a runtime-kernel helper (`run_tasks`, `EventLoopThread`) that layers above
-  `runtime.execution` already used, so it moved down to the kernel where the
-  import-linter contract can hold it. The old path was removed rather than
-  aliased; update the import.
-- **`output_rootname` was renamed to `output_dir` (BREAKING).** The key never named
-  a *root* under which run directories were created — it named the run's output
-  directory itself, and the runtime stamps the resolved path straight back onto it.
-  The new spelling matches the programmatic API it has always mirrored
-  (`run_simulation(cfg, output_dir=...)`) and the `output_dir=` line the runner
-  prints. Rename the key in every scenario's `conf/world/*.yaml` (it is one of the
-  universal run params a scenario world file must re-declare) and in any override
-  you pass — `output_rootname=./run` becomes `output_dir=./run`, and Studio /
-  `silisocs-study` emit `++output_dir=...`. A composed config still carrying
-  `output_rootname` fails validation with a message naming both spellings; it is
-  never silently aliased. The study plan/run records follow the key: their
-  `planned_output_rootname` field is now `planned_output_dir`. Recorded run
-  artifacts under `outputs/` and
-  `experiments/studies/*/generated/` keep the old key in their
-  `effective_config.yaml` — they are historical records of what those runs were
-  configured with, and nothing reads the key back out of them.
-- **`activity_transition_rates` entry shape is validated at config time.** The
-  canonical (and only) entry shape is unchanged — a mapping naming both rates,
-  `{inactive_to_active: <p>, active_to_inactive: <p>}` — but a positional pair
-  (`user: [0.8, 0.1]`), a scalar, an out-of-range probability, or an entry
-  declaring neither rate now fails during config validation instead of at the
-  first step. Also note which rate each policy actually reads: under
-  `activity_probability`, `inactive_to_active` *is* the per-step probability that
-  an agent acts and `active_to_inactive` is inert (see
-  [Configuration](configuration.md#social-setup-and-participation)); under
-  `activity_markov` both rates drive the chain. No config change is required for
-  rates that were already well-formed, including every bundled scenario's.
-- **The stale `env.gm.components.next_acting.params.activity_transition_rates`
-  cross-reference check was removed.** Activity rates moved to
-  `sim.engine.participation.params` in this release, so the check validated a
-  location nothing reads and could never fire.
 
 ### Backends and run artifacts
 
@@ -212,32 +149,6 @@ bumps are listed in the release notes below when they happen.
   logic as a module-level function, or set `provides_checkpoint_state = True` and
   self-restore from `get_state`/`set_state`. A restore that a stateless mapper
   cannot express is a custom `sim.checkpoint.restore.class_path` strategy.
-- **Unexpected backend failures are counted and re-raised (BREAKING for flaky
-  backends).** The shipped social backends wrapped their custom-mode action
-  dispatchers in `except Exception` and returned `Error performing <action>: ...`
-  as an ordinary observation, so a database failure was indistinguishable from a
-  rejected like — and `backend_action_errors` stayed at zero while nothing
-  landed. Those handlers now catch only `ValueError`, the platform's language for
-  a legitimate rejection (unknown user, missing post id). Anything else
-  increments `backend_action_errors` and re-raises into the engine's per-turn
-  isolation: the turn is lost and counted (`agent_turn_failures`), the step
-  continues. A run against a backend that raises unexpectedly therefore reports
-  degraded health where it used to report clean health, and records no action
-  where it used to record a failure message. A custom backend that raised a
-  non-`ValueError` for an expected rejection should raise `ValueError` instead.
-- **`@app_action` rejects unannotated parameters (BREAKING for custom
-  backends).** An action parameter with no type annotation used to fall back to
-  `Any`, which degraded to a bare string in the generated tool schema and to an
-  unparseable argument in generic mode. It now raises a `TypeError` at
-  class-definition time — i.e. at import, naming the method and the parameters —
-  so annotate every parameter of every `@app_action` method (`*args`/`**kwargs`
-  and `self` are exempt).
-- **A recommender that fails to initialize raises (BREAKING for incomplete
-  installs).** `init_recsys` failures were swallowed, so a missing optional
-  embedding dependency or an unsupported algorithm silently ran the whole
-  scenario with no recommender — the one thing it had configured. A configured
-  recsys type that cannot be initialized now raises. Install the extra, or drop
-  the recsys type from the config, to keep the run going.
 - **The `current_user` actor-argument alias is gone.** `agent_name` is the only
   runtime-injected actor parameter, and the anti-impersonation guard now covers
   exactly that name. A backend action that declared `current_user` never received
@@ -250,21 +161,6 @@ bumps are listed in the release notes below when they happen.
   answer or a raised routing call under `on_invalid: random|first`) increments the
   new `routing_fallbacks` [run-health counter](usage.md#run-health), alongside
   `harness_tool_failures`, which now also reaches run health and the manifest.
-- **Three more health counters, and a narrowed one.** `recsys_update_failures`
-  counts scheduled recommendation refreshes that failed (the run continues on the
-  previous rows, which is why this one is counted rather than raised — unlike an
-  *initial* `init_recsys` failure, above); `exposure_log_failures` counts
-  exposure rows that could not be written to `exposure_events.jsonl`, where a
-  bare `pass` used to hide the loss; and `action_argument_coercion_failures`
-  counts action arguments that did not match their declared parameter type and
-  were passed through as raw strings, which used to be folded into
-  `action_parse_failures` — so that counter now means only "the action was
-  dropped", and a run's `action_parse_failures` may read lower than on 0.3.0 for
-  the same behavior. All are ordinary
-  [run-health counters](usage.md#run-health): they appear in the run-end degraded
-  warning, `run_manifest.json`'s `health` block, and `RunArtifact.health`, so a
-  run that hits one now ends with a degraded-health warning it did not print
-  before.
 - **`effective_config.yaml` is redacted.** Both copies are written with every
   non-empty `api_key` masked as `**redacted**`, so a run directory is shareable
   even when a key was set in config rather than the environment. Nothing reads
@@ -272,8 +168,8 @@ bumps are listed in the release notes below when they happen.
 
 ### Only if you tracked `main` between releases
 
-Each item below was introduced and changed *within* the 0.4.0 development
-cycle. None ever appeared in a release, so nothing on 0.3.0 can hit them.
+Both knobs below were introduced and changed *within* the 0.4.0 development
+cycle. Neither ever appeared in a release, so nothing on 0.3.0 can hit them.
 
 - **`sim.engine.step.params.chain_execution` was removed.** The multi-GM flow-chain
   traversal mode is selected by `sim.engine.step.built_in` — `multi_gm`
@@ -281,12 +177,6 @@ cycle. None ever appeared in a release, so nothing on 0.3.0 can hit them.
   `multi_gm_staged` (column-major with a per-stage barrier). A config that still
   sets `chain_execution` raises a `ValueError` with a migration hint. Map the old
   value to the matching `built_in`.
-- **View `layout: tabs` is rejected.** The analysis view schema accepted
-  `grid`, `rows`, and `tabs`, but no tabbed renderer was ever written, so a view
-  asking for `tabs` was silently rendered as a grid. `parse_view` now raises
-  `View layout 'tabs' is not implemented; use grid or rows`. Change the view
-  document to `layout: grid` for the layout it was actually getting. See
-  [Analysis panels](analysis_panels.md).
 - **Branch routers are now plain callables.**
   A custom `{branch: {router: {class_path: ...}}}` router is no longer a `Router`
   subclass. The `Router` ABC, `RouteContext`, `RouterGMView`, and the
@@ -340,3 +230,250 @@ config keeps its behavior.
 - **Generated config reference.** [config_reference.md](config_reference.md) lists
   the default value of every packaged config key and is verified against the YAML
   by a test.
+
+## 0.4.0 to 0.5.0 (unreleased)
+
+### Engine and scheduling
+
+- **`flow_order: []` means "no serial prefix" (BREAKING, and silent).** An empty
+  list used to be indistinguishable from an absent key, so it collapsed back to
+  the default prefix (`["fixed_pre", "default"]`) and quietly reinstated the
+  barrier the scenario had deliberately removed. An explicit `[]` is now
+  preserved: every flow runs as an independent pipeline with no serial prefix. An
+  absent `flow_order` still gets the default. A non-list value (a bare string, a
+  number) now raises at build time instead of being coerced. If a scenario of
+  yours set `flow_order: []` and relied on the default, spell the two flows out.
+
+### Config keys
+
+- **Checkpoint schema v7.** Checkpoints persist the game master's backend config,
+  which now carries `output_dir` (formerly `output_rootname`), so the schema
+  version was bumped: a pre-rename (v6) checkpoint refuses to restore with a
+  version error instead of silently rebuilding its backend against an empty
+  output directory. Per the compatibility policy above, re-run rather than
+  migrate.
+- **`silisocs.studies.run_study` is now an entry-point shim.** The study runner
+  lives in `silisocs.studies.plan` (pure planning), `silisocs.studies.execute`,
+  and `silisocs.studies.cli`. The shim keeps `silisocs-study`,
+  `python -m silisocs.studies.run_study`, and the public names (`RunSpec`,
+  `EvalSpec`, `StudyConfigError`, `RUN_COMPLETE_MARKER`, ...) importable; code
+  importing private `_helpers` from `run_study` must import them from their new
+  module.
+- **`silisocs.runtime.execution.concurrency` moved to
+  `silisocs.runtime.concurrency` (BREAKING for direct importers).** The module is
+  a runtime-kernel helper (`run_tasks`, `EventLoopThread`) that layers above
+  `runtime.execution` already used, so it moved down to the kernel where the
+  import-linter contract can hold it. The old path was removed rather than
+  aliased; update the import.
+- **`output_rootname` was renamed to `output_dir` (BREAKING).** The key never named
+  a *root* under which run directories were created — it named the run's output
+  directory itself, and the runtime stamps the resolved path straight back onto it.
+  The new spelling matches the programmatic API it has always mirrored
+  (`run_simulation(cfg, output_dir=...)`) and the `output_dir=` line the runner
+  prints. Rename the key in every scenario's `conf/world/*.yaml` (it is one of the
+  universal run params a scenario world file must re-declare) and in any override
+  you pass — `output_rootname=./run` becomes `output_dir=./run`, and Studio /
+  `silisocs-study` emit `++output_dir=...`. A composed config still carrying
+  `output_rootname` fails validation with a message naming both spellings; it is
+  never silently aliased. The study plan/run records follow the key: their
+  `planned_output_rootname` field is now `planned_output_dir`. Recorded run
+  artifacts under `outputs/` and
+  `experiments/studies/*/generated/` keep the old key in their
+  `effective_config.yaml` — they are historical records of what those runs were
+  configured with, and nothing reads the key back out of them.
+- **An unknown persona data `source` is a config error.** A bare `source` name
+  that is not a built-in used to be treated as a JSON file path; it now fails
+  validation. Use `local_json` with a `path`, or a dotted path to your own loader
+  (see [Building Agents](building_agents.md#data-sources)).
+- **`activity_transition_rates` entry shape is validated at config time.** The
+  canonical (and only) entry shape is unchanged — a mapping naming both rates,
+  `{inactive_to_active: <p>, active_to_inactive: <p>}` — but a positional pair
+  (`user: [0.8, 0.1]`), a scalar, an out-of-range probability, or an entry
+  declaring neither rate now fails during config validation instead of at the
+  first step. Also note which rate each policy actually reads: under
+  `activity_probability`, `inactive_to_active` *is* the per-step probability that
+  an agent acts and `active_to_inactive` is inert (see
+  [Configuration](configuration.md#social-setup-and-participation)); under
+  `activity_markov` both rates drive the chain. No config change is required for
+  rates that were already well-formed, including every bundled scenario's.
+- **The stale `env.gm.components.next_acting.params.activity_transition_rates`
+  cross-reference check was removed.** Activity rates moved to
+  `sim.engine.participation.params` in 0.4.0, so the check validated a
+  location nothing reads and could never fire.
+
+### Backends and run artifacts
+
+- **Unexpected backend failures are counted and re-raised (BREAKING for flaky
+  backends).** The shipped social backends wrapped their custom-mode action
+  dispatchers in `except Exception` and returned `Error performing <action>: ...`
+  as an ordinary observation, so a database failure was indistinguishable from a
+  rejected like — and `backend_action_errors` stayed at zero while nothing
+  landed. Those handlers now catch only `ValueError`, the platform's language for
+  a legitimate rejection (unknown user, missing post id). Anything else
+  increments `backend_action_errors` and re-raises into the engine's per-turn
+  isolation: the turn is lost and counted (`agent_turn_failures`), the step
+  continues. A run against a backend that raises unexpectedly therefore reports
+  degraded health where it used to report clean health, and records no action
+  where it used to record a failure message. A custom backend that raised a
+  non-`ValueError` for an expected rejection should raise `ValueError` instead.
+- **`@app_action` rejects unannotated parameters (BREAKING for custom
+  backends).** An action parameter with no type annotation used to fall back to
+  `Any`, which degraded to a bare string in the generated tool schema and to an
+  unparseable argument in generic mode. It now raises a `TypeError` at
+  class-definition time — i.e. at import, naming the method and the parameters —
+  so annotate every parameter of every `@app_action` method (`*args`/`**kwargs`
+  and `self` are exempt).
+- **A recommender that fails to initialize raises (BREAKING for incomplete
+  installs).** `init_recsys` failures were swallowed, so a missing optional
+  embedding dependency or an unsupported algorithm silently ran the whole
+  scenario with no recommender — the one thing it had configured. A configured
+  recsys type that cannot be initialized now raises. Install the extra, or drop
+  the recsys type from the config, to keep the run going.
+
+### Packaging
+
+- **The `aws` extra was removed.** Nothing in silisocs imports `boto3`; install it
+  yourself if your own code needs it. `silisocs[all]` now means every extra.
+
+### Health and telemetry
+
+- **Three more health counters, and a narrowed one.** `recsys_update_failures`
+  counts scheduled recommendation refreshes that failed (the run continues on the
+  previous rows, which is why this one is counted rather than raised — unlike an
+  *initial* `init_recsys` failure, above); `exposure_log_failures` counts
+  exposure rows that could not be written to `exposure_events.jsonl`, where a
+  bare `pass` used to hide the loss; and `action_argument_coercion_failures`
+  counts action arguments that did not match their declared parameter type and
+  were passed through as raw strings, which used to be folded into
+  `action_parse_failures` — so that counter now means only "the action was
+  dropped", and a run's `action_parse_failures` may read lower than on 0.4.0 for
+  the same behavior. All are ordinary
+  [run-health counters](usage.md#run-health): they appear in the run-end degraded
+  warning, `run_manifest.json`'s `health` block, and `RunArtifact.health`, so a
+  run that hits one now ends with a degraded-health warning it did not print
+  before.
+
+### Runs, checkpoints, and providers
+
+- **Checkpoint schema v8.** Checkpoints now store the Python RNG state as plain
+  JSON (`runtime_metadata.rng_state`) instead of a pickled `rng_state_b64`, because
+  unpickling a shared checkpoint can run arbitrary code. New runs write v8. v7
+  checkpoints still resume, but their pickled RNG state is never unpickled: the
+  Python RNG restore is skipped with a warning, so `random`-module draws after the
+  resume will not match the original run. Seed-derived policies (participation,
+  branch routers, interventions) are unaffected. Checkpoints older than v7 are
+  refused as before.
+- **Output directories (BREAKING).** A fresh run now refuses an `output_dir` that
+  already holds a run (`effective_config.yaml`, checkpoints, or action events)
+  instead of appending to its logs and database; use a new directory or delete the
+  old run. Setting `sim.checkpoint.auto_resume=false` no longer starts fresh inside
+  a used directory. Auto-resume refuses a config that changed since the
+  checkpoints were written, except for `num_steps`, `output_dir` and
+  `sim.checkpoint.*`; continue deliberately with `sim.checkpoint.source_run`. An
+  in-place resume trims event logs back to the checkpoint step. See
+  [Configuration → Fresh start vs resume](configuration.md).
+- **Providers.** `provider: openai` now honours `sim.llm.api_base`.
+  `openai_compatible` and keyless presets no longer fall back to `OPENAI_API_KEY`;
+  set `sim.llm.api_key` if your endpoint needs a key. Permanent API errors (bad
+  key, unknown model, bad request) now fail immediately instead of being retried;
+  only connection errors, timeouts, 408/409/429 and 5xx are retried.
+- **Run status.** Ctrl-C and SIGTERM record `status: interrupted` in
+  `run_manifest.json` (they used to record `success`).
+- **Secrets.** API keys are masked in the Hydra `configs/` snapshot and in
+  checkpoint params as well as in `effective_config.yaml`.
+- **Stricter config.** Unknown keys under `sim.checkpoint` (and `.save` /
+  `.restore`) fail validation; `auto_resume` must be a boolean; `source_step`
+  without `source_run` raises; an agent and a game master may no longer share a
+  name; `sim.engine.params` is passed strictly to a custom engine and rejected for
+  the built-in one; `flow_turn_policies` under the `base`/`sequential` step modes
+  (which never read it) raises; intervention agent names must exist in the roster.
+
+### Engine and agents
+
+- **`fixed_order` is stateless.** Step `s` acts `sequence[s % n]` among the
+  candidates, so per-flow and multi-GM selection no longer skip agents. Its old
+  cursor in a checkpoint is ignored.
+- **Turns.** An empty or `SKIP` output ends the turn under `fixed_count` and
+  `open_ended` (it used to be re-prompted up to the limit). A `next_acting` that
+  selects the same agent twice in one batch raises.
+- **Component state.** Restoring a component that saved state but only inherits
+  the no-op `set_state()` raises; override both `get_state` and `set_state`.
+- **Persona params.** Standard persona fields the builder offers (`bio`,
+  `username`, `shared_memories`, ...) reach a class only if its constructor
+  declares them; every other key must be accepted, so a typo in `params` fails at
+  build. The shipped agents no longer swallow unknown keys via `**extra_params`.
+- **`shared_memories` are class-scoped** (they used to leak into every class), and
+  seeded memories appear once in a native agent's prompt.
+- **Data files.** A misspelled memory-file name raises instead of becoming literal
+  memory text; `max_records: 0` means zero rows for every source; a seed-post file
+  matching none of the run's agents raises.
+- **Custom `MemoryPolicy`** must implement `set_state` (it is abstract now).
+- **FixedAgent** no longer silently rewrites a plan action the backend doesn't
+  offer into a different action; the plan action is emitted as written.
+- **OpenClaw harness agents** raise at construction: the live gateway transport is
+  not implemented yet. Hermes and the fake harness are unaffected.
+
+### Backend behavior
+
+- **Rejecting an action.** A backend action that raises `ValueError` (or
+  `ActionError`) is an uncommitted rejection whose message goes to the agent, and
+  is no longer counted in `backend_action_errors`. Omitted optional arguments get
+  the method's own default instead of `None`.
+- **Social backends.** Recommendations keep the recommender's rank order and drop
+  muted/blocked authors; two agents whose names map to the same username raise at
+  setup (they used to share an account); Reddit's hot score now favours newer
+  posts; unfollow/leave/join no-ops are no longer logged as commits; SQL `LIMIT`s
+  are clamped to 1–100.
+- **Reference backends.** `resource_market` produces only declared resources in
+  whole quantities; `messaging` delivers a message to others at the next round;
+  `virtual_space` events are visible only in their room; `public_goods` accepts
+  whole tokens and rejects contributions after `num_rounds`.
+- **Mastodon.** Credentials are written to `MASTODON_CREDENTIALS_DIR` (default
+  `~/.config/silisocs/mastodon`, mode 0600), never to the working directory or the
+  log; media attachments require an explicit `media_dir`; the `loguru` dependency
+  was dropped from the `mastodon` extra.
+
+### Studies
+
+- **Stricter plans.** Unknown `run_defaults` keys (including the never-honoured
+  `max_concurrent`, `timeout_seconds`, `scenarios`) raise; overrides of
+  planner-owned keys (`seed`, `output_dir`, `run_name`, `experiment_name`, with or
+  without `+`/`++`) raise; duplicate run ids or output directories raise.
+- **Summaries.** A metric a run did not report counts as zero where the evaluator
+  declares its vocabulary, and every stat carries `n_missing`; same-named metrics
+  from two evaluators are namespaced `<eval_id>/<name>` instead of averaged.
+- **Retries.** A failed run directory without a checkpoint is moved aside to
+  `<dir>.stale-<timestamp>` before the retry; an evaluator counts as successful
+  only if it exits 0 and writes its output.
+- **Choice probes** match whole option names, longest first.
+
+### Studio
+
+- **Every request needs the token (BREAKING).** Studio no longer trusts
+  localhost: reads and writes alike need the token `silisocs-studio` prints in
+  its tokenized URL (`…/?token=…`), or the `STUDIO_AUTH_TOKEN` you set. Open the
+  printed URL in the browser; scripts send `Authorization: Bearer <token>`.
+  Requests must also use an allowed `Host` (add names with `--allow-host`) and
+  carry no foreign `Origin`. See [Studio → Access control](studio.md#access-control).
+
+### Analysis
+
+- **View `layout: tabs` is rejected.** The analysis view schema accepted
+  `grid`, `rows`, and `tabs`, but no tabbed renderer was ever written, so a view
+  asking for `tabs` was silently rendered as a grid. `parse_view` now raises
+  `View layout 'tabs' is not implemented; use grid or rows`. Change the view
+  document to `layout: grid` for the layout it was actually getting. See
+  [Analysis panels](analysis_panels.md).
+
+### New, opt-in, no migration required
+
+- **Plugins.** A top-level `plugins:` list imports your modules before validation,
+  so registries such as `register_llm_provider` are reachable from YAML. See
+  [Configuration](configuration.md#plugins).
+- **Programmatic runs.** `from silisocs import compose_config, run_simulation` runs
+  a simulation from Python without the CLI. See [Usage](usage.md).
+- **Checkpoint branching.** `sim.checkpoint.source_step` continues a new run from
+  any saved step of a prior run, exactly or reseeded; Studio exposes it on the run
+  page. See [Configuration](configuration.md#independent-branches).
+- **Per-agent and per-flow action prompts.** The default `action_prompt` component
+  accepts `agent_prompt_templates` and `flow_prompt_templates`.

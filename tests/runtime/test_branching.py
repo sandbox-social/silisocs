@@ -7,9 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 
 from silisocs.runtime.checkpointing import list_checkpoint_steps, resolve_checkpoint_source
+from silisocs.runtime.checkpointing.save import ShardedCheckpointSaveStrategy
 from silisocs.runtime.execution.branching import (
+    apply_branch_seed,
+    branch_lineage,
     plan_checkpoint_branch,
     validate_runtime_branch_compatibility,
 )
@@ -56,6 +60,7 @@ def _checkpoint(
             ]
         },
     }
+    (root / "effective_config.yaml").write_text("num_steps: 10\n", encoding="utf-8")
     path = directory / f"step_{step}_checkpoint.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -95,6 +100,11 @@ def test_branch_plan_accepts_config_and_reserves_launcher_fields(tmp_path: Path)
         plan_checkpoint_branch(tmp_path, overrides=("output_dir=/tmp/other",))
     with pytest.raises(ValueError, match="managed by the branch launcher"):
         plan_checkpoint_branch(tmp_path, overrides=("seed=10",))
+    for ancestor in ("sim.checkpoint={source_run:/etc}", "sim.engine={control:{}}", "sim={}"):
+        with pytest.raises(ValueError, match="managed by the branch launcher"):
+            plan_checkpoint_branch(tmp_path, overrides=(ancestor,))
+    with pytest.raises(ValueError, match="Invalid num_steps override"):
+        plan_checkpoint_branch(tmp_path, overrides=("num_steps=[",))
     with pytest.raises(ValueError, match="greater than checkpoint step 3"):
         plan_checkpoint_branch(tmp_path, overrides=("num_steps=3",))
 
@@ -111,6 +121,48 @@ def test_branch_plan_defers_component_compatibility_to_constructed_runtime(tmp_p
         overrides=("env.gm.components.observe.params.limit=10",),
     )
     assert plan.overrides == ("env.gm.components.observe.params.limit=10",)
+
+
+def test_branch_plan_requires_a_step_after_the_checkpoint(tmp_path: Path) -> None:
+    _checkpoint(tmp_path, 10)
+    with pytest.raises(ValueError, match="at least one step"):
+        plan_checkpoint_branch(tmp_path)
+    assert plan_checkpoint_branch(tmp_path, overrides=("num_steps=11",)).checkpoint_step == 10
+
+
+def test_branch_plan_reads_sharded_checkpoints(tmp_path: Path) -> None:
+    monolithic = json.loads(_checkpoint(tmp_path / "flat", 3).read_text(encoding="utf-8"))
+    sharded = tmp_path / "sharded"
+    ShardedCheckpointSaveStrategy(objects_per_shard=1).save(
+        monolithic, step=3, checkpoint_path=str(sharded / "checkpoints")
+    )
+    (sharded / "effective_config.yaml").write_text("num_steps: 10\n", encoding="utf-8")
+    assert plan_checkpoint_branch(sharded).checkpoint_step == 3
+
+
+def test_branch_plan_rejects_legacy_checkpoints_without_branch_metadata(tmp_path: Path) -> None:
+    path = _checkpoint(tmp_path, 2)
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["runtime_metadata"]["game_masters"][0]["supports_checkpoint_branching"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="not supported by game master"):
+        plan_checkpoint_branch(tmp_path)
+
+
+def test_branch_lineage_requires_complete_metadata() -> None:
+    def cfg(**branch):
+        base = {"id": None, "mode": None, "continuation_seed": None, "override_keys": []}
+        return OmegaConf.create(
+            {"seed": 1, "sim": {"checkpoint": {"source_run": "/p", "branch": base | branch}}}
+        )
+
+    assert branch_lineage(cfg()) is None
+    with pytest.raises(ValueError, match=r"requires branch\.id"):
+        apply_branch_seed(cfg(mode="resample", continuation_seed=5))
+    resampled = cfg(id="b", mode="resample", continuation_seed=5)
+    assert apply_branch_seed(resampled) == 5
+    assert resampled.seed == 5
+    assert apply_branch_seed(cfg(id="b", mode="exact")) is None
 
 
 def test_resampled_branch_requires_and_records_seed(tmp_path: Path) -> None:
@@ -136,7 +188,7 @@ class _OtherStateful(_Stateful):
 
 
 class _Backend:
-    pass
+    db_path = ""
 
 
 class _OtherBackend:
@@ -171,9 +223,11 @@ def _runtime(component, *, backend_type: str = "custom", backend=None):
 def test_runtime_branch_guard_accepts_only_stateless_component_replacements(tmp_path: Path) -> None:
     path = _checkpoint(tmp_path, 1)
     checkpoint = json.loads(path.read_text(encoding="utf-8"))
-    validate_runtime_branch_compatibility(_runtime(_Stateless()), checkpoint)
+    validate_runtime_branch_compatibility(_runtime(_Stateless()), checkpoint, output_dir=tmp_path)
     with pytest.raises(ValueError, match="with a stateful component"):
-        validate_runtime_branch_compatibility(_runtime(_Stateful()), checkpoint)
+        validate_runtime_branch_compatibility(
+            _runtime(_Stateful()), checkpoint, output_dir=tmp_path
+        )
 
 
 def test_runtime_branch_guard_allows_same_stateful_class_but_rejects_identity_changes(
@@ -187,17 +241,19 @@ def test_runtime_branch_guard_allows_same_stateful_class_but_rejects_identity_ch
         component_type=_class_id(component),
     )
     checkpoint = json.loads(path.read_text(encoding="utf-8"))
-    validate_runtime_branch_compatibility(_runtime(component), checkpoint)
+    validate_runtime_branch_compatibility(_runtime(component), checkpoint, output_dir=tmp_path)
 
     with pytest.raises(ValueError, match="replaces stateful component"):
-        validate_runtime_branch_compatibility(_runtime(_OtherStateful()), checkpoint)
-    with pytest.raises(ValueError, match="backend identity"):
         validate_runtime_branch_compatibility(
-            _runtime(component, backend_type="different"), checkpoint
+            _runtime(_OtherStateful()), checkpoint, output_dir=tmp_path
         )
     with pytest.raises(ValueError, match="backend identity"):
         validate_runtime_branch_compatibility(
-            _runtime(component, backend=_OtherBackend()), checkpoint
+            _runtime(component, backend_type="different"), checkpoint, output_dir=tmp_path
+        )
+    with pytest.raises(ValueError, match="backend identity"):
+        validate_runtime_branch_compatibility(
+            _runtime(component, backend=_OtherBackend()), checkpoint, output_dir=tmp_path
         )
 
 
@@ -213,9 +269,32 @@ def test_runtime_branch_guard_rejects_roster_and_routing_changes(tmp_path: Path)
         params={},
     )
     with pytest.raises(ValueError, match="roster"):
-        validate_runtime_branch_compatibility(roster_runtime, checkpoint)
+        validate_runtime_branch_compatibility(roster_runtime, checkpoint, output_dir=tmp_path)
 
     routing_runtime = _runtime(_Stateless())
     routing_runtime.game_masters_by_sequence()[0].agent_flow_tags = {"Alice": "research"}
     with pytest.raises(ValueError, match="flow ownership"):
-        validate_runtime_branch_compatibility(routing_runtime, checkpoint)
+        validate_runtime_branch_compatibility(routing_runtime, checkpoint, output_dir=tmp_path)
+
+
+def test_runtime_branch_guard_enforces_capability_and_output_isolation(tmp_path: Path) -> None:
+    unsupported = json.loads(
+        _checkpoint(tmp_path / "unsupported", 1, branchable=False).read_text(encoding="utf-8")
+    )
+    with pytest.raises(ValueError, match="not supported by game master"):
+        validate_runtime_branch_compatibility(
+            _runtime(_Stateless()), unsupported, output_dir=tmp_path
+        )
+
+    checkpoint = json.loads(_checkpoint(tmp_path / "parent", 1).read_text(encoding="utf-8"))
+    child = tmp_path / "child"
+    backend = _Backend()
+    backend.db_path = str(child / "world.db")
+    validate_runtime_branch_compatibility(
+        _runtime(_Stateless(), backend=backend), checkpoint, output_dir=child
+    )
+    backend.db_path = str(tmp_path / "shared.db")
+    with pytest.raises(ValueError, match="outside the branch output directory"):
+        validate_runtime_branch_compatibility(
+            _runtime(_Stateless(), backend=backend), checkpoint, output_dir=child
+        )

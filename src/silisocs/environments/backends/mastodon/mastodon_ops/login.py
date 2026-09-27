@@ -1,6 +1,10 @@
 """Provides login functionality for a Mastodon user account."""
 
 import argparse
+import os
+from pathlib import Path
+
+from mastodon import Mastodon
 
 from silisocs.environments.backends.mastodon.logging_config import logger
 from silisocs.environments.backends.mastodon.mastodon_ops.env_utils import get_env_variable
@@ -17,17 +21,22 @@ def clear_token_cache() -> None:
     _TOKEN_CACHE.clear()
 
 
-def login(username: str, save_to_file: bool = False) -> str:
+def credentials_dir() -> Path:
+    """Directory for saved user credentials (``MASTODON_CREDENTIALS_DIR``, else ~/.config).
+
+    Never the working directory, where a credential file could be committed.
     """
-    Log in to Mastodon with the given username.
+    configured = os.getenv("MASTODON_CREDENTIALS_DIR")
+    path = Path(configured) if configured else Path.home() / ".config" / "silisocs" / "mastodon"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
 
-    Args:
-        username (str): The username to log in with.
-        save_to_file (bool): Whether to save the credentials to a file. Default is False.
 
-    Returns
-    -------
-        str: The user credentials in string format.
+def login(username: str, save_to_file: bool = False) -> str:
+    """Log in as ``username`` and return an access token (cached per user).
+
+    Raises when the login fails — an action must not continue unauthenticated.
+    With ``save_to_file`` the credentials are also written to ``credentials_dir()``.
     """
     if not save_to_file:
         cached = _TOKEN_CACHE.get(username)
@@ -37,28 +46,25 @@ def login(username: str, save_to_file: bool = False) -> str:
     email_prefix = get_env_variable("EMAIL_PREFIX")
     password = get_env_variable(f"{username.upper()}_PASSWORD")
     email = f"{email_prefix}+{username}@gmail.com"
+    to_file = str(credentials_dir() / f"{username}_usercred.secret") if save_to_file else None
 
-    mastodon = get_client()
+    access_token = get_client().log_in(
+        email, password, to_file=to_file, scopes=["read", "write", "follow"]
+    )
+    if not access_token:
+        raise RuntimeError(f"Mastodon login for {username} returned no access token.")
+    if to_file:
+        os.chmod(to_file, 0o600)
+        logger.info("Logged in as %s; credentials saved to %s", username, to_file)
+    _TOKEN_CACHE[username] = access_token
+    return access_token
 
-    try:
-        access_token = mastodon.log_in(
-            email,
-            password,
-            to_file=f"{username}_usercred.secret" if save_to_file else None,
-            scopes=["read", "write", "follow"],
-        )
-        if save_to_file:
-            logger.info(
-                f"Successfully logged in as {username}. Credentials saved to {username}_usercred.secret"
-            )
-    except Exception as e:
-        logger.error(f"Login failed for {username}: {e}")
-        return ""
-    else:
-        logger.debug(f"Access token for {username}: {access_token}")
-        if access_token:
-            _TOKEN_CACHE[username] = access_token
-        return access_token
+
+def authed_client(username: str) -> Mastodon:
+    """Return a client acting as ``username`` (the shared first step of every op)."""
+    client = get_client()
+    client.access_token = login(username)
+    return client
 
 
 if __name__ == "__main__":
@@ -71,6 +77,5 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
-
-    access_token = login(args.username, save_to_file=args.save_to_file)
-    logger.info(f"User access token: {access_token}")
+    login(args.username, save_to_file=args.save_to_file)
+    logger.info("Logged in as %s.", args.username)

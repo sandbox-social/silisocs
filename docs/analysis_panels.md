@@ -311,6 +311,8 @@ pip install "silisocs[studio]"
 silisocs-studio --output-root outputs --port 8765
 ```
 
+Open the tokenized URL it prints; scripts send `Authorization: Bearer <token>`
+(see [Studio → Access control](studio.md#access-control)).
 Studio serves its OpenAPI documentation at `/api/docs`. Panels are read-only;
 launching belongs to the generic job control plane. Brand CSS custom properties
 are generated from `silisocs.design` at `/assets/tokens.css`.

@@ -285,6 +285,31 @@ def test_per_gm_validation_none_with_tool_calling_raises() -> None:
         build_game_masters(cfg)
 
 
+def test_per_gm_class_path_resolve_owns_tool_calling() -> None:
+    # A custom resolve (class_path wins over built_in) decides how it handles tool
+    # calls, so a tool-calling GM with one is not rejected by the built-in check.
+    cfg = _base_cfg()
+    backend = _backend(cfg)
+    custom = dict(_components(cfg))
+    custom["resolve"] = {
+        "class_path": "silisocs.environments.gm.components.resolve.ToolCallingResolveComponent"
+    }
+    cfg.env.gm_orchestration = {
+        "gms": [
+            {
+                "gm_name": "gm0",
+                "sequence": 0,
+                "backend": backend,
+                "components": custom,
+                "tool_calling": "single",
+            }
+        ],
+        "flow_bindings": {"flow_to_gms": {}},
+    }
+
+    assert set(_gms_by_name(cfg)) == {"gm0"}
+
+
 # ---------------------------------------------------------------------------
 # (4) Unset everywhere -> projection fallback for all GMs
 # ---------------------------------------------------------------------------

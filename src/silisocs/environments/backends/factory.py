@@ -181,10 +181,12 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
 
     init_kwargs: dict[str, Any] = {
         "action_logger": action_logger,
-        "app_description": app_description,
         "db_path": db_path,
         "perform_operations": kwargs.get("perform_operations", False),
     }
+    # An unset description keeps the backend's own default rather than blanking it.
+    if app_description:
+        init_kwargs["app_description"] = app_description
     init_kwargs.update(backend_params)
 
     return cast(

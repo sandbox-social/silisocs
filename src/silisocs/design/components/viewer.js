@@ -7,8 +7,10 @@
 
 // --- Theme bootstrap: applied before paint, kept in sync with the Studio host ---
 (function () {
-    const initial = new URLSearchParams(location.search).get('theme')
-        || localStorage.getItem('silisocs-theme') || 'light';
+    // A sandboxed (opaque-origin) iframe throws SecurityError on localStorage.
+    let stored = null;
+    try { stored = localStorage.getItem('silisocs-theme'); } catch { /* no storage */ }
+    const initial = new URLSearchParams(location.search).get('theme') || stored || 'light';
     document.documentElement.dataset.theme = initial;
     addEventListener('message', (event) => {
         if (event.data?.type === 'silisocs-theme' && ['light', 'dark'].includes(event.data.theme)) {

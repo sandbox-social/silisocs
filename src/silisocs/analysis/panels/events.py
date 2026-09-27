@@ -9,6 +9,8 @@ from typing import Any
 from silisocs.analysis.inputs import event_frame, probe_frame
 from silisocs.analysis.panel import Control, Figure, Panel, register_panel
 from silisocs.analysis.panels._shared import episode_of
+from silisocs.evaluations.normalize import normalize_binary, parse_number
+from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 
 
@@ -97,10 +99,14 @@ class ProbeDistributionPanel(Panel):
             for episode, agent, value in grouped.get(selected, [])
             if requested_step is None or episode == int(requested_step)
         ]
+        # Scored like the study evaluators: numeric probes (whose answers are
+        # logged as strings such as "7") are parsed, binary answers normalized.
+        type_map = load_probe_type_map(artifact.run_dir)
+        kinds = [probe_kind(selected, value, type_map) for _, _, value in records]
         numeric = [
-            float(value)
-            for _, _, value in records
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            number
+            for (_, _, value), kind in zip(records, kinds, strict=True)
+            if kind == "numeric" and (number := parse_number(value)) is not None
         ]
         if len(numeric) == len(records) and records:
             data = [
@@ -115,7 +121,11 @@ class ProbeDistributionPanel(Panel):
             ]
             yaxis = {"title": "Response"}
         else:
-            counts = Counter(str(value) for _, _, value in records if value is not None)
+            counts = Counter(
+                (normalize_binary(value) or "Other") if kind == "binary" else str(value)
+                for (_, _, value), kind in zip(records, kinds, strict=True)
+                if value is not None
+            )
             data = [
                 {"type": "bar", "name": selected, "x": list(counts), "y": list(counts.values())}
             ]

@@ -9,9 +9,10 @@
 
 import sys
 from pathlib import Path
+from typing import Annotated, Any
 
 import yaml
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
 from silisocs.analysis.exploration import ExplorationState, study_capability_document
@@ -25,8 +26,8 @@ from silisocs.studio.routes.lookups import (
     study_scenario_names,
     study_view_or_404,
 )
-from silisocs.studio.routes.params import panel_param_overrides, panel_params
-from silisocs.studio.routes.projections import resolve_run_links, study_composer_catalog
+from silisocs.studio.routes.params import JsonObject, panel_param_overrides, panel_params
+from silisocs.studio.routes.projections import job_json, resolve_run_links, study_composer_catalog
 from silisocs.studio.save_conflicts import NEW_DOCUMENT, SaveConflictError
 from silisocs.studio.state import studio_state
 from silisocs.studio.studies import compose_study
@@ -230,13 +231,12 @@ def api_study_notebook(request: Request, study_id: str):
 
 
 @router.post("/api/studies/{study_id}")
-async def api_save_study(request: Request, study_id: str):
+def api_save_study(request: Request, study_id: str, payload: JsonObject):
     """Write study.yaml verbatim, refusing a save built on stale bytes.
 
     ``fingerprint`` (and the optional ``baseline`` the conflict diff reads) are
     opt-in: a payload without them overwrites, as it always did.
     """
-    payload = await request.json()
     baseline = payload.get("baseline")
     try:
         return studio_state(request).studies.save(
@@ -252,10 +252,9 @@ async def api_save_study(request: Request, study_id: str):
 
 
 @router.post("/api/studies/{study_id}/compose")
-async def api_compose_study(request: Request, study_id: str):
+def api_compose_study(request: Request, study_id: str, payload: JsonObject):
     try:
         studio_state(request).studies.validate_id(study_id)
-        payload = await request.json()
         return compose_study(
             str(payload.get("yaml") or ""),
             dict(payload.get("updates") or {}),
@@ -265,11 +264,16 @@ async def api_compose_study(request: Request, study_id: str):
 
 
 @router.post("/api/studies/{study_id}/launch")
-async def api_launch_study(request: Request, study_id: str):
+def api_launch_study(
+    request: Request,
+    study_id: str,
+    payload: Annotated[dict[str, Any], Body(default_factory=dict)],
+):
     state = studio_state(request)
     study = study_or_404(state, study_id)
-    payload = await request.json()
-    concurrency = max(1, int(payload.get("max_concurrent", 1) or 1))
+    concurrency = payload.get("max_concurrent", 1)
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise HTTPException(status_code=422, detail="max_concurrent must be a positive integer")
     command = [
         sys.executable,
         "-m",
@@ -292,5 +296,6 @@ async def api_launch_study(request: Request, study_id: str):
         output_dir=study["path"],
         parent_study=study_id,
         env=project_environment(state),
+        slots=concurrency,
     )
-    return job.to_dict()
+    return job_json(state, job)

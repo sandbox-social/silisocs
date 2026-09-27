@@ -27,18 +27,16 @@ Install optional integrations only when needed:
 | `analysis` | matplotlib, pandas, plotly, scipy, seaborn, powerlaw | Notebooks and extended analysis utilities |
 | `recsys` | scikit-learn, scipy, sentence-transformers | Recommendation system backends |
 | `hf` | `datasets` | Hugging Face persona datasets |
-| `mastodon` | `mastodon.py`, loguru, pyvis | Real Mastodon server integration |
+| `mastodon` | `mastodon.py`, pyvis | Real Mastodon server integration |
 | `hpc` | submitit, hydra-submitit-launcher | Slurm/HPC study launching |
-| `aws` | `boto3` | AWS storage and services |
 | `docs` | ProperDocs, mkdocstrings, MkDocs plugins | Building the documentation site |
-| `all` | all of the above except `aws` | Full runtime and documentation feature set |
+| `all` | all of the above | Full runtime and documentation feature set |
 
 ```sh
 pip install "silisocs[studio]"              # unified visual workspace
 pip install "silisocs[analysis]"            # notebooks and analysis utilities
 pip install "silisocs[mastodon]"            # real Mastodon server integration
-pip install "silisocs[all]"                 # all non-AWS extras, including docs
-pip install "silisocs[all,aws]"             # all extras + AWS
+pip install "silisocs[all]"                 # every extra, including docs
 ```
 
 ## Run the Base Config (no repo checkout needed)

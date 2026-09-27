@@ -385,7 +385,8 @@ No capability flags, no context facade, no engine-provided ask helper.
 
 - `random` (`RandomChoiceRouter`) — weighted pick, deterministic per
   `(seed, flow, step, agent)`, so a run reproduces and replays identically.
-  `weights` maps a GM name to a relative weight (absent choices weigh 1.0).
+  `weights` maps a GM name to a relative weight (absent choices weigh 1.0; a
+  name that is not one of the branch's choices raises).
 - `agent_choice` (`AgentChoiceRouter`) — asks each agent to pick, via a CHOICE
   `ActionSpec`. Params: a `prompt` template with placeholders `{choices}` /
   `{flow}` / `{step}` / `{agent}`, and `on_invalid` = `random` (default) | `first`
@@ -408,12 +409,15 @@ custom-router authoring recipe.
 chain-driver thread, outside the turn pool — they are not governed by
 `sim.max_concurrent_actions` or `gm_concurrency_caps` (under `multi_gm_staged`
 they additionally block the stage barrier). With an LLM-backed router, budget
-one sequential model call per routed agent per branch stage; keep
+one model call per routed agent per branch stage (asked concurrently, bounded
+at 32 in flight); keep
 `agent_choice` branches to modestly-sized flows, or use the `random` router for
 large ones. Additionally, under the concurrent `multi_gm` traversal, branch
 hops resolve on chain-driver threads whose *ordering* is timing-dependent: if
 two flows branch into the same GM and that GM's `next_acting` component is
-stateful (e.g. `fixed_order`), the acting order at that GM is not replay-stable.
+stateful (a custom component that advances per call), the acting order at that
+GM is not replay-stable. The built-ins (`all_agents`, `fixed_order`) are
+stateless.
 Use `multi_gm_serial` or `multi_gm_staged` (which resolve branches in
 deterministic flow order) when exact replay matters for such a topology.
 

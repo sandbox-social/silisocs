@@ -48,6 +48,8 @@ repos:
       - id: mixed-line-ending
       - id: name-tests-test
         args: [--pytest-test-first]
+        # `_helper.py` modules are shared test helpers, not test files.
+        exclude: ^tests/(.*/)?_[a-z_]+\.py$
       - id: trailing-whitespace
         types: [python]
   - repo: local

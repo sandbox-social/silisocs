@@ -5,12 +5,14 @@
 The real ``hermes-agent`` library can't be co-installed (its ``openai==2.24.0`` pin
 conflicts with the silisocs ``openai<2.0.0`` pin), so these verify the silisocs-side
 contract with a fake ``AIAgent``: proxy-bound construction, tool routing through the
-current ToolSurface, history snapshot/restore, and the probe path. A live test against
-real Hermes is opt-in behind ``HERMES_LIVE=1`` (not run here).
+bound ToolSurface, history snapshot/restore, and the probe path. The fake calls the
+registered handler exactly as hermes-agent 0.19 does (``handler(args, session_id=...)``,
+on a tool worker thread).
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -18,7 +20,7 @@ import pytest
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent
 from silisocs.agents.harness.bridge import ToolSurface
-from silisocs.agents.harness.hermes import HermesAdapter, HermesAgent, _execute_current_surface
+from silisocs.agents.harness.hermes import HermesAdapter, HermesAgent, _silisocs_action
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 
 
@@ -28,17 +30,24 @@ class _FakeAIAgent:
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
         self.messages: list[str] = []
+        self.histories: list[list[Any]] = []
 
     def run_conversation(
         self, message: str, conversation_history: list[Any] | None = None
     ) -> dict[str, Any]:
         self.messages.append(message)
-        # Simulate the harness deciding to call one backend action via the tool.
-        tool_result = _execute_current_surface("create_tweet", {"status": "hermes post"})
+        self.histories.append(list(conversation_history or []))
+        # Hermes dispatches concurrent tool calls on its own worker threads.
+        args = {"action_name": "create_tweet", "arguments": {"status": "hermes post"}}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            tool_result = pool.submit(
+                _silisocs_action, args, session_id=self.kwargs["session_id"]
+            ).result()
         history = list(conversation_history or [])
         history.append({"role": "user", "content": message})
         history.append({"role": "assistant", "content": f"done: {tool_result[:20]}"})
         return {
+            "final_response": f"done: {tool_result[:20]}",
             "messages": history,
             "usage": {"prompt_tokens": 5, "completion_tokens": 3},
         }
@@ -81,7 +90,7 @@ def test_adapter_builds_against_proxy_and_routes_tools(twitter: Any) -> None:
     # The tool routed to the surface and landed a real backend action.
     assert len(surface.executed) == 1
     assert surface.executed[0].name == "create_tweet"
-    assert surface.executed[0].ok
+    assert surface.executed[0].ok  # the tweet committed
     assert result.final_text.startswith("done")
     assert result.usage["prompt_tokens"] == 5
 
@@ -116,12 +125,25 @@ def test_probe_runs_without_tools() -> None:
     result = adapter.run_probe(
         HarnessProbeRequest(agent_name="Alice", prompt="Pick", options=("yes", "no"))
     )
-    assert result.startswith("done")
+    # No surface is bound during a probe, so the tool call is refused.
+    assert "No active tool" in result
+
+
+def test_probe_sees_history_but_never_keeps_the_exchange(twitter: Any) -> None:
+    adapter = _adapter()
+    adapter.bind_model_proxy("http://p/v1", "t")
+    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
+    history = adapter.snapshot()["history"]
+    adapter.run_probe(HarnessProbeRequest(agent_name="Alice", prompt="How do you feel?"))
+    assert adapter._agent.histories[-1] == history  # answered from its own experience
+    assert adapter.snapshot()["history"] == history  # probe not written into memory
 
 
 def test_tool_handler_without_active_surface_is_safe() -> None:
-    # Called outside a turn (no ContextVar set) -> guarded message, no crash.
-    assert "No active tool surface" in _execute_current_surface("create_tweet", {})
+    # Called outside a turn (no surface bound for the session) -> guarded message.
+    args = {"action_name": "create_tweet", "arguments": {}}
+    assert "No active tool surface" in _silisocs_action(args, session_id="silisocs-Nobody")
 
 
 def test_hermes_agent_is_harness_agent_and_composes_persona() -> None:

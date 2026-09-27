@@ -13,7 +13,9 @@ from silisocs.environments.backends.base import SocialBackendApp
 from silisocs.environments.backends.factory import create_backend_app
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.environments.gm.components.base import (
+    HOT_SWAPPABLE_ROLES,
     ActionPromptComponent,
+    BaseComponent,
     InitializeComponent,
     NextActingComponent,
     ObservationComponent,
@@ -70,10 +72,8 @@ def _rebuild_update(gm: ComponentGameMaster, slot: Mapping[str, Any]) -> UpdateC
     return component
 
 
-# The stateless hot-swap whitelist (the ``swap_component`` intervention): role ->
-# (rebuild-from-slot factory reusing the GM's live wiring, role ABC, typed-slot
-# attribute name). ``resolve``/``action_prompt`` are excluded (coupled to per-GM
-# tool-calling compat) and ``initialize`` is meaningless mid-run.
+# How each HOT_SWAPPABLE_ROLES role is rebuilt: (rebuild-from-slot factory reusing
+# the GM's live wiring, role ABC, typed-slot attribute name).
 _HOT_SWAP_ROLES: dict[str, tuple[Any, type[Any], str]] = {
     "observe": (_rebuild_observe, ObservationComponent, "observe_component"),
     "next_acting": (_rebuild_next_acting, NextActingComponent, "next_acting"),
@@ -201,7 +201,16 @@ class ComponentGameMaster(BaseGameMaster):
         self.update_component = slots.update
         self._component_registry = registry
         self.flow_to_component_map = flow_map
+        # Harness Tool Bridges execute during act (before resolve), so each
+        # action-prompt component applies the resolve per-flow filter itself.
+        for component in self._components_for_role(role="action_prompt"):
+            bind = getattr(component, "bind_action_filter", None)
+            if callable(bind):
+                bind(self._action_allowed)
         self._initialized = False
+        # The step next_acting selects for; set by update(), which the engine runs
+        # at every step boundary before any turn selection.
+        self._step = 0
 
     @property
     def name(self) -> str:
@@ -232,10 +241,11 @@ class ComponentGameMaster(BaseGameMaster):
         swappable in v1.
         """
         role = str(role_key).strip()
-        entry = _HOT_SWAP_ROLES.get(role)
-        if entry is None:
-            raise ValueError(f"rebuild_component supports {sorted(_HOT_SWAP_ROLES)}; got {role!r}.")
-        builder, expected_base, slot_attr = entry
+        if role not in HOT_SWAPPABLE_ROLES:
+            raise ValueError(
+                f"rebuild_component supports {list(HOT_SWAPPABLE_ROLES)}; got {role!r}."
+            )
+        builder, expected_base, slot_attr = _HOT_SWAP_ROLES[role]
         # The registry key the DEFAULT flow actually routes this role through: the
         # bare role on a plain GM, or the default-flow-mapped key on a
         # MultiFlowGameMaster — so the swap reaches the agents the typed slot serves.
@@ -286,6 +296,7 @@ class ComponentGameMaster(BaseGameMaster):
         needs the population declares ``requires_full_roster = True`` and receives
         ``self.agents`` instead.
         """
+        self._step = int(step)
         for component in self._components_for_role(role="update"):
             component_agents = (
                 self.agents if getattr(component, "requires_full_roster", False) else agents
@@ -293,33 +304,34 @@ class ComponentGameMaster(BaseGameMaster):
             component.update(step=step, agents=component_agents, context=context)
 
     def acting_agents(self, candidate_agents: Sequence[Any]) -> list[str]:
-        by_name = {agent.name: agent for agent in candidate_agents}
-        component = cast(
-            NextActingComponent,
-            self._component_for_candidate_role(
-                candidate_agents=candidate_agents,
-                role="next_acting",
-            ),
-        )
+        """Names among ``candidate_agents`` that act this step, in selection order.
+
+        Candidates are grouped by the next_acting component their flow routes to
+        (a single group on a plain GM), so a batch mixing flows still honors each
+        flow's component.
+        """
+        groups: dict[str, list[str]] = {}
+        for agent in candidate_agents:
+            flow = self._flow_for_agent(agent.name)
+            key = _component_key(self.flow_to_component_map, flow=flow, role="next_acting")
+            groups.setdefault(key, []).append(agent.name)
         names: list[str] = []
-        known = set(self.agent_flow_tags)
-        for raw_name in component.acting_agent_names():
-            name = str(raw_name).strip()
-            if not name:
-                continue
-            if name not in by_name:
-                # A known agent outside this batch's candidates was excluded by
-                # scheduling (sim-level participation filter or flow subsetting) —
-                # expected, skip silently. A name the GM has never heard of is a
-                # config error worth flagging.
-                if name not in known:
+        for key, candidates in groups.items():
+            component = cast(NextActingComponent, self._component_registry[key])
+            allowed = set(candidates)
+            for raw_name in component.select_acting(candidates, step=self._step):
+                name = str(raw_name).strip()
+                if name in allowed:
+                    names.append(name)
+                elif name and name not in self.agent_flow_tags:
+                    # A known agent outside this batch was excluded by scheduling
+                    # (participation or flow subsetting) — expected. A name the GM
+                    # has never heard of is a config error worth flagging.
                     _LOGGER.warning(
                         "Ignoring unknown acting agent '%s' from game master '%s'.",
                         name,
                         self.name,
                     )
-                continue
-            names.append(name)
         return names
 
     def action_prompt(self, agent_name: str) -> ActionSpec:
@@ -347,6 +359,12 @@ class ComponentGameMaster(BaseGameMaster):
         """
         component = self._component_for_agent_role(agent_name=agent_name, role="observe")
         return bool(getattr(component, "read_only", False))
+
+    def _action_allowed(self, agent_name: str, action_name: str) -> bool:
+        """The per-flow action filter of the resolve component serving ``agent_name``."""
+        resolve = self._component_for_agent_role(agent_name=agent_name, role="resolve")
+        check = getattr(resolve, "action_allowed", None)
+        return not callable(check) or bool(check(agent_name, action_name))
 
     def resolve_action(self, agent_name: str, action: ActionOutput) -> str:
         component = cast(
@@ -419,8 +437,10 @@ class ComponentGameMaster(BaseGameMaster):
                     f"Checkpoint backend type {backend_type!r} does not match "
                     f"game master backend type {self.backend_type!r}."
                 )
+            # Compared only when present, like backend_type: checkpoints written
+            # before the class was recorded must still resume.
             backend_class = str(backend_payload.get("backend_class") or "")
-            if backend_class != _class_id(self.backend):
+            if backend_class and backend_class != _class_id(self.backend):
                 raise ValueError(
                     f"Checkpoint backend class {backend_class!r} does not match "
                     f"game master backend class {_class_id(self.backend)!r}."
@@ -453,6 +473,12 @@ class ComponentGameMaster(BaseGameMaster):
                     _class_id(component),
                 )
                 continue
+            if value and getattr(type(component), "set_state", None) is BaseComponent.set_state:
+                raise ValueError(
+                    f"Component {key!r} on game master {self.name!r} saved non-empty state, "
+                    f"but {type(component).__name__} only inherits the no-op set_state(); "
+                    "implement set_state() so a resume restores it."
+                )
             component.set_state(value)
 
     def _warn_on_scheduling_drift(self, checkpointed: Mapping[str, Any]) -> None:
@@ -563,21 +589,8 @@ class ComponentGameMaster(BaseGameMaster):
     def _flow_for_agent(self, agent_name: str) -> str:
         return str(self.agent_flow_tags.get(agent_name, "default") or "default")
 
-    def _flow_for_candidates(self, candidate_agents: Sequence[Any]) -> str:
-        flows = {
-            self._flow_for_agent(str(getattr(agent, "name", "") or ""))
-            for agent in candidate_agents
-            if str(getattr(agent, "name", "") or "").strip()
-        }
-        return next(iter(flows)) if len(flows) == 1 else "default"
-
     def _component_for_agent_role(self, *, agent_name: str, role: str) -> Any:
         flow = self._flow_for_agent(agent_name)
-        key = _component_key(self.flow_to_component_map, flow=flow, role=role)
-        return self._component_registry[key]
-
-    def _component_for_candidate_role(self, *, candidate_agents: Sequence[Any], role: str) -> Any:
-        flow = self._flow_for_candidates(candidate_agents)
         key = _component_key(self.flow_to_component_map, flow=flow, role=role)
         return self._component_registry[key]
 
@@ -679,15 +692,22 @@ class MultiFlowGameMaster(ComponentGameMaster):
                 ),
             ),
         }
-        registry: dict[str, Any] = {}
-        for role_components in built.values():
-            registry.update(role_components)
-        for component in built["update"].values():
-            _validate_update_component(component)
+        flow_map = _build_flow_to_component_map(self.agent_flow_tags, built, components)
+        # Keep only components some flow routes to: an unrouted instance would
+        # otherwise be checkpointed and could absorb set_component_params.
+        routed = {key for role_map in flow_map.values() for key in role_map.values()}
+        registry = {
+            key: component
+            for role_components in built.values()
+            for key, component in role_components.items()
+            if key in routed
+        }
+        for key, component in registry.items():
+            if key.split("__", 1)[0] == "update":
+                _validate_update_component(component)
         _validate_backend_compatibility(
             registry, backend=self.backend, backend_type=self.backend_type
         )
-        flow_map = _build_flow_to_component_map(self.agent_flow_tags, built, components)
         default = flow_map["default"]
         slots = GameMasterComponentSlots(
             cast(InitializeComponent, registry[default["initialize"]]),
@@ -769,11 +789,10 @@ def _create_backend(backend_config: Mapping[str, Any], *, gm_name: str) -> Any:
         if excluded_actions is not None
         else None
     )
-    if (
-        str(cfg.get("turn_policy_built_in") or "").strip() == "open_ended"
-        and excluded
-        and any(name.upper() == "FINISHED" for name in excluded)
-    ):
+    # ``keep_finished`` (resolved by the construction layer from every turn policy
+    # that can drive this GM) keeps the FINISHED control action callable.
+    keep_finished = bool(cfg.get("keep_finished"))
+    if keep_finished and excluded and any(name.upper() == "FINISHED" for name in excluded):
         raise ValueError("open_ended turn policy requires FINISHED; do not exclude it.")
     if enabled_actions is not None:
         actions = (
@@ -782,10 +801,8 @@ def _create_backend(backend_config: Mapping[str, Any], *, gm_name: str) -> Any:
             and not isinstance(enabled_actions, (str, bytes))
             else [str(enabled_actions).strip()]
         )
-        if str(cfg.get("turn_policy_built_in") or "").strip() == "open_ended":
-            names = {name.upper() for name in actions if name}
-            if "FINISHED" not in names:
-                actions.append("FINISHED")
+        if keep_finished and "FINISHED" not in {name.upper() for name in actions}:
+            actions.append("FINISHED")
         backend.set_action_filters(enabled_actions=actions, excluded_actions=excluded)
     elif excluded is not None:
         backend.set_action_filters(enabled_actions=None, excluded_actions=excluded)
@@ -960,18 +977,19 @@ def _build_flow_to_component_map(
         flows.update(flow_map)
     flows.add("default")
 
+    # Sorted, not set order: _components_for_role runs initialize/update components
+    # in this mapping's order, which must not depend on PYTHONHASHSEED.
     mapping: dict[str, dict[str, str]] = {}
-    for flow in flows:
+    for flow in sorted(flows):
         mapping[flow] = {}
         for role in _SLOTS:
             available = set(components_by_role[role])
-            default_key = role if role in available else next(iter(available))
+            default_key = role if role in available else min(available)
             requested = flow_maps[role].get(flow) or flow_maps[role].get("default") or default_key
             mapping[flow][role] = _resolve_component_key(
                 role=role,
                 requested_key=requested,
                 available_keys=available,
-                default_key=default_key,
                 flow=flow,
             )
     return mapping
@@ -992,12 +1010,9 @@ def _resolve_component_key(
     role: str,
     requested_key: str,
     available_keys: set[str],
-    default_key: str,
     flow: str,
 ) -> str:
-    candidate = str(requested_key or "").strip()
-    if not candidate:
-        return default_key
+    candidate = str(requested_key).strip()
     candidates = [candidate]
     prefix = f"{role}__"
     if not candidate.startswith(prefix):

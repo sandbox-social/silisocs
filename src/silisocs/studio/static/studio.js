@@ -1,7 +1,7 @@
 /* The Studio shell: everything every page gets, and nothing page-specific.
  *
  * Loaded blocking in <head>, after boot.js and panels.js and BEFORE any page
- * module, so `notify`, `renderPanel` and the auth-attaching `fetch` wrapper are
+ * module, so `notify` and `renderPanel` are
  * defined by the time a page module's first response comes back. (When this
  * code lived inline at the end of <body> that was true by accident — an inline
  * script costs no round trip — and it stopped being true the moment it became a
@@ -15,21 +15,8 @@
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
-/* ---- control-plane auth --------------------------------------------------
- * A browser cannot attach a header to a page load, so the token is stored in
- * this browser and attached to every mutating fetch instead. */
-const nativeFetch = window.fetch.bind(window);
-window.fetch = (input, options = {}) => {
-  const method = (options.method || "GET").toUpperCase();
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
-    const token = localStorage.getItem("silisocs-auth-token");
-    if (token) {
-      options.headers = new Headers(options.headers || {});
-      options.headers.set("authorization", `Bearer ${token}`);
-    }
-  }
-  return nativeFetch(input, options);
-};
+/* Control-plane auth needs no client code: the tokenized launch URL sets an
+ * httponly session cookie, which the browser attaches to every request. */
 
 /* ---- theme --------------------------------------------------------------- */
 window.toggleTheme = () => {
@@ -146,6 +133,14 @@ window.apiFetch = async (url, options) => {
  * connection refusal must not end the wait. Real failure comes from the server
  * saying so, or from the budget expiring. `onWaiting(seconds)` is where a
  * caller renders progress; a caller that shows none omits it. */
+/* An embedded platform viewer runs in an opaque-origin sandbox, so its pages
+ * never share Studio's origin or session cookie (its URL carries a read-only
+ * capability instead). A subprocess viewer is a separate origin already. */
+window.sandboxViewerFrame = (frame, embedded) => {
+  if (embedded) frame.setAttribute("sandbox", "allow-scripts allow-popups");
+  else frame.removeAttribute("sandbox");
+};
+
 window.awaitViewerUrl = async (statusUrl, {onWaiting, budgetMs = 180000} = {}) => {
   const started = Date.now();
   for (;;) {
@@ -407,15 +402,6 @@ async function renameRepository(source) {
 async function refreshRepositories() {
   if (await apiFetch("/api/repositories/refresh", {method: "POST"})) location.reload();
 }
-function storeAuthToken() {
-  localStorage.setItem("silisocs-auth-token", document.getElementById("auth-token").value);
-  notify("Token stored for this browser.", "success");
-}
-function initSettings() {
-  const field = document.getElementById("auth-token");
-  if (field) field.value = localStorage.getItem("silisocs-auth-token") || "";
-}
-
 /* ---- home observatory ---------------------------------------------------- */
 function initObservatory(root) {
   const stage = root.querySelector(".observatory-stage");
@@ -496,6 +482,5 @@ addEventListener("DOMContentLoaded", () => {
   initCommandPalette();
   initFigures(document);
   initNetwork(document);
-  initSettings();
   document.querySelectorAll("[data-observatory]").forEach(initObservatory);
 });

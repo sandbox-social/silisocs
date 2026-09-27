@@ -74,7 +74,7 @@ def test_shared_flow_gm_uses_base_initialization_contracts(tmp_path, monkeypatch
             "backend_type": "twitter_like",
             "output_dir": str(tmp_path),
             "enabled_actions": ["POST"],
-            "turn_policy_built_in": "open_ended",
+            "keep_finished": True,
             "app_description": "desc",
             "class_path": "tests.fake.CustomApp",
             "params": {"answer": 42},

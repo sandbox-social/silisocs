@@ -9,10 +9,10 @@ import pytest
 import yaml
 
 pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient
 
 from silisocs.studio.app import create_app
 from silisocs.studio.workspace import WorkspaceCatalog
+from tests.studio._client import studio_client
 
 
 def _external_project(root: Path, package: str = "project_extensions") -> Path:
@@ -117,7 +117,7 @@ def test_repository_api_and_external_scenario_page(tmp_path: Path) -> None:
         state_dir=tmp_path / "state",
         repo_root=tmp_path / "main",
     )
-    client = TestClient(app)
+    client = studio_client(app)
 
     added = client.post(
         "/api/repositories",
@@ -182,7 +182,7 @@ def test_repository_nicknames_are_unique(tmp_path: Path) -> None:
 def test_repository_connection_is_available_from_scenario_and_study_pages(
     tmp_path: Path,
 ) -> None:
-    client = TestClient(
+    client = studio_client(
         create_app(
             tmp_path / "outputs",
             state_dir=tmp_path / "state",
@@ -208,26 +208,18 @@ def test_external_launch_uses_project_environment(tmp_path: Path) -> None:
     )
     workspace = app.state.studio.workspace
     source = next(item for item in workspace.sources if not item.primary)
-    submitted = Mock()
+    submitted = Mock(output_dir=None)
     submitted.to_dict.return_value = {"id": "queued"}
     app.state.studio.jobs.submit = Mock(return_value=submitted)
-    files = {
-        name: item["text"]
-        for name, item in workspace.scenario_repository(source.id)
-        .load("custom_world")["files"]
-        .items()
-    }
 
-    response = TestClient(app).post(
-        "/api/launch",
-        json={
-            "name": "custom_world",
-            "config_yaml": {"files": files},
-            "source": source.id,
-        },
+    # A connected project's scenario launches by name, from its own repository.
+    response = studio_client(app).post(
+        "/api/launch", json={"scenario": "custom_world", "source": source.id}
     )
 
     assert response.status_code == 200
     call = app.state.studio.jobs.submit.call_args.kwargs
     assert call["cwd"] == project
+    config_path = call["command"][call["command"].index("--config-path") + 1]
+    assert config_path == str(source.scenario_root / "custom_world" / "conf")
     assert str(project / "src") in call["env"]["PYTHONPATH"].split(":")

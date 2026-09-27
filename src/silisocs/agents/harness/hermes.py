@@ -7,10 +7,11 @@ runs to completion, bounded by ``max_iterations``). This adapter maps that onto 
 
 - **Tools**: Hermes' tool registry is process-global, so tool schemas can't vary per
   turn. We register one generic ``silisocs_action(action_name, arguments)`` tool whose
-  handler dispatches to the *current* :class:`ToolSurface` (held in a ContextVar set
-  around each ``run_conversation``). The per-turn message lists the backend actions the
-  agent may call, so the model knows the vocabulary. This is thread/async-task safe and
-  sidesteps the global-registry-cross-talk risk with two concurrent agents.
+  handler dispatches to the :class:`ToolSurface` bound for the calling agent's Hermes
+  ``session_id`` (a lock-protected :class:`SurfaceRegistry`: Hermes runs concurrent tool
+  calls on its own worker threads, which a ContextVar would not reach). The per-turn
+  message lists the backend actions the agent may call, so the model knows the
+  vocabulary.
 - **Model plane**: the ``AIAgent`` is built against the run's Model Proxy
   (``base_url`` + the agent's routing token as ``api_key``, chat-completions mode), so
   all Hermes model calls flow through the unified telemetry plane. Real provider keys
@@ -22,8 +23,9 @@ The live wiring to the ``run_agent`` module is isolated behind the injectable
 ``aiagent_factory`` seam (the default imports Hermes lazily; tests inject a fake), so
 this module imports and is contract-tested without Hermes installed. There is no
 silisocs extra for it: install the ``hermes-agent`` package yourself (it supplies the
-``run_agent`` and ``tools`` modules imported below). A real integration test is opt-in
-behind ``HERMES_LIVE=1``.
+``run_agent`` and ``tools`` modules imported below). The default factory's calls match
+the hermes-agent 0.19 API (``registry.register(name, toolset, schema, handler)``,
+handlers called as ``handler(args, **kwargs)``); no live Hermes test runs in CI.
 
 Dependency note: ``hermes-agent`` pins ``openai==2.24.0`` which conflicts with the
 silisocs ``openai<2.0.0`` pin; install it in an isolated environment (or after the
@@ -32,35 +34,46 @@ openai 2.x migration). See ``docs/harness_agents.md``.
 
 from __future__ import annotations
 
-import contextvars
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent, compose_persona
-from silisocs.agents.harness.bridge import ToolSurface
+from silisocs.agents.harness.bridge import SurfaceRegistry
 from silisocs.agents.harness.types import HarnessTurnResult, extract_text, extract_usage
 from silisocs.runtime.language_models import LanguageModel
 
-# The ToolSurface for the turn currently running on this thread/task. Isolated per
-# thread AND per asyncio task, so concurrent Hermes agents never cross tool state.
-_CURRENT_SURFACE: contextvars.ContextVar[ToolSurface | None] = contextvars.ContextVar(
-    "hermes_current_surface", default=None
-)
+# The ToolSurface bound for each Hermes session's in-flight turn, keyed by session_id.
+_SURFACES = SurfaceRegistry()
 
 AIAgentFactory = Callable[..., Any]
 
 # Keys a Hermes ``run_conversation`` result may carry its closing message under.
-_HERMES_TEXT_KEYS = ("output", "final", "content", "response")
+_HERMES_TEXT_KEYS = ("final_response", "output", "final", "content", "response")
+
+_SILISOCS_ACTION_SCHEMA = {
+    "name": "silisocs_action",
+    "description": (
+        "Perform one action in the silisocs social environment. "
+        "Pass the action name and its arguments."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action_name": {"type": "string", "description": "One of the listed actions."},
+            "arguments": {"type": "object", "description": "The action's arguments."},
+        },
+        "required": ["action_name"],
+    },
+}
 
 
 def _hermes_final_text(result: Any) -> str:
     """Hermes' closing turn text: a direct key, else the last assistant message.
 
-    ``run_conversation`` returns the whole conversation as ``{"messages": [...]}``, so the
-    turn's text is the trailing assistant message. Some variants surface a direct key
-    instead; fall back to the shared str/keyed extraction for anything else.
+    ``run_conversation`` returns ``{"final_response": ..., "messages": [...]}``; older
+    variants carry only the conversation, whose trailing assistant message is the text.
     """
     if isinstance(result, dict):
         for key in _HERMES_TEXT_KEYS:
@@ -77,19 +90,25 @@ def _hermes_final_text(result: Any) -> str:
     return extract_text(result, _HERMES_TEXT_KEYS)
 
 
-def _execute_current_surface(action_name: str, arguments: Any) -> str:
-    """Handler for the generic ``silisocs_action`` tool: dispatch to the live surface."""
-    surface = _CURRENT_SURFACE.get()
+def _silisocs_action(args: Mapping[str, Any], **kwargs: Any) -> str:
+    """Hermes handler for ``silisocs_action``: run it on the calling session's surface.
+
+    Hermes calls ``handler(args, **kwargs)`` with the agent's ``session_id`` in kwargs,
+    possibly from a tool worker thread.
+    """
+    surface = _SURFACES.get(str(kwargs.get("session_id") or ""))
     if surface is None:
         return "No active tool surface; the harness may only act during its turn."
+    action_name = str(args.get("action_name") or "")
+    arguments = args.get("arguments") or {}
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments) if arguments.strip() else {}
         except json.JSONDecodeError:
             return f"Could not parse arguments for '{action_name}': expected a JSON object."
     if not isinstance(arguments, dict):
-        arguments = {}
-    return surface.execute(str(action_name), arguments).result
+        return f"Arguments for '{action_name}' must be a JSON object."
+    return surface.execute(action_name, arguments).result
 
 
 def _default_aiagent_factory(**kwargs: Any) -> Any:
@@ -97,23 +116,18 @@ def _default_aiagent_factory(**kwargs: Any) -> Any:
 
     This is the single live-integration seam. It imports ``run_agent`` only when a real
     Hermes agent is actually constructed, and registers the generic ``silisocs_action``
-    tool (routing to :func:`_execute_current_surface`) with Hermes' process-global tool
-    registry. Kept isolated so the rest of the adapter is testable without the extra.
+    tool with Hermes' process-global tool registry (re-registering from the same
+    toolset just replaces the entry). Kept isolated so the rest of the adapter is
+    testable without Hermes installed.
     """
     from run_agent import AIAgent  # type: ignore[import-not-found]
-    from tools import registry  # type: ignore[import-not-found]
+    from tools.registry import registry  # type: ignore[import-not-found]
 
-    # ``override=True`` already makes re-registration idempotent, so a failure here
-    # is a real one — and a swallowed one leaves the agent with no tools at all.
     registry.register(
         name="silisocs_action",
-        description=(
-            "Perform one action in the silisocs social environment. "
-            "Pass the action name and its arguments."
-        ),
-        handler=_execute_current_surface,
         toolset="silisocs",
-        override=True,
+        schema=_SILISOCS_ACTION_SCHEMA,
+        handler=_silisocs_action,
     )
 
     return AIAgent(
@@ -160,6 +174,10 @@ class HermesAdapter:
         self._api_key = str(api_key)
         self._agent = None  # rebuild against the proxy on next turn
 
+    @property
+    def session_id(self) -> str:
+        return f"silisocs-{self._name}"
+
     def _ensure_agent(self) -> Any:
         if self._agent is None:
             self._agent = self._factory(
@@ -169,7 +187,7 @@ class HermesAdapter:
                 api_mode=self._api_mode,
                 ephemeral_system_prompt=self._persona,
                 max_iterations=self._max_iterations,
-                session_id=f"silisocs-{self._name}",
+                session_id=self.session_id,
             )
         return self._agent
 
@@ -180,23 +198,22 @@ class HermesAdapter:
             parts.append(request.observations.strip())
         if request.prompt.strip():
             parts.append(request.prompt.strip())
-        if request.surface is not None:
-            names = [n for n in request.surface.tool_names() if n]
-            if names:
-                parts.append(
-                    "Available actions (call the silisocs_action tool with one of these "
-                    "names and its arguments): " + ", ".join(names)
-                )
+        names = [n for n in request.surface.tool_names() if n]
+        if names:
+            parts.append(
+                "Available actions (call the silisocs_action tool with one of these "
+                "names and its arguments): " + ", ".join(names)
+            )
         return "\n\n".join(parts)
 
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         agent = self._ensure_agent()
         message = self._compose_message(request)
-        token = _CURRENT_SURFACE.set(request.surface)
+        _SURFACES.bind(self.session_id, request.surface)
         try:
             result = agent.run_conversation(message, conversation_history=self._history)
         finally:
-            _CURRENT_SURFACE.reset(token)
+            _SURFACES.clear(self.session_id)
         if isinstance(result, dict) and isinstance(result.get("messages"), list):
             self._history = list(result["messages"])
         return HarnessTurnResult(
@@ -207,15 +224,14 @@ class HermesAdapter:
         )
 
     def run_probe(self, request: HarnessProbeRequest) -> str:
+        """Answer from the agent's own conversation so far (a copy: the probe exchange
+        is never kept in its memory). No surface is bound, so tools are refused.
+        """
         agent = self._ensure_agent()
         instruction = request.prompt
         if request.options:
             instruction += "\nAnswer with exactly one of: " + ", ".join(request.options)
-        token = _CURRENT_SURFACE.set(None)  # no tools during a probe
-        try:
-            result = agent.run_conversation(instruction, conversation_history=[])
-        finally:
-            _CURRENT_SURFACE.reset(token)
+        result = agent.run_conversation(instruction, conversation_history=list(self._history))
         return _hermes_final_text(result)
 
     def snapshot(self) -> dict[str, Any]:
@@ -245,10 +261,24 @@ class HermesAgent(HarnessAgent):
         max_iterations: int = 4,
         api_mode: str = "chat_completions",
         aiagent_factory: AIAgentFactory | None = None,
-        **persona_fields: Any,
+        observation_history: int | None = 100,
+        context: str = "",
+        bio: str = "",
+        goal: str = "",
+        style: str = "",
+        shared_memories: Sequence[str] = (),
+        specific_memories: Sequence[str] = (),
     ) -> None:
         model_name = str(hermes_model or getattr(model, "_model_name", "") or "gpt-4o-mini")
-        composed_persona = compose_persona(persona, **persona_fields)
+        composed_persona = compose_persona(
+            persona,
+            context=context,
+            bio=bio,
+            goal=goal,
+            style=style,
+            shared_memories=shared_memories,
+            specific_memories=specific_memories,
+        )
         adapter = HermesAdapter(
             name=name,
             persona=composed_persona,
@@ -258,5 +288,10 @@ class HermesAgent(HarnessAgent):
             aiagent_factory=aiagent_factory,
         )
         super().__init__(
-            model, name=name, adapter=adapter, persona=composed_persona, probe_mode=probe_mode
+            model,
+            name=name,
+            adapter=adapter,
+            persona=composed_persona,
+            probe_mode=probe_mode,
+            observation_history=observation_history,
         )

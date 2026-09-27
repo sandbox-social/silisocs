@@ -18,6 +18,7 @@ from silisocs.runtime.class_loading import (
 from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
+from silisocs.runtime.class_loading import slot_parts
 from silisocs.runtime.class_loading import (
     supported_kwargs as _supported_kwargs,
 )
@@ -89,14 +90,11 @@ def _build_policy(
     explicit ``params`` don't already set it, so custom ``class_path`` policies
     never have to declare parameters they don't use.
     """
-    cfg = dict(slot_cfg or {})
-    class_path = cfg.get("class_path")
-    params = dict(cfg.get("params") or {})
-
+    built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
-        cls = _load_class(str(class_path))
+        cls = _load_class(class_path)
     else:
-        built_in = str(cfg.get("built_in") or default_built_in)
+        built_in = built_in or default_built_in
         if built_in not in built_ins:
             options = ", ".join(sorted(built_ins))
             raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
@@ -133,10 +131,8 @@ def build_router(slot_cfg: Mapping[str, Any] | None = None) -> Any:
     may point at a class (instantiated with ``params``) or a plain function (``params``,
     if any, bound as keyword arguments).
     """
-    cfg = dict(slot_cfg or {})
-    class_path = str(cfg.get("class_path") or "").strip()
+    _, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
-        params = dict(cfg.get("params") or {})
         target = _load_attr(class_path)
         if inspect.isclass(target):
             router: Any = _instantiate_with_supported_kwargs(
@@ -153,7 +149,7 @@ def build_router(slot_cfg: Mapping[str, Any] | None = None) -> Any:
             )
         return router
     return _build_policy(
-        cfg,
+        slot_cfg,
         built_ins=_ROUTER_BUILT_INS,
         default_built_in="random",
         config_path="flow_to_gms branch router params",

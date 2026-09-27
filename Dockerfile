@@ -1,4 +1,7 @@
 # syntax=docker/dockerfile:1
+# Contributor convenience, not a supported install path (use `pip install silisocs`).
+# Stages: `dev` is the devcontainer image; `app` runs the `silisocs` CLI with the
+# base dependencies only (no extras, so no Studio).
 ARG PYTHON_VERSION=3.11
 FROM python:$PYTHON_VERSION-slim AS base
 
@@ -15,9 +18,9 @@ RUN groupadd --gid $GID user && \
 USER user
 
 # Create and activate a virtual environment.
-ENV VIRTUAL_ENV /opt/silisocs-env
-ENV PATH $VIRTUAL_ENV/bin:$PATH
-ENV UV_PROJECT_ENVIRONMENT $VIRTUAL_ENV
+ENV VIRTUAL_ENV=/opt/silisocs-env
+ENV PATH=$VIRTUAL_ENV/bin:$PATH
+ENV UV_PROJECT_ENVIRONMENT=$VIRTUAL_ENV
 RUN python -m venv $VIRTUAL_ENV
 
 # Set the working directory.
@@ -25,7 +28,7 @@ WORKDIR /workspaces/silisocs/
 
 
 
-FROM base as uv
+FROM base AS uv
 
 USER root
 
@@ -50,7 +53,7 @@ RUN --mount=type=cache,uid=$UID,gid=$GID,target=/home/user/.cache/uv/ \
 
 
 
-FROM uv as dev
+FROM uv AS dev
 
 # Install development tools: curl, git, gpg, ssh, starship, sudo, vim, and zsh.
 USER root
@@ -75,7 +78,7 @@ RUN mkdir -p /opt/build/uv/ && cp uv.lock /opt/build/uv/ && \
     mkdir -p /opt/build/git/ && cp .git/hooks/commit-msg .git/hooks/pre-commit /opt/build/git/
 
 # Configure the non-root user's shell.
-ENV ANTIDOTE_VERSION 1.8.6
+ENV ANTIDOTE_VERSION=1.8.6
 RUN git clone --branch v$ANTIDOTE_VERSION --depth=1 https://github.com/mattmc3/antidote.git ~/.antidote/ && \
     echo 'zsh-users/zsh-syntax-highlighting' >> ~/.zsh_plugins.txt && \
     echo 'zsh-users/zsh-autosuggestions' >> ~/.zsh_plugins.txt && \
@@ -101,6 +104,6 @@ COPY --from=uv $VIRTUAL_ENV $VIRTUAL_ENV
 # Copy the app source code to the working directory.
 COPY --chown=user:user . .
 
-# Expose the app.
+# Run the CLI.
 ENTRYPOINT ["/opt/silisocs-env/bin/silisocs"]
 CMD []

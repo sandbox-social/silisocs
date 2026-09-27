@@ -7,12 +7,16 @@ it cannot be done.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import HTTPException
+from fastapi import Body, HTTPException
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fastapi import Request
+
+# A route's JSON-object request body: anything else (malformed JSON, a list) is
+# FastAPI's 422, never a 500 from a handler calling ``.get`` on it.
+JsonObject = Annotated[dict[str, Any], Body()]
 
 
 def coerce_param(value: str) -> Any:

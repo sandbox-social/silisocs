@@ -1,0 +1,332 @@
+# mypy: disable-error-code="arg-type, union-attr, index"
+"""Regression tests for the harness review fixes: Tool Bridge commit accounting and flow
+filtering, one-shot routing (probes / seed posts never run a harness turn), strict probe
+answer parsing, bounded observation buffers, and Model Proxy hardening.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import httpx
+import pytest
+
+from silisocs.agents.harness.base import HarnessAgent
+from silisocs.agents.harness.bridge import HARNESS_TOOL_FAILURES_COUNTER, ToolSurface
+from silisocs.agents.harness.fake import FakeHarnessAgent
+from silisocs.agents.harness.proxy import HarnessModelProxy
+from silisocs.agents.harness.runtime import setup_harness_proxy
+from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from silisocs.environments.gm.components.action_prompt import DefaultActionPromptComponent
+from silisocs.runtime.language_models import ScriptedLanguageModel
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from silisocs.runtime.types import ActionSpec, OutputType
+
+
+@pytest.fixture
+def twitter(tmp_path: Any) -> Any:
+    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
+    yield app
+    app.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def _reset_metrics() -> Any:
+    SimMetricsCollector.reset()
+    yield
+    SimMetricsCollector.reset()
+
+
+def _turn_spec(surface: ToolSurface) -> ActionSpec:
+    return ActionSpec(
+        prompt="Act.", output_type=OutputType.TEXT, extra_args={"tool_surface": surface}
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Tool Bridge
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("no_such_action", {}),  # unknown action
+        ("create_tweet", {}),  # missing required argument
+        ("create_tweet", {"status": "x", "bogus": 1}),  # unexpected argument
+        ("like_tweet", {"post_id": "99999"}),  # backend rejects: no such post
+    ],
+)
+def test_uncommitted_calls_are_failures_and_counted(
+    twitter: Any, name: str, arguments: dict
+) -> None:
+    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    call = surface.execute(name, arguments)
+    assert not call.ok
+    assert call.error == "not-committed"
+    assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 1
+
+
+def test_turn_payload_counts_only_committed_calls(twitter: Any) -> None:
+    agent = FakeHarnessAgent(
+        ScriptedLanguageModel(),
+        name="Alice",
+        script=[
+            {"name": "create_tweet", "arguments": {"status": "ok"}},
+            {"name": "no_such_action", "arguments": {}},
+        ],
+    )
+    out = agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    turn = out.structured["harness_turn"]
+    assert (turn["tool_calls"], turn["failures"]) == (2, 1)
+
+
+def test_flow_filter_hides_and_refuses_actions(twitter: Any) -> None:
+    surface = ToolSurface(
+        backend=twitter,
+        agent_name="Alice",
+        action_allowed=lambda agent, action: action != "like_tweet",
+    )
+    assert "like_tweet" not in surface.tool_names()
+    assert "create_tweet" in surface.tool_names()
+    call = surface.execute("like_tweet", {"post_id": "1"})
+    assert (call.ok, call.error) == (False, "flow-filtered")
+
+
+def test_action_prompt_binds_the_resolve_filter_into_the_surface(twitter: Any) -> None:
+    agent = FakeHarnessAgent(ScriptedLanguageModel(), name="Alice")
+
+    class _Ctx:
+        backend = twitter
+        agents = [agent]
+        agent_flow_tags = {"Alice": "default"}
+
+    component = DefaultActionPromptComponent(backend=twitter, context=_Ctx(), action_prompt="Go")
+    component.bind_action_filter(lambda name, action: action == "create_tweet")
+    surface = component.action_prompt("Alice").extra_args["tool_surface"]
+    assert surface.tool_names() == ["create_tweet"]
+
+
+# --------------------------------------------------------------------------- #
+# One-shot routing and probe parsing
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("tag", ["probe", "seed_post", "routing"])
+def test_one_shot_text_never_runs_a_harness_turn(tag: str) -> None:
+    agent = FakeHarnessAgent(ScriptedLanguageModel(text_response="model answer"), name="A")
+    agent.observe("timeline: Bob posted X")
+    out = agent.act(ActionSpec(prompt="What do you think?", output_type=OutputType.TEXT, tag=tag))
+    assert out.text == "model answer"
+    assert agent.adapter.snapshot()["turns"] == 0
+    assert agent.get_state()["observations"] == ["timeline: Bob posted X"]  # not drained
+
+
+def test_turn_without_tool_bridge_raises() -> None:
+    agent = FakeHarnessAgent(ScriptedLanguageModel(), name="A")
+    with pytest.raises(TypeError, match="Tool Bridge"):
+        agent.act(ActionSpec(prompt="Act.", output_type=OutputType.TEXT))
+
+
+def _harness_probe(answer: str) -> HarnessAgent:
+    class _Adapter:
+        def run_turn(self, request: Any) -> str:
+            return ""
+
+        def run_probe(self, request: Any) -> str:
+            return answer
+
+    return HarnessAgent(ScriptedLanguageModel(), name="A", adapter=_Adapter(), probe_mode="harness")
+
+
+def test_choice_probe_matches_whole_words() -> None:
+    spec = ActionSpec(prompt="q", output_type=OutputType.CHOICE, options=("Agree", "Disagree"))
+    assert _harness_probe("I strongly disagree.").act(spec).choice == "Disagree"
+    assert _harness_probe("agree").act(spec).choice == "Agree"
+
+
+@pytest.mark.parametrize(
+    ("output_type", "options", "answer"),
+    [
+        (OutputType.CHOICE, ("Agree", "Disagree"), "no idea"),
+        (OutputType.CHOICE, ("Agree", "Disagree"), "I agree, I disagree"),
+        (OutputType.FLOAT, (), "about 0.7"),
+        (OutputType.STRUCTURED, (), "[1, 2]"),
+    ],
+)
+def test_unparseable_probe_answers_raise(output_type: Any, options: tuple, answer: str) -> None:
+    spec = ActionSpec(prompt="q", output_type=output_type, options=options)
+    with pytest.raises(ValueError):
+        _harness_probe(answer).act(spec)
+
+
+def test_observation_buffer_is_bounded() -> None:
+    agent = FakeHarnessAgent(ScriptedLanguageModel(), name="A", observation_history=3)
+    for idx in range(10):
+        agent.observe(f"obs {idx}")
+    assert agent.get_state()["observations"] == ["obs 7", "obs 8", "obs 9"]
+
+
+# --------------------------------------------------------------------------- #
+# Model Proxy
+# --------------------------------------------------------------------------- #
+
+
+class _CaptureUpstream:
+    """A local OpenAI-shaped upstream that records the bodies it receives."""
+
+    def __init__(self, reply: bytes | None = None) -> None:
+        self.bodies: list[dict[str, Any]] = []
+        outer = self
+        payload = (
+            reply
+            or json.dumps(
+                {
+                    "id": "c1",
+                    "object": "chat.completion",
+                    "model": "m",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "hi there"},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                }
+            ).encode()
+        )
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                del args
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", 0))
+                outer.bodies.append(json.loads(self.rfile.read(length)))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _post(proxy: HarnessModelProxy, token: str, **body: Any) -> httpx.Response:
+    return httpx.post(
+        proxy.base_url + "/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"model": "m", "messages": [{"role": "user", "content": "hello"}], **body},
+        timeout=10.0,
+    )
+
+
+def test_routing_tokens_are_unguessable() -> None:
+    with HarnessModelProxy() as proxy:
+        token = proxy.register_agent("Alice")
+        assert "Alice" not in token
+        assert len(token) > 40
+        assert _post(proxy, "silisocs-harness-1-Alice").status_code == 401
+        assert _post(proxy, token).status_code == 200
+
+
+def test_streaming_request_gets_sse_and_upstream_never_streams() -> None:
+    upstream = _CaptureUpstream()
+    try:
+        with HarnessModelProxy() as proxy:
+            token = proxy.register_agent("Alice", kind="http", base_url=upstream.base_url)
+            resp = _post(proxy, token, stream=True, stream_options={"include_usage": True})
+        assert resp.headers["content-type"] == "text/event-stream"
+        events = [line[6:] for line in resp.text.splitlines() if line.startswith("data: ")]
+        assert events[-1] == "[DONE]"
+        chunks = [json.loads(event) for event in events[:-1]]
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+        assert text == "hi there"
+        assert chunks[-1]["usage"]["total_tokens"] == 5
+        forwarded = upstream.bodies[0]
+        assert forwarded["stream"] is False
+        assert "stream_options" not in forwarded
+    finally:
+        upstream.close()
+
+
+def test_non_object_body_is_a_400() -> None:
+    with HarnessModelProxy() as proxy:
+        token = proxy.register_agent("Alice")
+        resp = httpx.post(
+            proxy.base_url + "/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            content=b"[1, 2]",
+            timeout=10.0,
+        )
+        assert resp.status_code == 400
+
+
+def test_non_json_upstream_reply_is_reported() -> None:
+    upstream = _CaptureUpstream(reply=b"<html>bad gateway</html>")
+    try:
+        with HarnessModelProxy() as proxy:
+            token = proxy.register_agent("Alice", kind="http", base_url=upstream.base_url)
+            resp = _post(proxy, token)
+        assert "non-JSON" in resp.json()["error"]["message"]
+    finally:
+        upstream.close()
+
+
+def test_unsupported_model_fails_setup_and_stops_the_proxy(monkeypatch: Any) -> None:
+    stopped: list[bool] = []
+    original_stop = HarnessModelProxy.stop
+
+    def _stop(self: HarnessModelProxy) -> None:
+        stopped.append(True)
+        original_stop(self)
+
+    monkeypatch.setattr(HarnessModelProxy, "stop", _stop)
+    with pytest.raises(TypeError, match="OpenAI-compatible"):
+        setup_harness_proxy([FakeHarnessAgent(object(), name="Alice")])
+    assert stopped == [True]
+
+
+def test_harness_probe_usage_is_booked_as_probe(twitter: Any) -> None:
+    class _ProxyCallingAdapter:
+        def bind_model_proxy(self, base_url: str, token: str) -> None:
+            self.base_url, self.token = base_url, token
+
+        def _call(self) -> str:
+            resp = httpx.post(
+                self.base_url + "/chat/completions",
+                headers={"Authorization": f"Bearer {self.token}"},
+                json={"model": "m", "messages": [{"role": "user", "content": "q"}]},
+                timeout=10.0,
+            )
+            return str(resp.json()["choices"][0]["message"]["content"])
+
+        def run_turn(self, request: Any) -> str:
+            return self._call()
+
+        def run_probe(self, request: Any) -> str:
+            return self._call()
+
+    agent = HarnessAgent(
+        ScriptedLanguageModel(), name="Alice", adapter=_ProxyCallingAdapter(), probe_mode="harness"
+    )
+    proxy = setup_harness_proxy([agent])
+    assert proxy is not None
+    try:
+        agent.act(ActionSpec(prompt="How do you feel?", output_type=OutputType.TEXT, tag="probe"))
+        agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    finally:
+        proxy.stop()
+    accumulator = proxy.usage_models()[0]
+    assert accumulator.get_usage_counters("probe")["calls_with_usage"] == 1
+    assert accumulator.get_usage_counters("action")["calls_with_usage"] == 1

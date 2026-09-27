@@ -26,10 +26,13 @@ from silisocs.runtime.types import ActionOutput, OutputType, ToolCall
 
 
 def _parse_episode_number(observation: str) -> int | None:
-    # Only treat explicit episode markers as authoritative; timeline post IDs
-    # or scores should not change deterministic episode progression.
+    # Only a line-leading episode marker (the observe component's "EPISODE: N"
+    # header) is authoritative; post IDs, scores, or a post that merely mentions
+    # "episode 5" must not change deterministic episode progression.
     """Parse the explicit episode number from an observation string, or None."""
-    match = re.search(r"\bepisode\b\s*[:#-]?\s*(\d+)\b", observation or "", re.IGNORECASE)
+    match = re.search(
+        r"^\s*episode\b\s*[:#-]?\s*(\d+)\b", observation or "", re.IGNORECASE | re.MULTILINE
+    )
     if not match:
         return None
     try:
@@ -64,7 +67,6 @@ class FixedAgent(Agent):
         seed_post: str = "",
         fixed_action_plan: Mapping[Any, Any] | None = None,
         fixed_action_plan_file: str = "",
-        allowed_action_types: list[str] | None = None,
         action_output_mode: str = "auto",
         advance_without_episode_observation: bool = True,
         advance_episode_on_non_episode_observation: bool = False,
@@ -72,7 +74,6 @@ class FixedAgent(Agent):
         finished_action_name: str = "FINISHED",
         initial_episode: int = 0,
         action_aliases: Mapping[str, Any] | None = None,
-        **extra_params: Any,
     ) -> None:
         """Initialize the fixed agent with its scripted action plan and options."""
         super().__init__(model or NoLanguageModel())
@@ -82,11 +83,10 @@ class FixedAgent(Agent):
         self._episode_cursors: dict[int, int] = {}
         self._episodes_finished_emitted: set[int] = set()
         self._last_log: dict[str, Any] = {}
-        self._last_observation_had_episode = False
-
-        self._allowed_action_types = [
-            str(v).strip().upper() for v in (allowed_action_types or []) if str(v).strip()
-        ]
+        # Sticky: once any observation carried an episode marker, the run drives
+        # episodes explicitly, so marker-less resolve feedback must not let the
+        # plan auto-advance into the next episode mid-step.
+        self._episode_markers_seen = False
 
         self._action_output_mode = str(action_output_mode or "auto").strip()
         self._advance_without_episode_observation = bool(advance_without_episode_observation)
@@ -141,27 +141,14 @@ class FixedAgent(Agent):
         """Return the agent's display name."""
         return self._agent_name
 
-    def set_allowed_action_types(self, action_types: list[str]) -> None:
-        """Restrict the action types this agent may emit, normalized to upper case."""
-        self._allowed_action_types = [
-            str(v).strip().upper() for v in action_types if str(v).strip()
-        ]
-
-    def set_action_output_mode(self, action_output_mode: str) -> None:
-        """Bind runtime output format to the GM resolve mode."""
-        normalized = str(action_output_mode or "").strip()
-        if normalized:
-            self._action_output_mode = normalized
-
     def observe(self, observation: str) -> None:
         """Update the current episode from the observation's episode marker."""
         parsed = _parse_episode_number(observation)
         if parsed is None:
-            self._last_observation_had_episode = False
             if self._advance_episode_on_non_episode_observation:
                 self._current_episode += 1
         else:
-            self._last_observation_had_episode = True
+            self._episode_markers_seen = True
             self._current_episode = parsed
 
     def _load_action_plan_from_file(self, plan_file: str) -> Any:
@@ -258,7 +245,7 @@ class FixedAgent(Agent):
 
         # Move to next episode when observations do not provide explicit episode IDs.
         can_auto_advance = (
-            self._advance_without_episode_observation and not self._last_observation_had_episode
+            self._advance_without_episode_observation and not self._episode_markers_seen
         )
         if can_auto_advance:
             next_episode = self._next_known_episode(self._current_episode)
@@ -343,15 +330,15 @@ class FixedAgent(Agent):
 
     def act(self, action_spec: Any) -> ActionOutput:
         """Produce the next scripted action formatted for the active output mode."""
+        if getattr(action_spec, "tag", None) == "seed_post":
+            # A scripted agent never improvises a seed post: it offers its configured
+            # ``seed_post`` (empty = none) without consuming a plan item.
+            return ActionOutput.from_text(self.seed_post)
         item = self._next_action_item()
         mode = self._effective_action_output_mode(action_spec)
 
         raw_action_type = str(item.get("action_type", "POST") or "POST").strip()
         action_type_upper = raw_action_type.upper()
-        if self._allowed_action_types and action_type_upper not in self._allowed_action_types:
-            raw_action_type = self._allowed_action_types[0]
-            action_type_upper = raw_action_type.upper()
-
         action_name = self._mode_adjusted_action_name(raw_action_type, mode)
         if (
             str(action_name).strip().upper() == self._finished_action_name.upper()
@@ -396,7 +383,7 @@ class FixedAgent(Agent):
             "current_episode": self._current_episode,
             "episode_cursors": dict(self._episode_cursors),
             "episodes_finished_emitted": sorted(self._episodes_finished_emitted),
-            "last_observation_had_episode": self._last_observation_had_episode,
+            "episode_markers_seen": self._episode_markers_seen,
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -412,6 +399,7 @@ class FixedAgent(Agent):
             self._episodes_finished_emitted = {
                 int(v) for v in emitted if isinstance(v, int) or str(v).isdigit()
             }
-            self._last_observation_had_episode = bool(
-                state.get("last_observation_had_episode", self._last_observation_had_episode)
+            # ``last_observation_had_episode``: the pre-sticky key in older checkpoints.
+            self._episode_markers_seen = bool(
+                state.get("episode_markers_seen", state.get("last_observation_had_episode"))
             )

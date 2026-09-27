@@ -7,12 +7,12 @@ import json
 import pytest
 
 pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient
 
 from silisocs.design.tokens import ACCENT
 from silisocs.studio.app import create_app
 from silisocs.studio.forms import ScenarioRepository
 from silisocs.studio.jobs import Job
+from tests.studio._client import studio_client
 
 
 def _make_run(root, name="demo/run-1"):
@@ -37,12 +37,12 @@ def _make_run(root, name="demo/run-1"):
 
 def test_studio_run_browser_and_api(tmp_path):
     _make_run(tmp_path)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     home = client.get("/").text
     assert "Silisocs Studio" in home
     assert "data-observatory" in home
     assert "mobile-dock" in home
-    assert 'src="/assets/studio.js"' in home
+    assert 'src="/assets/studio.js?v=' in home
     assert 'href="/runs/demo/run-1"' in home
     assert client.get("/api/runs").json()["items"][0]["id"] == "demo/run-1"
     assert any(
@@ -57,7 +57,7 @@ def test_studio_run_browser_and_api(tmp_path):
 
 def test_scenario_create_save_and_interactive_launch_surface(tmp_path):
     workspace = tmp_path / "workspace"
-    client = TestClient(
+    client = studio_client(
         create_app(
             tmp_path / "outputs",
             state_dir=tmp_path / "state",
@@ -70,7 +70,7 @@ def test_scenario_create_save_and_interactive_launch_surface(tmp_path):
     assert draft.status_code == 200
     assert 'id="launch-mode"' in draft.text
     assert '<option value="interactive">Interactive</option>' in draft.text
-    assert '<script src="/assets/scenario.js">' in draft.text
+    assert '<script src="/assets/scenario.js?v=' in draft.text
     # An interactive launch starts the run paused; the payload lives in the
     # composer module the page above loads.
     assert "interactive,start_paused:interactive" in client.get("/assets/scenario.js").text
@@ -96,7 +96,7 @@ def test_malformed_scenario_reports_the_parse_error_instead_of_500ing(tmp_path):
     conf = workspace / "scenarios" / "broken" / "conf" / "world"
     conf.mkdir(parents=True)
     (conf / "default.yaml").write_text("num_agents: [1, 2\n", encoding="utf-8")
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace),
         raise_server_exceptions=False,
     )
@@ -123,7 +123,7 @@ def test_compose_reports_a_scalar_document_instead_of_500ing(tmp_path):
     is an ordinary YAML typo; composing into it must name the file, not raise a
     TypeError from the middle of the write.
     """
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=tmp_path),
         raise_server_exceptions=False,
     )
@@ -155,7 +155,7 @@ def test_unhandled_error_answers_with_the_error_not_a_blank_wall(tmp_path, caplo
     def boom():
         raise RuntimeError(f"the recommender fell over reading {tmp_path}/secret")
 
-    client = TestClient(app, raise_server_exceptions=False)
+    client = studio_client(app, raise_server_exceptions=False)
     with caplog.at_level("ERROR", logger="silisocs.studio"):
         response = client.get("/api/_boom")
     assert response.status_code == 500
@@ -169,7 +169,7 @@ def test_unhandled_error_answers_with_the_error_not_a_blank_wall(tmp_path, caplo
 def test_scenario_save_conflicts_on_a_stale_fingerprint(tmp_path):
     """Two composer tabs no longer clobber each other: the stale save 409s."""
     workspace = tmp_path / "workspace"
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace)
     )
     files = ScenarioRepository.default_files("audit_case")
@@ -223,7 +223,7 @@ def test_study_save_is_verbatim_and_conflicts_on_a_stale_fingerprint(tmp_path):
     """study.yaml keeps the author's comments, and a stale save 409s."""
     workspace = tmp_path / "workspace"
     _make_study(workspace)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
 
     loaded = client.get("/api/studies/exp1").json()
     authored = "# lab notebook: keep this comment\n" + loaded["yaml"]
@@ -277,7 +277,7 @@ def test_completed_watch_ribbon_uses_persisted_artifact_counters(tmp_path):
         )
     )
 
-    page = TestClient(app).get("/runs/demo/run-1?tab=watch")
+    page = studio_client(app).get("/runs/demo/run-1?tab=watch")
 
     assert page.status_code == 200
     assert '<strong id="watch-status">success</strong>' in page.text
@@ -299,7 +299,7 @@ def test_run_config_diffs_effective_yaml_from_scenario_source(tmp_path):
         "# @package _global_\nscenario_name: demo\nnum_agents: 1\n",
         encoding="utf-8",
     )
-    client = TestClient(create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     page = client.get("/runs/demo/run-1?tab=config")
 
@@ -312,7 +312,7 @@ def test_run_config_diffs_effective_yaml_from_scenario_source(tmp_path):
 
 def test_run_rejects_unknown_tab(tmp_path):
     _make_run(tmp_path)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     assert client.get("/runs/demo/run-1?tab=unknown").status_code == 404
 
@@ -320,7 +320,7 @@ def test_run_rejects_unknown_tab(tmp_path):
 def test_studio_unknown_view_and_run_are_404(tmp_path):
     """Unknown views 404 (never 500) and never reach load_view's YAML-path branch."""
     _make_run(tmp_path)
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path),
         raise_server_exceptions=False,
     )
@@ -359,7 +359,7 @@ def test_study_page_rejects_path_like_view(tmp_path):
             }
         ),
     )
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace),
         raise_server_exceptions=False,
     )
@@ -389,7 +389,7 @@ def test_malformed_scenario_view_does_not_500_the_run_page(tmp_path):
         "    - built_in: health_summary\n",
         encoding="utf-8",
     )
-    client = TestClient(
+    client = studio_client(
         create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path / "workspace"),
         raise_server_exceptions=False,
     )
@@ -425,7 +425,7 @@ def test_invalid_shipped_view_is_422_everywhere_and_logged_when_dropped(tmp_path
         "  panels:\n    - built_in: condition_comparison\n",
         encoding="utf-8",
     )
-    client = TestClient(
+    client = studio_client(
         create_app(outputs, state_dir=tmp_path / "state", repo_root=workspace),
         raise_server_exceptions=False,
     )
@@ -459,12 +459,12 @@ def test_studio_hides_per_gm_event_shards(tmp_path):
     gm_dir = run / "social_gm"
     gm_dir.mkdir()
     (gm_dir / "action_events.jsonl").write_text("{}\n")
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     assert [item["id"] for item in client.get("/api/runs").json()["items"]] == ["demo/run-1"]
 
 
 def test_studio_tokens_css_comes_from_design_package(tmp_path):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     body = client.get("/assets/tokens.css").text
     assert f"--accent:{ACCENT}" in body
     assert body.startswith("@font-face{")
@@ -490,7 +490,7 @@ def test_templates_only_load_scripts_studio_serves(tmp_path):
     # nothing at all — it is the one page that cannot depend on an asset.
     standalone = {"warming.html"}
     templates = Path(silisocs.studio.__file__).resolve().parent / "templates"
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     referenced: set[str] = set()
     for path in sorted(templates.glob("*.html")):
@@ -502,7 +502,10 @@ def test_templates_only_load_scripts_studio_serves(tmp_path):
             assert path.name in standalone or 'type="application/json"' in attributes, (
                 f"{path.name} carries an inline script; it belongs in static/*.js"
             )
-        referenced.update(re.findall(r'<script[^>]*\ssrc="([^"]+)"', text))
+        referenced.update(
+            re.sub(r"\{\{ asset\('([^']+)'\) \}\}", r"/assets/\1", url)
+            for url in re.findall(r'<script[^>]*\ssrc="([^"]+)"', text)
+        )
 
     assert "/assets/studio.js" in referenced
     assert "/assets/panels.js" in referenced
@@ -527,7 +530,7 @@ def test_scenario_shipped_view_uses_configured_repository_root(tmp_path):
 """,
         encoding="utf-8",
     )
-    client = TestClient(
+    client = studio_client(
         create_app(
             outputs,
             state_dir=tmp_path / "state",
@@ -539,39 +542,6 @@ def test_scenario_shipped_view_uses_configured_repository_root(tmp_path):
     report = client.get("/api/runs/demo/run-1/report?view=lab")
     assert report.status_code == 200
     assert "Lab View" in report.text
-
-
-def test_lab_token_protects_control_plane(tmp_path, monkeypatch):
-    monkeypatch.setenv("STUDIO_AUTH_TOKEN", "secret")
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
-    payload = {"files": {"world/default.yaml": "num_agents: 1\nnum_steps: 1\n"}}
-
-    assert client.post("/api/preflight", json=payload).status_code == 401
-    assert (
-        client.post(
-            "/api/preflight",
-            json=payload,
-            headers={"Authorization": "Bearer secret"},
-        ).status_code
-        == 200
-    )
-
-
-def test_cross_site_origin_is_rejected(tmp_path):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
-    payload = {"files": {"world/default.yaml": "num_agents: 1\nnum_steps: 1\n"}}
-
-    # A forged cross-site browser POST carries a foreign Origin -> 403.
-    hostile = client.post("/api/preflight", json=payload, headers={"origin": "http://evil.example"})
-    assert hostile.status_code == 403
-
-    # A same-origin Studio fetch (Origin matches Host) is allowed.
-    same = client.post(
-        "/api/preflight",
-        json=payload,
-        headers={"origin": "http://testserver", "host": "testserver"},
-    )
-    assert same.status_code == 200
 
 
 def test_running_run_is_listed_and_its_pages_load_mid_run(tmp_path):
@@ -595,7 +565,7 @@ def test_running_run_is_listed_and_its_pages_load_mid_run(tmp_path):
             }
         )
     )
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     listed = client.get("/api/runs").json()["items"]
     assert [item["status"] for item in listed] == ["running"]
@@ -641,7 +611,7 @@ def test_generic_study_panel_endpoint_serves_any_study_panel(tmp_path):
     (organized / "study_summary.yaml").write_text(
         json.dumps({"metrics_by_condition": {"h1": {"c": {"metric": 1.0}}}})
     )
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
 
     payload = client.get("/api/studies/exp1/panels/condition_comparison")
     assert payload.status_code == 200
@@ -698,7 +668,7 @@ def test_study_board_links_each_completed_replicate_to_its_run_page(tmp_path):
     replicate = study_dir / "runs" / "h1" / "c" / "world_a" / "seed_1"
     _make_run(replicate, name="run")
     (replicate / "run" / "RUN_COMPLETE.json").write_text("{}")
-    client = TestClient(create_app(outputs, state_dir=tmp_path / "state", repo_root=workspace))
+    client = studio_client(create_app(outputs, state_dir=tmp_path / "state", repo_root=workspace))
 
     run_href = "/runs/studies/exp1/runs/h1/c/world_a/seed_1/run"
     board = client.get("/studies/exp1?tab=board")
@@ -758,7 +728,7 @@ def test_unregistered_class_path_panel_is_served_by_name(tmp_path):
             "  panels:\n    - class_path: studio_oneoff_panels.OneOffPanel\n",
             encoding="utf-8",
         )
-        client = TestClient(
+        client = studio_client(
             create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path / "workspace")
         )
         payload = client.get("/api/runs/demo/run-1/panels/oneoff_metric")
@@ -786,7 +756,7 @@ def test_scenario_shipped_study_view_serves_for_study(tmp_path):
         "  panels:\n    - built_in: health_summary\n",
         encoding="utf-8",
     )
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace),
         raise_server_exceptions=False,
     )
@@ -806,7 +776,7 @@ def test_study_panels_render_their_controls(tmp_path):
     """Study panels' declared controls render on the study page like run panels'."""
     workspace = tmp_path / "workspace"
     _make_study(workspace)
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace)
     )
 
@@ -852,7 +822,7 @@ def test_interactive_watch_tab_carries_run_controls(tmp_path):
         )
     )
 
-    page = TestClient(app).get("/runs/demo/run-1?tab=watch")
+    page = studio_client(app).get("/runs/demo/run-1?tab=watch")
     assert page.status_code == 200
     assert "control-bar" in page.text
     assert "ctlStep()" in page.text
@@ -892,7 +862,7 @@ def test_finished_interactive_job_renders_no_run_controls(tmp_path):
     app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
     app.state.studio.jobs.store.insert(_finished_interactive_job(tmp_path, run))
 
-    page = TestClient(app).get("/live?job=finished-interactive")
+    page = studio_client(app).get("/live?job=finished-interactive")
     assert page.status_code == 200
     assert "control-bar" not in page.text
     assert "ctlStep()" not in page.text
@@ -904,7 +874,7 @@ def test_run_controls_are_rejected_for_a_terminal_job(tmp_path):
     app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
     app.state.studio.jobs.store.insert(_finished_interactive_job(tmp_path, run))
 
-    response = TestClient(app).post("/api/jobs/finished-interactive/control", json={"target": 1})
+    response = studio_client(app).post("/api/jobs/finished-interactive/control", json={"target": 1})
     assert response.status_code == 422
     assert "finished" in response.json()["detail"]
     assert not (run / "run.control").exists()
@@ -918,7 +888,7 @@ def test_run_track_reflects_completion_not_step_count(tmp_path):
     (running / "run_manifest.json").write_text(
         json.dumps({"status": "running", "scenario": "demo", "num_steps": 20, "artifacts": {}})
     )
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     page = client.get("/runs").text
     # The 1-step successful run is full; the 20-step running run is not.
@@ -955,7 +925,7 @@ def test_unknown_control_kind_degrades_to_text_input_not_nothing(tmp_path):
             "  panels:\n    - built_in: test_threshold_probe\n",
             encoding="utf-8",
         )
-        client = TestClient(
+        client = studio_client(
             create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path / "workspace")
         )
         page = client.get("/runs/demo/run-1?tab=analyze&view=custom")
@@ -1000,7 +970,7 @@ def test_unknown_output_type_renders_a_note_not_an_empty_panel(tmp_path):
             "  panels:\n    - built_in: test_sankey_probe\n",
             encoding="utf-8",
         )
-        client = TestClient(
+        client = studio_client(
             create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path / "workspace")
         )
         page = client.get("/runs/demo/run-1?tab=analyze&view=custom")
@@ -1018,7 +988,7 @@ def test_empty_states_offer_the_action_they_describe(tmp_path):
     """An empty page must name the way out of being empty — and must not blame
     filters the user never set.
     """
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=tmp_path)
     )
 
@@ -1042,7 +1012,7 @@ def test_client_failures_are_reported_not_swallowed(tmp_path):
     """The shipped shell scripts must not contain a fetch whose failure ends as
     a button that quietly did nothing. These are the sites that used to.
     """
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     shell = client.get("/assets/studio.js").text
     runs_js = client.get("/assets/runs.js").text
     panels_js = client.get("/assets/panels.js").text
@@ -1055,26 +1025,3 @@ def test_client_failures_are_reported_not_swallowed(tmp_path):
     assert runs_js.count("apiFetch(") >= 3
     # A panel that cannot refresh says so instead of leaving a stale render.
     assert "panel-error" in panels_js
-
-
-def test_lab_token_protects_remote_reads(tmp_path, monkeypatch):
-    """With a token configured, non-localhost GETs need it too (reads leak
-    run configs and logs); ?token= once sets the session cookie.
-    """
-    monkeypatch.setenv("STUDIO_AUTH_TOKEN", "secret")
-    app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
-    remote = TestClient(app, client=("203.0.113.9", 40000))
-
-    assert remote.get("/runs").status_code == 401
-    opened = remote.get("/runs", params={"token": "secret"})
-    # The token is traded for an httponly cookie and stripped from the URL via
-    # redirect, so the secret never lands in access logs or history.
-    assert opened.status_code == 200
-    assert "token" not in str(opened.url)
-    assert remote.cookies.get("studio_token") == "secret"
-    # The cookie now authorizes plain requests (the client jar persists it).
-    assert remote.get("/runs").status_code == 200
-
-    # Localhost reads stay open by design, token or not.
-    local = TestClient(app)
-    assert local.get("/runs").status_code == 200

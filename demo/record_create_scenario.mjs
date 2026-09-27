@@ -1,7 +1,7 @@
 // Record the "Create a scenario in Studio" video against a live silisocs-studio
 // server.
 //
-//   STUDIO_URL=http://127.0.0.1:8797 CHROME=/path/to/chromium \
+//   STUDIO_URL=http://127.0.0.1:8797 STUDIO_TOKEN=<token> CHROME=/path/to/chromium \
 //   node demo/record_create_scenario.mjs
 //
 // Expects: the server already warm (poll /api/ready), a real OPENAI_API_KEY in
@@ -34,6 +34,11 @@ const build = path.join(here, "build");
 mkdirSync(build, { recursive: true });
 
 const STUDIO = process.env.STUDIO_URL ?? "http://127.0.0.1:8797";
+const TOKEN = process.env.STUDIO_TOKEN;
+if (!TOKEN) throw new Error("Set STUDIO_TOKEN to the Studio server's control-plane token");
+/** GET a Studio JSON API route from Node, carrying the control-plane token. */
+const api = async (route) =>
+  (await fetch(`${STUDIO}${route}`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
 const NAME = process.env.SCENARIO_NAME ?? "campus_rumor";
 const SCENARIO_SOURCE = process.env.SCENARIO_SOURCE
   ?? path.join(here, "..", "scenarios", NAME, "conf");
@@ -118,14 +123,14 @@ async function setField(key, value, { select = false } = {}) {
 }
 
 async function jobIds() {
-  const data = await (await fetch(`${STUDIO}/api/jobs`)).json();
+  const data = await api("/api/jobs");
   return new Set((data.items ?? []).map((item) => item.id));
 }
 
 async function waitForJob(jobId, predicate, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const job = await (await fetch(`${STUDIO}/api/jobs/${jobId}`)).json();
+    const job = await api(`/api/jobs/${jobId}`);
     if (predicate(job)) return job;
     if (["failed", "killed", "orphaned"].includes(job.status)) {
       throw new Error(`job ${jobId} is ${job.status} (exit ${job.exit_code})`);
@@ -136,7 +141,7 @@ async function waitForJob(jobId, predicate, timeoutMs) {
 }
 
 // ---- 1. Home -----------------------------------------------------------------
-await go("/", "home");
+await go(`/?token=${TOKEN}`, "home"); // trades the token for Studio's session cookie
 await caption(page, "Every simulation starts as a scenario. Let's build one from an empty page.", 5000);
 
 // ---- 2. The library, and a brand-new scenario --------------------------------
@@ -227,7 +232,7 @@ await page.waitForURL(
 );
 let jobId = new URL(page.url()).searchParams.get("job");
 if (!jobId) {
-  const now = await (await fetch(`${STUDIO}/api/jobs`)).json();
+  const now = await api("/api/jobs");
   jobId = (now.items ?? []).map((item) => item.id).find((id) => !before.has(id));
 }
 if (!jobId) throw new Error("could not identify the launched job");
@@ -253,7 +258,7 @@ const job = await waitForJob(jobId, (item) => item.status === "finished", 900_00
 await page.waitForTimeout(2500);
 
 // ---- 7. The finished run -----------------------------------------------------
-const runs = await (await fetch(`${STUDIO}/api/runs`)).json();
+const runs = await api("/api/runs");
 const record = (runs.items ?? []).find((item) => item.path === job.output_dir);
 if (!record) throw new Error(`the launched run was never indexed: ${job.output_dir}`);
 const runPath = record.id.split("/").map(encodeURIComponent).join("/");

@@ -1,37 +1,24 @@
 """Provides utility functions for Mastodon client."""
 
 from mastodon import Mastodon
-from mastodon.errors import MastodonError
 
-from silisocs.environments.backends.mastodon.logging_config import logger
 from silisocs.environments.backends.mastodon.mastodon_ops.env_utils import get_env_variable
+
+# Seconds before an HTTP call to the server gives up (Mastodon.py's default is 300).
+REQUEST_TIMEOUT_SECONDS = 30
 
 
 def get_client() -> Mastodon:
+    """Return a Mastodon client configured from environment variables.
+
+    ``ratelimit_method="throw"``: a rate-limited call raises (and the action
+    fails, counted) instead of sleeping inside an agent's turn until the limit
+    window resets.
     """
-    Get the Mastodon client using environment variables for configuration.
-
-    Returns
-    -------
-        Mastodon: An instance of the Mastodon client.
-    """
-    try:
-        api_base_url = get_env_variable("API_BASE_URL")
-        client_id = get_env_variable("MASTODON_CLIENT_ID")
-        client_secret = get_env_variable("MASTODON_CLIENT_SECRET")
-
-        mastodon = Mastodon(
-            client_id=client_id, client_secret=client_secret, api_base_url=api_base_url
-        )
-
-        logger.debug("Successfully created Mastodon client.")
-        return mastodon
-    except MastodonError as e:
-        logger.exception(f"An error occurred while creating the Mastodon client: {e}")
-        raise
-    except ValueError as e:
-        logger.error(f"Environment variable error: {e}")
-        raise
-    except Exception as e:
-        logger.exception(f"An unexpected error occurred: {e}")
-        raise
+    return Mastodon(
+        client_id=get_env_variable("MASTODON_CLIENT_ID"),
+        client_secret=get_env_variable("MASTODON_CLIENT_SECRET"),
+        api_base_url=get_env_variable("API_BASE_URL"),
+        request_timeout=REQUEST_TIMEOUT_SECONDS,
+        ratelimit_method="throw",
+    )

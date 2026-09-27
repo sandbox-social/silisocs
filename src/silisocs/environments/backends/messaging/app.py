@@ -9,10 +9,12 @@ a messaging GM before the game GM), or run it standalone.
 
 Design notes:
 
-* **Delivery is observational.** ``SEND_MESSAGE`` appends to the shared message
-  log; a recipient sees the message in their next observation (the generic
-  ``app_observation`` component). Nothing is pushed mid-step, so ordering stays
-  deterministic under any executor.
+* **Delivery is observational, at round boundaries.** ``SEND_MESSAGE`` appends to
+  the shared message log; others see it from the NEXT round's observation (the
+  generic ``app_observation`` component passes the round as ``step``). Nothing
+  sent during a round is visible to others within it, so what an agent sees never
+  depends on turn timing — deterministic under any executor. A sender always
+  sees their own messages.
 * **Privacy is a rendering rule.** Every message is stored once; ``observe``
   shows an agent only what they sent, what was sent to them, and broadcasts.
   The committed log records everything (the experimenter sees all traffic).
@@ -56,6 +58,9 @@ class MessagingApp(BackendApp):
         # Append-only shared log; privacy is applied when rendering observe().
         # Each row: {"round", "sender", "recipient" (_BROADCAST for all), "text"}.
         self._messages: list[dict[str, Any]] = []
+        # participant -> the rows they may see, in log order (so observe reads
+        # only its own mailbox instead of scanning the whole log).
+        self._mailboxes: dict[str, list[dict[str, Any]]] = {}
 
     def name(self) -> str:
         return "messaging"
@@ -65,8 +70,23 @@ class MessagingApp(BackendApp):
 
     def initialize(self, agent_names: list[str], **kwargs: Any) -> None:
         del kwargs
+        if _BROADCAST in agent_names:
+            raise ValueError(
+                f"A participant cannot be named {_BROADCAST!r} (the broadcast address)."
+            )
         self._participants = [str(name) for name in agent_names]
         self._messages = []
+        self._mailboxes = {name: [] for name in self._participants}
+
+    def _deliver(self, row: dict[str, Any]) -> None:
+        """Append ``row`` to the log and to the mailbox of everyone who may see it."""
+        self._messages.append(row)
+        if row["recipient"] == _BROADCAST:
+            readers = self._participants
+        else:
+            readers = [row["sender"], row["recipient"]]
+        for name in readers:
+            self._mailboxes.setdefault(name, []).append(row)
 
     # ---- actions --------------------------------------------------------
 
@@ -110,7 +130,7 @@ class MessagingApp(BackendApp):
             "recipient": str(recipient),
             "text": str(text),
         }
-        self._messages.append(row)
+        self._deliver(row)
         return ActionResult(
             f"Message sent to {recipient}.",
             data=dict(row),
@@ -143,7 +163,7 @@ class MessagingApp(BackendApp):
             "recipient": _BROADCAST,
             "text": str(text),
         }
-        self._messages.append(row)
+        self._deliver(row)
         return ActionResult(
             "Message broadcast to all participants.",
             data=dict(row),
@@ -156,8 +176,11 @@ class MessagingApp(BackendApp):
 
         The observe component's ``limit`` param (``observe: params: {limit: N}``,
         as on the other generic backends) overrides ``history_window`` when set.
+        When the current round is given as ``step`` (the framework always passes
+        it), others' messages from this round are withheld until the next one.
         """
         window = int(kwargs.get("limit") or self.history_window or 0)
+        step = kwargs.get("step")
         others = [name for name in self._participants if name != actor_name]
         header = (
             "MESSAGES\n"
@@ -166,8 +189,8 @@ class MessagingApp(BackendApp):
         )
         visible = [
             row
-            for row in self._messages
-            if row["recipient"] == _BROADCAST or actor_name in (row["sender"], row["recipient"])
+            for row in self._mailboxes.get(actor_name, [])
+            if step is None or row["sender"] == actor_name or row["round"] < int(step)
         ]
         if window > 0:
             visible = visible[-window:]
@@ -209,10 +232,11 @@ class MessagingApp(BackendApp):
         if not isinstance(raw_messages, Sequence) or isinstance(raw_messages, str):
             raise TypeError("MessagingApp checkpoint messages must be a sequence.")
         self._messages = []
+        self._mailboxes = {name: [] for name in self._participants}
         for row in raw_messages:
             if not isinstance(row, Mapping):
                 raise TypeError("MessagingApp checkpoint message rows must be mappings.")
-            self._messages.append(
+            self._deliver(
                 {
                     "round": int(row.get("round", 0)),
                     "sender": str(row.get("sender", "")),

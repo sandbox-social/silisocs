@@ -11,8 +11,7 @@ Proposed.
 > methods have since landed, selected by `sim.engine.executor: asyncio` (default
 > `threads`). That async path is an execution-throughput change with identical
 > round-based behavior; it does **not** implement the event-driven semantics this
-> ADR proposes. See `docs/configuration.md` (`sim.engine.executor`) and
-> `SCALABILITY_PLAN.md` Phase 2.
+> ADR proposes. See [Configuration](../configuration.md) (`sim.engine.executor`).
 
 ## Context
 

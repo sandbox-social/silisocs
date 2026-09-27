@@ -262,7 +262,14 @@ function initExplore(config) {
       // An embedded viewer is mounted inside Studio and already serving; a
       // subprocess one is polled through the shell's awaitViewerUrl. Either
       // way a failure throws and lands in this caller's showError.
-      frame.src = result.mode === "embedded" ? result.url : await awaitViewerUrl(result.status_url);
+      const embedded = result.mode === "embedded";
+      const target = new URL(
+        embedded ? result.url : await awaitViewerUrl(result.status_url),
+        location.origin
+      );
+      target.searchParams.set("theme", document.documentElement.dataset.theme);
+      sandboxViewerFrame(frame, embedded);
+      frame.src = target;
       setBusy(false);
     }
     for (const backend of choices) {

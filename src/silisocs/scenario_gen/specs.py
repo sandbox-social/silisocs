@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # ScenarioSpec — shared social world
@@ -156,7 +156,8 @@ class RunDefaults(BaseModel):
 
     config_path: str
     run_name_template: str = "{study_id}_{hypothesis_id}_{condition_id}_{scenario}_seed{seed}"
-    output_root_override: str = "experiments/studies/{study_id}/runs/{hypothesis_id}/{condition_id}/{scenario}/seed_{seed}/run"
+    # None keeps the planner's default run layout.
+    output_root_override: str | None = None
     seed_start: int = 42
     seed_repeats: int = 3
     overrides: dict[str, Any] = Field(default_factory=dict)
@@ -177,6 +178,12 @@ class Condition(BaseModel):
     overrides: dict[str, Any] = Field(default_factory=dict)
     execution_mode: Literal["run", "reuse_existing"] = "run"
     reuse_source: str | None = None
+
+    @model_validator(mode="after")
+    def _reuse_needs_a_source(self) -> Condition:
+        if self.execution_mode == "reuse_existing" and not self.reuse_source:
+            raise ValueError(f"condition {self.id!r}: reuse_existing requires reuse_source")
+        return self
 
 
 class Hypothesis(BaseModel):

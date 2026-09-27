@@ -138,10 +138,10 @@ def test_tool_surface_respects_backend_action_filters(twitter: Any) -> None:
 
 
 def test_tool_surface_backend_exception_becomes_result(monkeypatch: Any, twitter: Any) -> None:
-    def _boom(name: str, args: dict) -> str:
+    def _boom(**kwargs: Any) -> str:
         raise RuntimeError("backend exploded")
 
-    monkeypatch.setattr(twitter, "invoke_action_with_kwargs", _boom)
+    monkeypatch.setattr(twitter, "create_tweet", _boom)
     surface = ToolSurface(backend=twitter, agent_name="Alice")
     call = surface.execute("create_tweet", {"status": "x"})
     assert not call.ok
@@ -268,11 +268,11 @@ def test_probe_harness_mode_uses_adapter(twitter: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_harness_agent_state_roundtrip() -> None:
+def test_harness_agent_state_roundtrip(twitter: Any) -> None:
     agent = FakeHarnessAgent(_NoModel(), name="Alice")
+    # One turn advances adapter state; the observation after it stays pending.
+    _harness_turn(agent, ToolSurface(backend=twitter, agent_name="Alice"))
     agent.observe("pending observation")
-    # Run one (surface-less) turn to advance adapter state.
-    agent.act(ActionSpec(prompt="one-shot", output_type=OutputType.TEXT))
     state = agent.get_state()
     assert state["adapter"]["turns"] == 1
 

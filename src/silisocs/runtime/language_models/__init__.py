@@ -16,7 +16,6 @@ from silisocs.runtime.language_models.base import (
 from silisocs.runtime.language_models.catalog import OPENAI_COMPATIBLE_PRESETS
 
 _LAZY_EXPORTS = {
-    "Measurements": ("silisocs.runtime.language_models.openai", "Measurements"),
     "OpenAILanguageModel": (
         "silisocs.runtime.language_models.openai",
         "OpenAILanguageModel",
@@ -54,7 +53,6 @@ __all__ = [
     "OPENAI_COMPATIBLE_PRESETS",
     "InvalidResponseError",
     "LanguageModel",
-    "Measurements",
     "NoLanguageModel",
     "OpenAICompatibleLanguageModel",
     "OpenAILanguageModel",

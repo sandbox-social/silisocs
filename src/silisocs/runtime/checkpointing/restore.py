@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from silisocs.runtime.checkpointing.replay_mappers import get_replay_mapper
 from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs,
     load_class,
+    slot_parts,
     supported_kwargs,
 )
 from silisocs.runtime.types import ActionOutput
@@ -97,7 +99,11 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
                 )
                 if target_gm is None or action is None:
                     continue
-                target_gm.resolve_action(source_user, action)
+                # The row is already in action_events.jsonl: replay it into the
+                # backend's state and mirror (original episode) without re-logging.
+                replaying = getattr(target_gm.backend, "replaying", None)
+                with replaying(int(row["episode"])) if replaying else contextlib.nullcontext():
+                    target_gm.resolve_action(source_user, action)
 
 
 def _begin_backend_replay(game_masters: Sequence[Any]) -> None:
@@ -164,12 +170,7 @@ def build_checkpoint_restore(slot_cfg: Any) -> CheckpointRestoreStrategy:
     """
     if slot_cfg is None:
         raise ValueError("sim.checkpoint.source_run requires sim.checkpoint.restore.")
-    built_in = str(getattr(slot_cfg, "built_in", "") or "").strip()
-    class_path = str(getattr(slot_cfg, "class_path", "") or "").strip()
-    params = getattr(slot_cfg, "params", None)
-    kwargs: dict[str, Any] = (
-        {str(key): value for key, value in params.items()} if isinstance(params, Mapping) else {}
-    )
+    built_in, class_path, kwargs = slot_parts(slot_cfg)
     if class_path:
         return _load_restore_strategy(class_path, kwargs)
     if built_in == "social_action_event_replay":

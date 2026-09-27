@@ -213,6 +213,9 @@ Or from Studio:
 uv run silisocs-studio --output-root outputs --port 8765
 ```
 
+Then open the tokenized URL it prints (see
+[Studio → Access control](studio.md#access-control)).
+
 ---
 
 ## Step 4: Validate and add a README

@@ -67,8 +67,10 @@ class ConcordiaAgent(prefab_lib.Prefab):
         # to at least 1 rather than reverting to the default.
         observation_history = history_size(self.params.get("observation_history"), 100)
 
-        role_instructions = instructions.Instructions(agent_name=agent_name)
-        role_instructions._state = roleplaying.format(name=agent_name)
+        role_instructions = constant.Constant(
+            state=roleplaying.format(name=agent_name),
+            pre_act_label=instructions.DEFAULT_INSTRUCTIONS_PRE_ACT_LABEL,
+        )
         observation_to_memory = observation.ObservationToMemory(
             memory_component_key=memory_comp.DEFAULT_MEMORY_COMPONENT_KEY
         )

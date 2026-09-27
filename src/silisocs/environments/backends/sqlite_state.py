@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import sqlite3
 import tempfile
@@ -18,7 +19,11 @@ def snapshot_sqlite_database(db_path: str) -> str:
     fd, tmp_name = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     try:
-        with sqlite3.connect(str(source_path)) as source, sqlite3.connect(tmp_name) as dest:
+        # closing(): a bare ``with sqlite3.connect()`` commits but never closes.
+        with (
+            contextlib.closing(sqlite3.connect(str(source_path))) as source,
+            contextlib.closing(sqlite3.connect(tmp_name)) as dest,
+        ):
             source.execute("PRAGMA wal_checkpoint(FULL)")
             source.backup(dest)
         return base64.b64encode(Path(tmp_name).read_bytes()).decode("ascii")

@@ -9,6 +9,25 @@ from typing import Any
 
 from silisocs.environments.backends.base import ActionResult, BackendApp, app_action
 
+# Market events kept for observations; older ones are dropped.
+_EVENT_HISTORY = 1000
+
+
+def _positive_whole(value: Any, label: str) -> int:
+    """Return ``value`` as a positive int, or reject it (``ValueError``).
+
+    Fractional amounts are rejected rather than truncated: ``1.9`` units must
+    not silently become ``1``.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or value != int(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{label} must be a positive whole number; got {value!r}.")
+    return int(value)
+
 
 @dataclass
 class Listing:
@@ -185,7 +204,7 @@ class ResourceMarketApp(BackendApp):
         )
         capabilities = self._production_capabilities_for_agent(actor_name)
         if capabilities is None:
-            production_text = "any configured resource"
+            production_text = "any configured resource (max 1)"
         elif capabilities:
             production_text = ", ".join(
                 f"{resource} (max {quantity})"
@@ -224,8 +243,9 @@ class ResourceMarketApp(BackendApp):
         )
 
     def _record(self, event: str) -> None:
-        """Add an event to the market feed."""
+        """Add an event to the market feed (bounded to the most recent events)."""
         self._events.append(event)
+        del self._events[:-_EVENT_HISTORY]
 
     def _ensure_agent(self, agent_name: str) -> str | None:
         if agent_name not in self._cash:
@@ -294,23 +314,24 @@ class ResourceMarketApp(BackendApp):
         error = self._ensure_agent(agent_name)
         if error:
             return ActionResult(error, committed=False)
-        quantity = int(quantity)
-        if quantity <= 0:
-            return ActionResult("Quantity must be positive.", committed=False)
+        quantity = _positive_whole(quantity, "Quantity")
+        # Without configured capabilities an agent may make one unit of any
+        # configured resource per action (never an invented resource).
         capabilities = self._production_capabilities_for_agent(agent_name)
-        if capabilities is not None:
-            max_quantity = capabilities.get(resource)
-            if max_quantity is None:
-                allowed = ", ".join(sorted(capabilities)) or "none"
-                return ActionResult(
-                    f"{agent_name} cannot produce {resource}. Allowed resources: {allowed}.",
-                    committed=False,
-                )
-            if quantity > max_quantity:
-                return ActionResult(
-                    f"{agent_name} can produce at most {max_quantity} {resource} per action.",
-                    committed=False,
-                )
+        if capabilities is None:
+            capabilities = dict.fromkeys(self.resources, 1)
+        max_quantity = capabilities.get(resource)
+        if max_quantity is None:
+            allowed = ", ".join(sorted(capabilities)) or "none"
+            return ActionResult(
+                f"{agent_name} cannot produce {resource}. Allowed resources: {allowed}.",
+                committed=False,
+            )
+        if quantity > max_quantity:
+            return ActionResult(
+                f"{agent_name} can produce at most {max_quantity} {resource} per action.",
+                committed=False,
+            )
         inventory = self._inventory.setdefault(agent_name, {})
         inventory[resource] = int(inventory.get(resource, 0)) + quantity
         event = f"{agent_name} produced {quantity} {resource}."
@@ -337,12 +358,8 @@ class ResourceMarketApp(BackendApp):
         error = self._ensure_agent(agent_name)
         if error:
             return ActionResult(error, committed=False)
-        quantity = int(quantity)
-        price = int(price)
-        if quantity <= 0:
-            return ActionResult("Quantity must be positive.", committed=False)
-        if price <= 0:
-            return ActionResult("Price must be positive.", committed=False)
+        quantity = _positive_whole(quantity, "Quantity")
+        price = _positive_whole(price, "Price")
         available = self._inventory_count(agent_name, resource)
         if available < quantity:
             return ActionResult(
@@ -395,7 +412,7 @@ class ResourceMarketApp(BackendApp):
             )
         inventory = self._inventory.setdefault(agent_name, {})
         inventory[listing.resource] = int(inventory.get(listing.resource, 0)) + listing.quantity
-        listing.open = False
+        del self._listings[listing.listing_id]  # closed listings are not kept
         event = f"{agent_name} cancelled listing {listing.listing_id}."
         self._record(event)
         return ActionResult(
@@ -441,7 +458,7 @@ class ResourceMarketApp(BackendApp):
         buyer_inventory[listing.resource] = (
             int(buyer_inventory.get(listing.resource, 0)) + listing.quantity
         )
-        listing.open = False
+        del self._listings[listing_id]  # closed listings are not kept
         event = (
             f"{agent_name} bought {listing.quantity} {listing.resource} "
             f"from {listing.seller} for {listing.price}."
@@ -484,9 +501,7 @@ class ResourceMarketApp(BackendApp):
             return ActionResult(target_error, committed=False)
         if agent_name == target_user:
             return ActionResult("Agents cannot transfer resources to themselves.", committed=False)
-        quantity = int(quantity)
-        if quantity <= 0:
-            return ActionResult("Quantity must be positive.", committed=False)
+        quantity = _positive_whole(quantity, "Quantity")
         available = self._inventory_count(agent_name, resource)
         if available < quantity:
             return ActionResult(
@@ -514,9 +529,7 @@ class ResourceMarketApp(BackendApp):
         error = self._ensure_agent(agent_name)
         if error:
             return ActionResult(error, committed=False)
-        quantity = int(quantity)
-        if quantity <= 0:
-            return ActionResult("Quantity must be positive.", committed=False)
+        quantity = _positive_whole(quantity, "Quantity")
         available = self._inventory_count(agent_name, resource)
         if available < quantity:
             return ActionResult(

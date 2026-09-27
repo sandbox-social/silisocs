@@ -541,7 +541,8 @@ uv run silisocs --config-path scenarios/my_world/conf \
 ```
 
 **From Studio:**
-1. Start `uv run silisocs-studio`
+1. Start `uv run silisocs-studio` and open the tokenized URL it prints (every
+   request needs that token)
 2. Open **Scenarios** and select or create a scenario
 3. Modify its configuration and run preflight validation
 4. Save the scenario, then launch it and follow progress in **Watch**

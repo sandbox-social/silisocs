@@ -1,4 +1,4 @@
-"""Shared resolution of a study's run matrix (scenarios x seeds).
+"""Shared resolution of a study's run matrix (scenarios x seeds) and its on-disk layout.
 
 Two callers must enumerate the *same* matrix or Studio lies about progress:
 :mod:`silisocs.studies.plan` expands a ``study.yaml`` into the runs the runner
@@ -19,9 +19,32 @@ The callers differ only in failure mode, which is the ``error`` parameter:
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, overload
 
 ErrorFactory = Callable[[str], Exception]
+
+#: Every study's workspace lives at ``<repo root>/experiments/studies/<study_id>``.
+STUDIES_ROOT = Path("experiments") / "studies"
+
+
+def study_workspace(study_id: str) -> Path:
+    """A study's workspace directory, relative to the repo root."""
+    return STUDIES_ROOT / study_id
+
+
+def matrix_cell(hypothesis_id: str, condition_id: str, scenario: str, seed: Any) -> Path:
+    """The ``{hypothesis}/{condition}/{scenario}/seed_{seed}`` cell every study tree shares.
+
+    Runs (``runs/<cell>/run``), evaluator outputs (``generated/eval/<cell>/...``),
+    and the organized view (``generated/organized/<cell>``) all key on it.
+    """
+    return Path(hypothesis_id, condition_id, scenario, f"seed_{seed}")
+
+
+def default_run_dir(hypothesis_id: str, condition_id: str, scenario: str, seed: Any) -> Path:
+    """A run's default output directory, relative to its study workspace."""
+    return Path("runs") / matrix_cell(hypothesis_id, condition_id, scenario, seed) / "run"
 
 
 def _unresolvable(error: ErrorFactory | None, message: str) -> list[int] | None:

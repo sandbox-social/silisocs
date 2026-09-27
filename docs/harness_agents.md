@@ -3,9 +3,10 @@
 !!! warning "Experimental"
     Harness agents are a new, evolving capability. The deterministic core (Tool Bridge,
     agent/probe/checkpoint contract, Model Proxy, zero-config GM integration) is tested
-    with the dependency-free `FakeHarnessAgent`, but **live Hermes/OpenClaw runs are
-    opt-in and require external runtimes** (see [Installing the harnesses](#installing-the-harnesses)).
-    The config surface and internals may change.
+    with the dependency-free `FakeHarnessAgent`. **Hermes** runs need the external
+    `hermes-agent` package and are not exercised by CI; **OpenClaw is not runnable yet**
+    (its live gateway is unbuilt — see [OpenClaw](#openclaw-not-yet-runnable)). The config
+    surface and internals may change.
 
 Harness agents let a **real agent harness** — [Hermes Agent](https://github.com/NousResearch/hermes)
 or [OpenClaw](https://github.com/) — act as a first-class silisocs agent. Instead of the
@@ -34,7 +35,7 @@ engine → GM.run_agent_step(agent)
   harness prompt     → ActionSpec(call-to-action) + a per-turn ToolSurface
   agent.act(spec)    → adapter.run_turn(...)
                          harness loop: model → tool → ToolSurface.execute()
-                                       → backend.invoke_action_with_kwargs() → real result
+                                       → backend.invoke_action_detailed() → real result
                                        → model → … → done   (bounded by max_iterations)
                        returns ActionOutput(text=<final message>,
                                             structured={"harness_turn": {...}})
@@ -46,14 +47,17 @@ Consequences:
 - The harness's `max_iterations` supersedes our turn policy; for a harness class the
   effective turn policy is `single_action` around one complete harness run.
 - Every inner tool call still passes through the **Tool Bridge** individually, which
-  forwards to the backend's own `invoke_action_with_kwargs` — so the backend's
+  forwards to the backend's own `invoke_action_detailed` — so the backend's
   `enabled_actions`/`excluded_actions` catalog restriction, actor-argument injection,
-  `action_events.jsonl` logging, and failure counters all behave exactly as for a native
-  turn. (The Tool Bridge relies on the backend's catalog filtering; per-flow
-  `flow_action_filters`, a native-resolve feature, do not apply to harness surfaces.)
-- Every inner model call passes through the **Model Proxy**, so token usage, retries, and
-  prompt logs land in the same `llm_usage` / `prompts_and_responses.jsonl` as native
-  agents.
+  and `action_events.jsonl` logging behave exactly as for a native turn. The GM
+  resolve component's per-flow `flow_action_filters` apply too: a filtered action is
+  neither offered to the harness nor executable.
+- A tool call counts as successful only when the backend **committed** it. Unknown
+  actions, bad arguments, backend errors, rejected/idempotent calls, and Bridge refusals
+  are failures: `ok: false` in `harness_events.jsonl`, the `harness_tool_failures`
+  run-health counter, and the turn's `failures` count (its committed count excludes them).
+- Every inner model call passes through the **Model Proxy**, so token usage and prompt
+  logs land in the same `llm_usage` / `prompts_and_responses.jsonl` as native agents.
 
 ## Configuration
 
@@ -67,10 +71,15 @@ persona_pipeline:
   classes:
     user:
       count: ${num_agents}
-      class_path: silisocs.agents.harness.fake.FakeHarnessAgent   # or hermes.HermesAgent / openclaw.OpenClawAgent
+      class_path: silisocs.agents.harness.fake.FakeHarnessAgent   # or hermes.HermesAgent
       params:
-        probe_mode: model      # "model" (default) or "harness"
+        probe_mode: model          # "model" (default) or "harness"
+        observation_history: 100   # observations buffered between turns (oldest dropped)
 ```
+
+The class's model must be OpenAI-compatible (`provider: openai` / `openai_compatible`),
+or `scripted` / `disabled` for dry runs (the proxy then answers deterministically); any
+other provider fails at startup rather than silently scripting a real run.
 
 How it works without any GM config:
 
@@ -88,8 +97,8 @@ How it works without any GM config:
 | `class_path` | Harness | Notes |
 |---|---|---|
 | `silisocs.agents.harness.fake.FakeHarnessAgent` | none (deterministic) | Dependency-free reference / dry run. Reads the feed then posts. |
-| `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes` install (see below). |
-| `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | Requires Node + the `openclaw` binary. |
+| `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes-agent` install (see below). |
+| `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | **Not runnable yet** — construction raises (see below). |
 
 The persona-pipeline fields (`context`, `bio`, `goal`, `style`, memories, …) are folded
 into the harness's persona / `SOUL.md` — the same declarative data native agents use.
@@ -116,7 +125,15 @@ Harness agents answer evaluation probes two ways, selected by `params.probe_mode
   with a scripted model.
 - **`harness`**: the probe is answered by the harness itself (`run_probe`) — higher
   fidelity for studies that care about the harness's actual disposition, at the cost of
-  another harness call.
+  another harness call. Hermes answers from a copy of its conversation so far; the probe
+  exchange is never written into its memory. A free-text answer that does not parse as
+  the requested choice / number / JSON object fails that probe (recorded like any probe
+  error) instead of defaulting.
+
+Any one-shot question — a probe (any output type), a seed-post request, or an
+`agent_choice` routing question — takes this path, never a harness turn: a turn would
+consume the observations buffered for the agent's next real turn and book simulation
+spend. Only a spec carrying a Tool Bridge is a turn; a turn spec without one raises.
 
 ## Checkpoints & determinism
 
@@ -125,7 +142,7 @@ determinism/replay story, so their inner loops are treated as stochastic. This f
 existing per-object checkpoint contract:
 
 - Hermes: the serialized `conversation_history` round-trips through `get_state`/`set_state`.
-- OpenClaw: a bounded snapshot of the agent's workspace files (`SOUL.md`, `MEMORY.md`, …).
+- All harness agents: the buffered observations (at most `observation_history`).
 
 Resume restores each harness agent's state directly from its checkpoint block.
 
@@ -133,21 +150,26 @@ Resume restores each harness agent's state directly from its checkpoint block.
 
 Both harnesses speak OpenAI-compatible HTTP to a configurable `base_url`. The runtime
 starts a **loopback Model Proxy** (a thread in the runner process, loopback-only) and
-points every harness agent at it. The proxy forwards each request byte-for-byte to the
-upstream provider — preserving the harness's exact request — and observes everything:
+points every harness agent at it. The proxy forwards each chat-completions body to the
+upstream provider unchanged except for streaming — upstream calls are always
+non-streaming so the response carries `usage`, and a client that asked to stream gets
+that response replayed as a server-sent-event stream — and observes everything:
 
 - provider `usage` → the same `llm_usage` counters / `by_phase` buckets / pricing as
-  native agents (one unified summary);
-- every call logged to `prompts_and_responses.jsonl` with agent / phase attribution;
-- per-agent routing tokens as the harness-side "api key", so **real provider keys live
-  only in the proxy** — harness configs and workspaces never hold real credentials.
+  native agents (one unified summary); turns book to `action`, harness-answered probes
+  to `probe`;
+- every call logged to `prompts_and_responses.jsonl` with agent and phase (no episode
+  index: the proxy sits outside the engine's per-turn context);
+- per-agent random routing tokens as the harness-side "api key", so **real provider keys
+  live only in the proxy** — harness configs and workspaces never hold real credentials,
+  and another local user cannot guess a token to spend them.
 
 The upstream is resolved from the same per-class model config (`persona_pipeline.classes.<class>.model`)
 native agents use, so one model-configuration language covers both. A scripted upstream
 gives deterministic, no-key integration tests.
 
-Per-call harness detail (each tool request / execution / failure, and per-turn summaries)
-is written to a new **`harness_events.jsonl`** (per-GM in multi-GM runs), listed in the
+Per-call harness detail (each tool execution or failure, and per-turn summaries) is
+written to a new **`harness_events.jsonl`** (per-GM in multi-GM runs), listed in the
 run manifest and exposed on `RunArtifact.iter_harness_events()`.
 
 !!! warning "Cost"
@@ -169,21 +191,25 @@ openai 2.x migration):
 pip install silisocs hermes-agent
 ```
 
-`silisocs doctor` reports whether `run_agent` (Hermes) is importable.
+`silisocs doctor` reports whether `run_agent` (Hermes) is importable. The adapter
+targets the hermes-agent 0.19 API; its unit tests drive a fake `AIAgent` that calls the
+registered tool exactly as Hermes does. No live Hermes test runs in CI.
 
-### OpenClaw (out-of-process)
+### OpenClaw (not yet runnable)
 
-OpenClaw is Node/TypeScript. Install Node and the `openclaw` binary; the runtime writes
-an `openclaw.json` (agents list, all real-world tools denied, our MCP tool server mounted,
-model provider pointed at the Model Proxy, heartbeat/cron disabled) and drives each turn
-over the gateway's WebSocket API. `silisocs doctor` reports Node + `openclaw` presence.
+`OpenClawAgent` resolves as a class path but **raises at construction**: the live path —
+the gateway process lifecycle, its WebSocket client, and an MCP transport the gateway can
+reach — is not implemented. (A gateway-spawned stdio MCP server would be a separate
+process that cannot see the runner's in-memory backends, so the transport has to be an
+MCP-over-HTTP server hosted inside the runner, authenticated per agent.) What exists and
+is unit-tested is the transport-free core: `OpenClawAdapter`'s turn logic against an
+injected `agent_call`, the MCP JSON-RPC tool routing, and `openclaw.json` / workspace
+generation.
 
-!!! note "Live-integration boundary"
-    The deterministic core (Tool Bridge, agent/probe/checkpoint contract, Model Proxy, GM
-    slots, gateway config generation, MCP tool routing) is fully unit-tested with the
-    dependency-free `FakeHarnessAgent`. Live runs against real Hermes / OpenClaw are
-    opt-in (they need the external runtimes) and covered by integration tests behind
-    `HERMES_LIVE=1` / `SILISOCS_OPENCLAW_BIN`.
+!!! note "Test boundary"
+    The deterministic core (Tool Bridge, agent/probe/checkpoint contract, Model Proxy,
+    GM integration) is unit-tested with the dependency-free `FakeHarnessAgent`; the
+    Hermes adapter with a fake `AIAgent`. Nothing runs against a real harness in CI.
 
 ## Writing your own harness adapter
 

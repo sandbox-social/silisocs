@@ -7,9 +7,15 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from silisocs.evaluations.probes.types import PROBE_TYPES
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ActionSpec, OutputType
 
 logger = logging.getLogger(__name__)
+
+
+def _count_probe_failure() -> None:
+    """A probe the run survived without an answer: counted in run health, never silent."""
+    SimMetricsCollector.get().increment_counter("probe_failures")
 
 
 def _agent_name(agent) -> str:
@@ -95,6 +101,7 @@ def _run_single_probes(agent, probes, structured_error: Exception | None = None)
                 _agent_name(agent),
                 probe_name,
             )
+            _count_probe_failure()
             agent_probe_return = {
                 "probe_type": probe_name,
                 "probe_return": None,
@@ -137,6 +144,7 @@ def _run_single_probe_query(
             _agent_name(agent),
             probe_name,
         )
+        _count_probe_failure()
         agent_probe_return = {
             "probe_type": probe_name,
             "probe_return": None,
@@ -290,3 +298,4 @@ def deploy_probes(
                     "Probe deployment failed for agent=%s",
                     _agent_name(agent),
                 )
+                _count_probe_failure()

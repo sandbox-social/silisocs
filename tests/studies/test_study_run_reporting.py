@@ -54,6 +54,13 @@ rows.append(
 with (run_dir / "action_events.jsonl").open("w", encoding="utf-8") as f:
     for row in rows:
         f.write(json.dumps(row) + "\\n")
+# Evaluators load runs through the manifest (load_run), like real runs write it.
+manifest = {
+    "status": "success",
+    "artifacts": {"action_events": ["action_events.jsonl"]},
+    "game_masters": [{"name": "gm", "event_semantics": {"labels": {"post": [], "like": [], "reply": []}}}],
+}
+(run_dir / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 print(f"Output directory: {run_dir}")
 """
 
@@ -223,6 +230,9 @@ def test_builtin_preset_only_study_produces_comparable_metrics(
     assert stats["high"]["actions_post"]["mean"] == 3.0
     assert stats["low"]["actions_post"]["n"] == 2
     assert summary["metrics_by_condition"]["h1"]["high"]["total_action_events"] == 4.0
+    # A declared label nobody used reads 0 in every replicate, not missing.
+    assert stats["low"]["actions_reply"] == {**stats["low"]["actions_reply"], "mean": 0.0, "n": 2}
+    assert stats["low"]["actions_reply"]["n_missing"] == 0
 
     # Replicate entries are distinguishable (they used to be byte-identical).
     seeds = sorted(entry["seed"] for entry in summary["conditions"] if entry["condition"] == "low")

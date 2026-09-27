@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Explore {{ record.artifact.scenario or record.path.name }} | Silisocs Studio{% endblock %}
-{% block crumb %}<a href="/runs">Runs</a><span>/</span><a href="/runs/{{ record.id }}">{{ record.artifact.scenario or record.path.name }}</a><span>/</span>Explore{% endblock %}
+{% block crumb %}<a href="/runs">Runs</a><span>/</span><a href="/runs/{{ record.id|urlencode }}">{{ record.artifact.scenario or record.path.name }}</a><span>/</span>Explore{% endblock %}
 {% block content %}
 <div class="explore-page" data-explore-root>
   <header class="explore-heading">
@@ -63,5 +63,5 @@
   'run': record.id,
   'capabilities': capabilities,
 }|tojson }}</script>
-<script src="/assets/explore.js"></script>
+<script src="{{ asset('explore.js') }}"></script>
 {% endblock %}

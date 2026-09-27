@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
+import shlex
 import shutil
 import statistics
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from silisocs.evaluations.study_matrix import matrix_cell, study_workspace
 from silisocs.studies.study_types import resolve_study_id
 
 # Two-tailed 95% critical values of the t-distribution, t(0.975, df).
-# Beyond df=30 the normal approximation (1.96) is used.
 _T_CRITICAL_95: dict[int, float] = {
     1: 12.706,
     2: 4.303,
@@ -48,37 +52,53 @@ _T_CRITICAL_95: dict[int, float] = {
     29: 2.045,
     30: 2.042,
 }
+_Z_975 = 1.959964
 
 
 def _t_critical_95(df: int) -> float:
-    """Return t(0.975, df), falling back to 1.96 for df > 30."""
-    return _T_CRITICAL_95.get(df, 1.96)
+    """Return t(0.975, df): the table up to df=30, a Cornish-Fisher expansion beyond.
+
+    The expansion is accurate to better than 1e-3 for df > 30 (2.040 at df=31),
+    where the plain normal value 1.96 would make intervals ~4% too narrow.
+    """
+    if df in _T_CRITICAL_95:
+        return _T_CRITICAL_95[df]
+    z = _Z_975
+    return (
+        z
+        + (z**3 + z) / (4 * df)
+        + (5 * z**5 + 16 * z**3 + 3 * z) / (96 * df**2)
+        + (3 * z**7 + 19 * z**5 + 17 * z**3 - 15 * z) / (384 * df**3)
+    )
 
 
-def _metric_stats(values: list[float]) -> dict[str, Any]:
-    """Compute n/mean/stdev and a 95% t-distribution CI for replicate values."""
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _metric_stats(values: list[float], runs: int | None = None) -> dict[str, Any]:
+    """Compute n/mean/stdev and a 95% t-distribution CI for replicate values.
+
+    ``runs`` is how many replicates the group had; ``n_missing`` reports the ones
+    that produced no value, so a metric absent from some runs is visible rather
+    than silently averaged over fewer replicates.
+    """
     n = len(values)
     mean = statistics.fmean(values)
-    if n < 2:
-        return {"n": n, "mean": mean, "stdev": None, "ci95_low": None, "ci95_high": None}
-    stdev = statistics.stdev(values)
-    half_width = _t_critical_95(n - 1) * stdev / math.sqrt(n)
-    return {
+    stats: dict[str, Any] = {
         "n": n,
         "mean": mean,
-        "stdev": stdev,
-        "ci95_low": mean - half_width,
-        "ci95_high": mean + half_width,
+        "stdev": None,
+        "ci95_low": None,
+        "ci95_high": None,
     }
-
-
-def _numeric_values(values: list[Any]) -> list[float] | None:
-    """Return float values when every entry is numeric, else None."""
-    if not values:
-        return None
-    if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
-        return [float(value) for value in values]
-    return None
+    if runs is not None:
+        stats["n_missing"] = runs - n
+    if n >= 2:
+        stdev = statistics.stdev(values)
+        half_width = _t_critical_95(n - 1) * stdev / math.sqrt(n)
+        stats.update(stdev=stdev, ci95_low=mean - half_width, ci95_high=mean + half_width)
+    return stats
 
 
 def resolve_study_definition_path(path: Path) -> Path:
@@ -107,22 +127,63 @@ def load_study_definition(path: Path) -> dict[str, Any]:
     return data
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` via temp file + rename, so a concurrent reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
 def write_yaml(path: Path, data: dict[str, Any], *, dry_run: bool = False) -> None:
     """Write a study artifact as YAML (``dry_run`` resolves paths without writing)."""
-    if dry_run:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, sort_keys=False, allow_unicode=False)
+    if not dry_run:
+        _write_atomic(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=False))
 
 
 def write_json(path: Path, data: Any, *, dry_run: bool = False) -> None:
     """Write a study artifact as pretty JSON (``dry_run`` writes nothing)."""
-    if dry_run:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, sort_keys=False)
+    if not dry_run:
+        _write_atomic(path, json.dumps(data, indent=2, sort_keys=False))
+
+
+@contextmanager
+def study_artifacts_lock(generated_dir: Path) -> Iterator[None]:
+    """Hold an exclusive lock on a study's ``generated/`` tree.
+
+    Concurrent ``run`` invocations (Slurm array tasks, submitit groups) each
+    rebuild the study-wide lock/index/organized files; the lock serializes those
+    read-merge-write cycles so none of them drops another's records.
+    """
+    generated_dir.mkdir(parents=True, exist_ok=True)
+    with (generated_dir / ".lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def load_lock_records(generated_dir: Path) -> list[dict[str, Any]]:
+    """Every run's latest record, from the append-only ``repro_lock.jsonl``.
+
+    Each ``run`` invocation appends the records it produced, so the log holds the
+    whole study even when invocations were filtered or ran in parallel; the last
+    line per ``run_id`` wins. Falls back to ``repro_lock.json`` for studies whose
+    log predates this (or was removed).
+    """
+    lock_jsonl = generated_dir / "repro_lock.jsonl"
+    if not lock_jsonl.is_file():
+        lock_json = generated_dir / "repro_lock.json"
+        if not lock_json.is_file():
+            return []
+        records = json.loads(lock_json.read_text(encoding="utf-8")).get("records", [])
+        if not isinstance(records, list):
+            raise ValueError(f"Invalid repro_lock.json records payload: {lock_json}")
+        return records
+    latest: dict[str, dict[str, Any]] = {}
+    for line in lock_jsonl.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            record = json.loads(line)
+            latest[str(record.get("run_id"))] = record
+    return [latest[run_id] for run_id in sorted(latest)]
 
 
 def create_relative_symlink(target: Path, link: Path, *, dry_run: bool = False) -> None:
@@ -140,9 +201,15 @@ def create_relative_symlink(target: Path, link: Path, *, dry_run: bool = False) 
     link.symlink_to(rel_target)
 
 
-def extract_run_metadata(source_dir: Path, config_path: str | None = None) -> dict[str, Any]:
-    """Extract reproducibility metadata from a run directory."""
+def extract_run_metadata(source_dir: Path, command: list[str] | None = None) -> dict[str, Any]:
+    """Extract reproducibility metadata from a run directory.
+
+    ``command`` is the exact argv the study launched the run with (its repro
+    record's ``command``); it becomes ``run_command`` when given.
+    """
     metadata: dict[str, Any] = {"source": str(source_dir)}
+    if command:
+        metadata["run_command"] = shlex.join(command)
     effective_config = source_dir / "effective_config.yaml"
     if not effective_config.is_file():
         return metadata
@@ -166,17 +233,6 @@ def extract_run_metadata(source_dir: Path, config_path: str | None = None) -> di
     metadata["max_steps"] = cfg.get("num_steps")
     metadata["num_agents"] = cfg.get("num_agents")
     metadata["seed"] = cfg.get("seed")
-
-    overrides_path = next((source_dir / "configs").glob("*/overrides.yaml"), None)
-    if overrides_path is not None and overrides_path.is_file():
-        with overrides_path.open("r", encoding="utf-8") as f:
-            cli_overrides: list[str] = yaml.safe_load(f) or []
-        metadata["cli_overrides"] = cli_overrides
-        entry_point = "uv run python -m silisocs.runtime.runner"
-        if config_path:
-            entry_point += f" --config-path {config_path}"
-        metadata["run_command"] = entry_point + " " + " ".join(cli_overrides)
-
     return metadata
 
 
@@ -188,85 +244,52 @@ def _load_eval_payload(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _combine_eval_payloads(payloads: list[dict[str, Any]]) -> dict[str, Any]:
-    if not payloads:
-        return {
-            "aggregated": {},
-            "aggregated_stats": {},
-            "summary": {},
-            "agents": {},
-            "checkpoint": None,
-        }
-    if len(payloads) == 1:
-        payload = payloads[0]
-        return {
-            "aggregated": payload.get("aggregated", {}),
-            "aggregated_stats": {},
-            "summary": payload.get("summary", {}),
-            "agents": payload.get("agents", {}),
-            "checkpoint": payload.get("checkpoint"),
-        }
+def _merge_sections(payloads: list[tuple[str, dict[str, Any]]], section: str) -> dict[str, Any]:
+    """Merge one section of several evaluators' payloads for ONE run.
 
-    combined: dict[str, Any] = {
-        "aggregated": {},
-        "aggregated_stats": {},
-        "summary": {},
-        "agents": {},
-        "checkpoint": None,
+    Different evaluators measure different things, so values are never averaged
+    or summed across them: a name only one evaluator emits keeps its name, and a
+    name several emit is namespaced ``<eval_id>/<name>`` for each of them.
+    """
+    owners: dict[str, list[str]] = {}
+    for eval_id, payload in payloads:
+        for name in payload.get(section) or {}:
+            owners.setdefault(name, []).append(eval_id)
+    merged: dict[str, Any] = {}
+    for eval_id, payload in payloads:
+        for name, value in (payload.get(section) or {}).items():
+            merged[name if len(owners[name]) == 1 else f"{eval_id}/{name}"] = value
+    return merged
+
+
+def _combine_eval_payloads(payloads: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    """Merge one run's ``(eval_id, payload)`` evaluator outputs into one entry."""
+    agent_payloads: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for eval_id, payload in payloads:
+        for agent, metrics in (payload.get("agents") or {}).items():
+            if isinstance(metrics, dict):
+                agent_payloads.setdefault(agent, []).append((eval_id, {"m": metrics}))
+    return {
+        "aggregated": _merge_sections(payloads, "aggregated"),
+        "summary": _merge_sections(payloads, "summary"),
+        "agents": {
+            agent: _merge_sections(per_eval, "m")
+            for agent, per_eval in sorted(agent_payloads.items())
+        },
+        "checkpoint": next(
+            (p["checkpoint"] for _, p in payloads if p.get("checkpoint") is not None), None
+        ),
     }
-    metric_names: set[str] = set()
-    for payload in payloads:
-        metric_names.update(payload.get("aggregated", {}).keys())
-    for metric in sorted(metric_names):
-        vals = [
-            payload["aggregated"][metric]
-            for payload in payloads
-            if payload.get("aggregated", {}).get(metric) is not None
-        ]
-        combined["aggregated"][metric] = sum(vals) / len(vals) if vals else None
-        numeric_vals = _numeric_values(vals)
-        if numeric_vals is not None:
-            combined["aggregated_stats"][metric] = _metric_stats(numeric_vals)
-
-    summary_names: set[str] = set()
-    for payload in payloads:
-        summary_names.update(payload.get("summary", {}).keys())
-    for key in sorted(summary_names):
-        values = [
-            payload["summary"].get(key)
-            for payload in payloads
-            if payload.get("summary", {}).get(key) is not None
-        ]
-        if values and all(isinstance(value, (int, float)) for value in values):
-            combined["summary"][key] = sum(values)
-        else:
-            combined["summary"][key] = values[0] if values else None
-
-    agent_names: set[str] = set()
-    for payload in payloads:
-        agent_names.update(payload.get("agents", {}).keys())
-    for agent_name in sorted(agent_names):
-        metric_map: dict[str, list[float]] = {}
-        for payload in payloads:
-            agent_metrics = payload.get("agents", {}).get(agent_name, {})
-            for metric, value in agent_metrics.items():
-                if value is not None:
-                    metric_map.setdefault(metric, []).append(float(value))
-        combined["agents"][agent_name] = {
-            metric: (sum(vals) / len(vals) if vals else None) for metric, vals in metric_map.items()
-        }
-
-    for payload in payloads:
-        checkpoint = payload.get("checkpoint")
-        if checkpoint is not None:
-            combined["checkpoint"] = checkpoint
-            break
-
-    return combined
 
 
 def build_summary(eval_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate eval results into the study-wide summary payload."""
+    """Aggregate eval results into the study-wide summary payload.
+
+    Per ``(hypothesis, condition)`` every numeric ``aggregated`` metric is averaged
+    across the runs (scenarios and seed replicates) that reported it; its stats
+    carry ``n_missing`` for the runs that did not. Non-numeric values are kept in
+    each run's entry but never averaged.
+    """
     if not eval_results:
         return {"conditions": [], "metrics_by_condition": {}, "metrics_stats_by_condition": {}}
 
@@ -292,35 +315,58 @@ def build_summary(eval_results: list[dict[str, Any]]) -> dict[str, Any]:
         cond = condition["condition"] or ""
         by_hyp_cond.setdefault(hyp, {}).setdefault(cond, []).append(condition)
 
-    metrics_by_condition: dict[str, dict[str, dict[str, float | None]]] = {}
+    metrics_by_condition: dict[str, dict[str, dict[str, float]]] = {}
     metrics_stats_by_condition: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
     for hyp_id, conds in by_hyp_cond.items():
         metrics_by_condition[hyp_id] = {}
         metrics_stats_by_condition[hyp_id] = {}
         for cond_name, entries in conds.items():
-            metric_names: set[str] = set()
+            values: dict[str, list[float]] = {}
             for entry in entries:
-                metric_names.update(entry["aggregated"].keys())
-            aggregate: dict[str, float | None] = {}
-            aggregate_stats: dict[str, dict[str, Any]] = {}
-            for metric in sorted(metric_names):
-                vals = [
-                    entry["aggregated"][metric]
-                    for entry in entries
-                    if entry["aggregated"].get(metric) is not None
-                ]
-                aggregate[metric] = sum(vals) / len(vals) if vals else None
-                numeric_vals = _numeric_values(vals)
-                if numeric_vals is not None:
-                    aggregate_stats[metric] = _metric_stats(numeric_vals)
-            metrics_by_condition[hyp_id][cond_name] = aggregate
-            metrics_stats_by_condition[hyp_id][cond_name] = aggregate_stats
+                for metric, value in entry["aggregated"].items():
+                    if _is_number(value):
+                        values.setdefault(metric, []).append(float(value))
+            stats = {m: _metric_stats(v, runs=len(entries)) for m, v in sorted(values.items())}
+            metrics_by_condition[hyp_id][cond_name] = {m: s["mean"] for m, s in stats.items()}
+            metrics_stats_by_condition[hyp_id][cond_name] = stats
 
     return {
         "conditions": conditions,
         "metrics_by_condition": metrics_by_condition,
         "metrics_stats_by_condition": metrics_stats_by_condition,
     }
+
+
+def _run_payloads(
+    record: dict[str, Any], repo_root: Path, eval_dir: Path, seed_dir: Path, *, dry_run: bool
+) -> list[tuple[str, dict[str, Any]]]:
+    """Symlink a run's evaluator outputs under ``seed_dir`` and load their payloads."""
+    payloads: list[tuple[str, dict[str, Any]]] = []
+    first_eval_linked = False
+    for eval_item in record.get("evaluations", []):
+        eval_id = str(eval_item.get("id", "eval")).strip() or "eval"
+        if not eval_item.get("path"):
+            continue
+        eval_path = (repo_root / str(eval_item["path"])).resolve()
+        if not eval_path.exists():
+            continue
+        eval_target_dir = eval_dir / eval_id
+        if not dry_run:
+            eval_target_dir.mkdir(parents=True, exist_ok=True)
+        create_relative_symlink(eval_path, eval_target_dir / eval_path.name, dry_run=dry_run)
+        if not first_eval_linked:
+            create_relative_symlink(eval_path, seed_dir / "eval.json", dry_run=dry_run)
+            first_eval_linked = True
+        payload = _load_eval_payload(eval_path)
+        if payload is not None:
+            payloads.append((eval_id, payload))
+
+    reused_eval = (record.get("reused") or {}).get("eval")
+    if not payloads and reused_eval:
+        payload = _load_eval_payload((repo_root / str(reused_eval)).resolve())
+        if payload is not None:
+            payloads.append(("reused_eval", payload))
+    return payloads
 
 
 def organize_study_outputs(
@@ -336,8 +382,9 @@ def organize_study_outputs(
     study = study_data["study"]
     study_name = str(study["name"]).strip()
     study_id = resolve_study_id(study)
-    study_root = repo_root / "experiments" / "studies" / study_id
-    organized_root = output_root or (study_root / "generated" / "organized")
+    organized_root = output_root or (
+        repo_root / study_workspace(study_id) / "generated" / "organized"
+    )
 
     if clean and organized_root.exists() and not dry_run:
         shutil.rmtree(organized_root)
@@ -379,13 +426,12 @@ def organize_study_outputs(
             for record in cond_records:
                 scenario = str(record.get("scenario", "")).strip() or "scenario"
                 seed = record.get("seed")
-                seed_tag = f"seed_{seed}" if seed is not None else "seed_default"
-                seed_dir = hyp_dir / cond_id / scenario / seed_tag
+                seed_dir = organized_root / matrix_cell(
+                    hyp_id, cond_id, scenario, seed if seed is not None else "default"
+                )
 
                 run_dir_raw = record.get("run_dir") or record.get("simulation_output_path")
-                run_dir = Path(str(run_dir_raw)) if run_dir_raw else None
-                if run_dir is not None and not run_dir.is_absolute():
-                    run_dir = (repo_root / run_dir).resolve()
+                run_dir = (repo_root / str(run_dir_raw)).resolve() if run_dir_raw else None
 
                 if not dry_run:
                     seed_dir.mkdir(parents=True, exist_ok=True)
@@ -407,7 +453,7 @@ def organize_study_outputs(
                     "eval_paths": record.get("eval_paths", {}),
                 }
                 if run_dir is not None:
-                    metadata.update(extract_run_metadata(run_dir))
+                    metadata.update(extract_run_metadata(run_dir, record.get("command")))
                 write_yaml(seed_dir / "config.yaml", metadata, dry_run=dry_run)
 
                 if run_dir is not None and run_dir.exists():
@@ -417,47 +463,9 @@ def organize_study_outputs(
                 if not dry_run:
                     eval_dir.mkdir(parents=True, exist_ok=True)
 
-                # Single pass over the evaluations: resolve each eval_path once,
-                # then symlink it and load its payload (a non-file payload is
-                # skipped by _load_eval_payload, matching the prior exists()
-                # gate on the symlink side).
-                first_eval_linked = False
-                payloads: list[dict[str, Any]] = []
-                for eval_item in record.get("evaluations", []):
-                    eval_id = str(eval_item.get("id", "eval")).strip() or "eval"
-                    eval_path_raw = eval_item.get("path")
-                    if not eval_path_raw:
-                        continue
-                    eval_path = Path(str(eval_path_raw))
-                    if not eval_path.is_absolute():
-                        eval_path = (repo_root / eval_path).resolve()
-                    if not eval_path.exists():
-                        continue
-
-                    eval_target_dir = eval_dir / eval_id
-                    if not dry_run:
-                        eval_target_dir.mkdir(parents=True, exist_ok=True)
-                    create_relative_symlink(
-                        eval_path, eval_target_dir / eval_path.name, dry_run=dry_run
-                    )
-
-                    if not first_eval_linked:
-                        create_relative_symlink(eval_path, seed_dir / "eval.json", dry_run=dry_run)
-                        first_eval_linked = True
-
-                    payload = _load_eval_payload(eval_path)
-                    if payload is not None:
-                        payloads.append(payload)
-
-                if not payloads and record.get("reused", {}).get("eval"):
-                    reused_eval = Path(str(record["reused"]["eval"]))
-                    if not reused_eval.is_absolute():
-                        reused_eval = (repo_root / reused_eval).resolve()
-                    payload = _load_eval_payload(reused_eval)
-                    if payload is not None:
-                        payloads.append(payload)
-
-                combined = _combine_eval_payloads(payloads)
+                combined = _combine_eval_payloads(
+                    _run_payloads(record, repo_root, eval_dir, seed_dir, dry_run=dry_run)
+                )
                 combined["_meta"] = {
                     "hypothesis": hyp_id,
                     "condition": cond_id,
@@ -476,13 +484,12 @@ def organize_study_outputs(
                         "status": record.get("status"),
                         "run_dir": str(run_dir) if run_dir is not None else None,
                         "eval_paths": record.get("eval_paths", {}),
-                        "agents": combined.get("agents", {}),
-                        "aggregated": combined.get("aggregated", {}),
-                        "aggregated_stats": combined.get("aggregated_stats", {}),
-                        "summary": combined.get("summary", {}),
+                        "agents": combined["agents"],
+                        "aggregated": combined["aggregated"],
+                        "summary": combined["summary"],
                     }
                 )
-                if combined.get("aggregated") or combined.get("summary"):
+                if combined["aggregated"] or combined["summary"]:
                     all_eval_payloads.append(combined)
 
         write_json(hyp_dir / "runs.json", hyp_rows, dry_run=dry_run)

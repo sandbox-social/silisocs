@@ -16,9 +16,9 @@ import threading
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-from silisocs.runtime.concurrency import EventLoopThread
 from silisocs.runtime.telemetry import resolve_configured_worker_cap
 from silisocs.runtime.types import ActionOutput, ActionSpec
+from silisocs.simulation_engines.executors import build_turn_executor
 from silisocs.simulation_engines.policies.factory import build_turn_policy
 from silisocs.simulation_engines.policies.loops import FixedStepsLoopStrategy
 from silisocs.simulation_engines.policies.steps import BaseStepStrategy
@@ -112,24 +112,13 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
         self._action_phase_cap: int | None = None
         self._gm_locks: dict[int, threading.Lock] = {}
         self._gm_locks_guard = threading.Lock()
-        self._gm_sems: dict[int, threading.BoundedSemaphore] = {}
-        self._gm_async_sems: dict[int, asyncio.Semaphore] = {}
+        self._gm_sems: dict[int, Any] = {}
         self._gm_sems_guard = threading.Lock()
         self._initialization_context: Any | None = None
         # Turn executor: "threads" (one pool worker per in-flight turn, the
         # default) or "asyncio" (turns are coroutines on one background event
-        # loop; sync agents/policies hop to helper threads via to_thread). The
-        # worker-limit envelope keeps its meaning — max concurrent turns —
-        # enforced as an asyncio.Semaphore instead of pool size.
-        executor_mode = str(executor or "threads").strip().lower()
-        if executor_mode not in {"threads", "asyncio"}:
-            raise ValueError(
-                f"Unknown sim.engine.executor={executor!r}; use 'threads' or 'asyncio'."
-            )
-        self._async_turns = executor_mode == "asyncio"
-        self._loop_runner: EventLoopThread | None = None
-        self._loop_runner_guard = threading.Lock()
-        self._async_gate: asyncio.Semaphore | None = None
+        # loop). The worker-limit envelope means max concurrent turns in both.
+        self._executor = build_turn_executor(executor)
 
     def _gm_lock(self, game_master: Any) -> threading.Lock:
         key = id(game_master)
@@ -345,32 +334,9 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
             verbose=verbose,
         )
 
-    def _ensure_loop_runner(self) -> EventLoopThread:
-        """Lazily start (or restart) the asyncio executor's event-loop thread.
-
-        Double-checked under ``_loop_runner_guard`` (mirroring ``_gm_lock`` /
-        ``_gm_semaphore``): the concurrent multi-GM path drains from several
-        driver threads at once, and without the guard two of them could each
-        build a separate ``EventLoopThread`` on the first action phase — the
-        shared ``_async_gate`` / per-GM async semaphores would then be awaited on
-        two loops (a "bound to a different event loop" error) and the losing loop
-        thread would leak. The guard makes exactly one runner win.
-        """
-        runner = self._loop_runner
-        if runner is None or not runner.alive:
-            with self._loop_runner_guard:
-                runner = self._loop_runner
-                if runner is None or not runner.alive:
-                    runner = EventLoopThread()
-                    self._loop_runner = runner
-        return runner
-
-    def _shutdown_loop_runner(self) -> None:
-        with self._loop_runner_guard:
-            runner = self._loop_runner
-            self._loop_runner = None
-        if runner is not None:
-            runner.shutdown()
+    def close(self) -> None:
+        """Release the turn executor (its pool or event-loop thread); safe to repeat."""
+        self._executor.close()
 
     def run_loop(
         self,
@@ -393,7 +359,7 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
                 checkpoint_callback=checkpoint_callback,
             )
         finally:
-            # The asyncio executor's loop thread (if one was started) is daemon,
-            # but shut it down deterministically with the run. Steps driven
-            # outside run_loop (tests, custom callers) rely on the daemon flag.
-            self._shutdown_loop_runner()
+            # Release executor resources deterministically with the run. Steps
+            # driven outside run_loop (tests, custom callers) call close() or rely
+            # on the pool/loop threads never blocking interpreter exit.
+            self.close()

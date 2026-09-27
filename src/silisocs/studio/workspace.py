@@ -68,6 +68,10 @@ def _source_id(path: Path) -> str:
     return hashlib.sha256(str(path).encode()).hexdigest()[:12]
 
 
+def _import_roots(path: Path) -> list[str]:
+    return [str(root) for root in (path / "src", path) if root.is_dir()]
+
+
 def _scenario_root(path: Path) -> Path:
     nested = path / "scenarios"
     if nested.is_dir():
@@ -299,7 +303,10 @@ class WorkspaceCatalog:
         self.state_path = Path(state_dir).expanduser().resolve() / "repositories.yaml"
         self._sources: dict[str, RepositorySource] = {}
         self._extension_cache: dict[str, dict[str, set[str]]] = {}
-        self._extension_lock = threading.RLock()
+        # Guards both the source map (mutated by add/rename/remove while request
+        # threads iterate it) and the extension cache.
+        self._lock = threading.RLock()
+        self._import_roots: dict[str, list[str]] = {}  # the sys.path entries each source added
         self.discovery_errors: dict[str, list[str]] = {}
         self._add_source(self.repository_root, primary=True)
         for stored_path, nickname in self._stored_sources():
@@ -372,12 +379,14 @@ class WorkspaceCatalog:
             ),
             primary=primary,
         )
-        self._sources[source.id] = source
-        # The path was explicitly trusted. Make its packages available only when
-        # an existing class-path seam later imports a selected implementation.
-        for import_root in (resolved / "src", resolved):
-            if import_root.is_dir() and str(import_root) not in sys.path:
-                sys.path.insert(0, str(import_root))
+        with self._lock:
+            self._sources[source.id] = source
+        # The path was explicitly trusted. Make its packages importable only when
+        # an existing class-path seam later imports a selected implementation —
+        # appended, so a project module can never shadow an installed package.
+        added = [root for root in _import_roots(resolved) if root not in sys.path]
+        sys.path.extend(added)
+        self._import_roots.setdefault(source.id, []).extend(added)
         return source
 
     def _persist(self) -> None:
@@ -397,9 +406,9 @@ class WorkspaceCatalog:
     @property
     def sources(self) -> tuple[RepositorySource, ...]:
         """Return configured sources with the primary workspace first."""
-        return tuple(
-            sorted(self._sources.values(), key=lambda item: (not item.primary, item.label))
-        )
+        with self._lock:
+            sources = tuple(self._sources.values())
+        return tuple(sorted(sources, key=lambda item: (not item.primary, item.label)))
 
     def source(self, source_id: str | None = None) -> RepositorySource:
         """Resolve one source id, defaulting to the primary workspace."""
@@ -411,35 +420,41 @@ class WorkspaceCatalog:
 
     def add(self, path: str | Path, *, nickname: str = "") -> RepositorySource:
         """Trust and persist an additional project repository."""
-        source = self._add_source(Path(path), nickname=nickname)
-        self._extension_cache.pop(source.id, None)
-        self._persist()
+        with self._lock:
+            source = self._add_source(Path(path), nickname=nickname)
+            self._extension_cache.pop(source.id, None)
+            self._persist()
         return source
 
     def rename(self, source_id: str, nickname: str) -> RepositorySource:
         """Rename a connected repository without changing its runtime identity."""
-        source = self.source(source_id)
-        if source.primary:
-            raise ValueError("The primary workspace repository cannot be renamed")
-        renamed = RepositorySource(
-            id=source.id,
-            path=source.path,
-            scenario_root=source.scenario_root,
-            label=self._nickname(nickname, source.path, source_id=source.id),
-        )
-        self._sources[source.id] = renamed
-        self._persist()
+        with self._lock:
+            source = self.source(source_id)
+            if source.primary:
+                raise ValueError("The primary workspace repository cannot be renamed")
+            renamed = RepositorySource(
+                id=source.id,
+                path=source.path,
+                scenario_root=source.scenario_root,
+                label=self._nickname(nickname, source.path, source_id=source.id),
+            )
+            self._sources[source.id] = renamed
+            self._persist()
         return renamed
 
     def remove(self, source_id: str) -> None:
         """Disconnect a non-primary repository."""
-        source = self.source(source_id)
-        if source.primary:
-            raise ValueError("The primary workspace repository cannot be removed")
-        del self._sources[source.id]
-        self._extension_cache.pop(source.id, None)
-        self.discovery_errors.pop(source.id, None)
-        self._persist()
+        with self._lock:
+            source = self.source(source_id)
+            if source.primary:
+                raise ValueError("The primary workspace repository cannot be removed")
+            del self._sources[source.id]
+            self._extension_cache.pop(source.id, None)
+            self.discovery_errors.pop(source.id, None)
+            self._persist()
+        for import_root in self._import_roots.pop(source.id, []):
+            if import_root in sys.path:
+                sys.path.remove(import_root)
 
     def scenario_repository(self, source_id: str | None = None) -> ScenarioRepository:
         """Return the scenario document store for one source."""
@@ -463,7 +478,7 @@ class WorkspaceCatalog:
 
     def extension_catalog(self) -> dict[str, list[dict[str, str]]]:
         """Return discovered extension values grouped by runtime contract."""
-        with self._extension_lock:
+        with self._lock:
             catalog: dict[str, list[dict[str, str]]] = defaultdict(list)
             for source in self.sources:
                 values_by_kind = self._extension_cache.get(source.id)
@@ -491,7 +506,7 @@ class WorkspaceCatalog:
 
     def refresh_extensions(self) -> None:
         """Discard discovery caches so changed project code is scanned again."""
-        with self._extension_lock:
+        with self._lock:
             self._extension_cache.clear()
             self.discovery_errors.clear()
 

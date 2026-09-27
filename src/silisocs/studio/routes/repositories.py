@@ -9,6 +9,7 @@
 
 from fastapi import APIRouter, HTTPException, Request
 
+from silisocs.studio.routes.params import JsonObject
 from silisocs.studio.state import studio_state
 
 router = APIRouter()
@@ -25,9 +26,8 @@ def api_repositories(request: Request):
 
 
 @router.post("/api/repositories")
-async def api_add_repository(request: Request):
+def api_add_repository(request: Request, payload: JsonObject):
     workspace = studio_state(request).workspace
-    payload = await request.json()
     try:
         source = workspace.add(
             str(payload.get("path") or ""),
@@ -43,8 +43,7 @@ async def api_add_repository(request: Request):
 
 
 @router.patch("/api/repositories/{source_id}")
-async def api_rename_repository(request: Request, source_id: str):
-    payload = await request.json()
+def api_rename_repository(request: Request, source_id: str, payload: JsonObject):
     try:
         source = studio_state(request).workspace.rename(
             source_id, str(payload.get("nickname") or "")

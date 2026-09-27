@@ -8,9 +8,9 @@ pip install "silisocs[studio]"
 silisocs-studio --output-root outputs --port 8765
 ```
 
-Open `http://127.0.0.1:8765`. The API is available at `/api/docs`.
-Localhost mutations require no configuration. Binding beyond localhost requires
-`STUDIO_AUTH_TOKEN`; Studio sends the browser-stored value as a Bearer token.
+Open the tokenized URL it prints (`http://127.0.0.1:8765/?token=…`). The API is
+available at `/api/docs`. Every request — reads and writes, localhost included —
+needs that token; see [Access control](#access-control).
 
 ## Product workflow
 
@@ -38,7 +38,13 @@ what they mean everywhere else; the [Glossary](glossary.md) defines each once
    run's page — including live Watch panels — is available while it executes,
    with event streams discovered live; the final manifest replaces it on
    completion. In a multi-GM run the Watch ribbon's action counter breaks down
-   per game master.
+   per game master. The job stream (`GET /api/jobs/<id>/stream`) resumes the
+   process log at `?log_offset=` — pages render the log's tail and stream from
+   its end, so no line appears twice — carries server-worded labels (episodes
+   are shown 1-based), and sends a keepalive comment while idle. Live panels
+   refresh at most every few seconds. A study job's stream counts every
+   replicate's events below the study directory, which drives the live board.
+   `GET /api/jobs/<id>` names the job's run (`run_id`) once its manifest exists.
 4. **Runs**: inspect manifest health (the [run-health counters](usage.md#run-health))
    and provenance, open a backend-declared platform visualizer, render analysis
    views, compare the effective config to the scenario baseline (rendered from the
@@ -107,7 +113,12 @@ and any discovery notice. Refresh discovery after changing project code.
 
 Scenario saves remain in their source repository. Launches include every
 connected project's root and `src/` on `PYTHONPATH`, and execute from the
-scenario's project root. Study scenario selection also derives its config path
+scenario's project root: `POST /api/launch` with `{"scenario": <name>, "source":
+<repository id>}` runs that repository's own `conf/`. A launch's `output_dir`
+(payload field or override) must lie inside Studio's output root — a relative
+path is relative to it — because Studio indexes only that root. Inside Studio's
+own process a connected project is *appended* to `sys.path`, so it can never
+shadow an installed package, and disconnecting it removes it again. Study scenario selection also derives its config path
 and generic `working_directory` from that source, so project-relative data
 continues to resolve.
 
@@ -143,6 +154,19 @@ polls `/api/viewers/<run id>/<backend>/status`, which reports `starting` until
 the port actually accepts connections and `failed` (with the exit code) if the
 process dies.
 
+The visualizer is always read from the backend **class** installed in Studio's
+process — a built-in type, or the class a run's manifest names (it must import as
+a `BackendApp` subclass). A manifest only names the backend and its database
+(which must lie inside the run directory); it can never supply the factory or
+module itself, so a shared or downloaded run directory cannot make Studio import
+or execute anything of its choosing.
+
+The Platform tab shows an embedded viewer in a sandboxed (opaque-origin) iframe:
+viewer pages never share Studio's origin or session cookie. The mount URL carries
+a per-viewer capability segment (`/viewers/<capability>/<run id>/<backend>/`)
+that authorizes read-only `GET`s of that one viewer, and its responses allow
+cross-origin reads so the sandboxed page can fetch its own API.
+
 A backend that has no database or visualizer remains fully usable; the Platform
 tab shows a capability-aware empty state.
 
@@ -165,6 +189,11 @@ The buttons `POST /api/jobs/<id>/control`, which writes the run's control file;
 the runner's `control_file` controller polls it and gates the loop. The client
 derives the absolute target episode from the `step_started` / `step_finished`
 events the existing SSE stream already emits, so no new stream is introduced.
+Interactive runs are driven by hand and take **no** `--max-concurrent-runs`
+slot: a run holding between episodes costs no compute, and counting it would let
+a paused parent starve the branches queued behind it. The limit governs
+unattended runs (a study job takes one slot per concurrent replicate). Pressing
+**End run** while an interactive run is still queued simply never starts it.
 Controls exist only while a job is live: they are not rendered for a job that has
 already finished, they disappear when the stream's `done` event arrives, and a
 control `POST` against a terminal job is refused with `422` rather than writing to
@@ -183,7 +212,9 @@ complete. The HTTP surface separates validation from launch:
 - `POST /api/runs/{run_id}/branches/plan` checks the source checkpoint, branch
   mode, and override syntax without launching a process.
 - `POST /api/runs/{run_id}/branches` plans the complete batch, then queues one
-  or more children. A batch of up to 32 branches is accepted.
+  or more children. A batch of up to 32 branches is accepted; the checkpoint is
+  resolved once, so every sibling starts from the same step even while the
+  parent is still writing checkpoints.
 
 Requests use `checkpoint_step`, `mode` (`exact` or `resample`), and Hydra
 `overrides`. The launch endpoint also accepts `branches: [...]`, `interactive`,
@@ -199,7 +230,10 @@ parameters can change directly; component-class changes are accepted only when
 both sides are stateless. This makes new custom configuration branchable without
 editing Studio or the branch
 planner. This authoritative runtime check happens inside the child process after
-normal config composition. A branch run's Overview tab shows its parent,
+normal config composition, and also rejects config that drifted from the parent's
+`effective_config.yaml` without a matching override (for example, a scenario file
+edited since the parent ran); see
+[Independent branches](configuration.md#independent-branches). A branch run's Overview tab shows its parent,
 siblings, and current trajectory without scanning unrelated output directories.
 
 ### Analysis panels and views
@@ -396,9 +430,8 @@ clients, static assets, and `/api/ready` itself are never held. A workspace
 small enough to index within a short grace period never shows the screen at
 all.
 
-The warming screen is served *behind* the authorization middleware, so a
-token-protected Studio answers an unauthorized request with `401` whether it is
-warm or not.
+The warming screen is served *behind* the authorization middleware, so an
+unauthorized request is answered with `401` whether Studio is warm or not.
 
 ## Templates and client assets
 
@@ -414,7 +447,7 @@ add the shared `composer.js` alongside `scenario.js` / `study.js`.
 
 ```html
 <script type="application/json" id="studio-page-data">{{ {
-  'page': 'run', 'runApi': '/api/runs/' ~ record.id,
+  'page': 'run', 'viewerApi': '/api/viewers/' ~ record.id,
   'paletteCommands': [...],
 }|tojson }}</script>
 <script src="/assets/runs.js"></script>
@@ -429,7 +462,7 @@ never reconstructs a route from an id.
 |-------|-----------|------|
 | `boot.js` | every page (`<head>`) | theme before first paint, palette-command queue, `studioPageData()` |
 | `panels.js` | every page (`<head>`) | the one **client** panel renderer + hydration of server-rendered figures/networks |
-| `studio.js` | every page (`<head>`) | shell: auth-attaching `fetch`, `apiFetch`/`apiError`/`withBusy`, theme toggle, toasts, command palette, repositories/settings, home observatory |
+| `studio.js` | every page (`<head>`) | shell: `apiFetch`/`apiError`/`withBusy`, viewer-iframe sandboxing, theme toggle, toasts, command palette, repositories/settings, home observatory |
 | `runs.js` | run archive, run page, live page | platform viewer, process log, Watch stream, interactive run control |
 | `composer.js` | scenario composer, study page | the half both editors are the same program in: dirty state + unload guard, the compose round trip, the optimistic save/409-conflict flow |
 | `scenario.js` | scenario composer | form ⇄ YAML mirror, deferred choices, preflight, launch, history |
@@ -475,17 +508,35 @@ run page's tabs, failing on any `console.error` or uncaught page error. It
 names a working browser — `demo/README.md` in the repository covers how to run
 it locally.
 
-## Deployment
+## Access control
 
-Studio is a local, single-user workspace by default. For a shared lab host:
+Launching a run executes code, so Studio trusts no request for where it comes
+from — on a shared machine every other user is "localhost" too.
+
+- **A token on every request.** `silisocs-studio` uses `STUDIO_AUTH_TOKEN` when
+  set, otherwise generates a random token at startup, and prints the tokenized
+  URL (`http://127.0.0.1:8765/?token=…`). Opening it trades the token for an
+  httponly session cookie and redirects to the same URL without the token, so the
+  secret never lands in history or copied links. Scripts send
+  `Authorization: Bearer <token>` instead. Programmatic `create_app()` callers
+  pass `auth_token=` or read the generated one from `app.state.studio.auth_token`.
+- **A Host allowlist.** Studio answers only to `localhost`, `127.0.0.1`, `::1`,
+  the `--host` it was bound to (plus the machine's own names when bound to
+  `0.0.0.0`/`::`), and any `--allow-host <name>`; other `Host` headers get `400`.
+  This is what defeats DNS rebinding, where a hostile page re-points its own name
+  at `127.0.0.1` to look same-origin.
+- **Same-origin only.** A request whose `Origin` is not Studio's own
+  (another site, or another port on this machine) gets `403`.
+
+For a shared lab host:
 
 ```sh
 export STUDIO_AUTH_TOKEN="$(openssl rand -hex 24)"
-silisocs-studio --host 0.0.0.0 --port 8765
+silisocs-studio --host 0.0.0.0 --port 8765 --allow-host lab.example.org
 ```
 
-Put TLS and identity at the reverse proxy. Studio deliberately does not add an
-account or tenancy model.
+Put TLS and identity at the reverse proxy (add its public name with
+`--allow-host`). Studio deliberately does not add an account or tenancy model.
 
 ## Visual consistency
 

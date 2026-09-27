@@ -65,6 +65,10 @@ the checkout, then diffs the authored YAML against the committed
 gitignored `generated/` and `runs/` directories before recording. Neither stage
 changes tracked source files.
 
+Studio requires a token on every request, so `run_all.sh` generates one, starts
+each Studio server with it as `STUDIO_AUTH_TOKEN`, and hands it to the recorders
+as `STUDIO_TOKEN`. To run a recorder by hand, pass the token your Studio printed.
+
 ## Dependency boundary
 
 The recording stack is repository tooling, not a library feature:
@@ -119,11 +123,12 @@ The browser is resolved from `SILISOCS_SMOKE_CHROME`, then `CHROME`, then
 candidate must actually answer `--version`. With none of them working the test
 **skips** — that is the CI default, and no host without a browser ever fails.
 
-To watch it happen, or to point it at a Studio you started yourself:
+To watch it happen, or to point it at a Studio you started yourself (its token
+is the `?token=` value `silisocs-studio` printed):
 
 ```sh
-SMOKE_HEADED=1 STUDIO_URL=http://127.0.0.1:8765 CHROME=/path/to/chromium \
-    node demo/smoke_studio.mjs
+SMOKE_HEADED=1 STUDIO_URL=http://127.0.0.1:8765 STUDIO_TOKEN=<token> \
+    CHROME=/path/to/chromium node demo/smoke_studio.mjs
 ```
 
 ## Editing the videos

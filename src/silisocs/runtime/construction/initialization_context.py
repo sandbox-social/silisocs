@@ -40,7 +40,8 @@ def build_initializer_context(
             cfg, "agents.persona_pipeline.defaults.shared_memories"
         )
 
-    shared_memories = _normalize_memories(shared_memories_cfg)
+    shared_memories = tuple(_normalize_memories(shared_memories_cfg))
+    player_shared_memories: dict[str, tuple[str, ...]] = {}
     player_specific_memories: dict[str, tuple[str, ...]] = {}
     player_specific_context: dict[str, str] = {}
     sim_roles: dict[str, str] = {}
@@ -58,12 +59,14 @@ def build_initializer_context(
             sim_roles[agent_name] = str(sim_role.get("name", ""))
         agent_flow_tags[agent_name] = final_flow_tags[agent_name]
         agent_bios[agent_name] = str(agent.params.get("bio", ""))
-        for memory in _normalize_memories(agent.params.get("shared_memories", [])):
-            if memory not in shared_memories:
-                shared_memories.append(memory)
+        # An agent's ``shared_memories`` param is its class's block (persona defaults
+        # plus class-level); it is shared within that class, not across the run.
+        own_shared = _normalize_memories(agent.params.get("shared_memories", []))
+        player_shared_memories[agent_name] = tuple(dict.fromkeys((*shared_memories, *own_shared)))
 
     return InitializationContext(
-        shared_memories=tuple(shared_memories),
+        shared_memories=shared_memories,
+        player_shared_memories=player_shared_memories,
         player_specific_memories=player_specific_memories,
         player_specific_context=player_specific_context,
         sim_roles=sim_roles,

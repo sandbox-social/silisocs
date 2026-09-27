@@ -88,3 +88,135 @@ def test_sample_structured_falls_back_to_json_object_on_bad_request(monkeypatch)
     out = model.sample_structured("prompt", {"title": "t", "type": "object"})
     assert out == {"k": 1}
     assert create.call_count == 2  # schema attempt + fallback attempt, no extra retries
+
+
+def _status_error(cls: type[openai.APIStatusError], status: int) -> openai.APIStatusError:
+    request = httpx.Request("POST", "http://x")
+    return cls("err", response=httpx.Response(status, request=request), body=None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _status_error(openai.AuthenticationError, 401),
+        _status_error(openai.NotFoundError, 404),
+        _status_error(openai.BadRequestError, 400),
+    ],
+    ids=["bad-key", "unknown-model", "bad-request"],
+)
+def test_permanent_api_errors_raise_at_once_even_for_catch_all_calls(error) -> None:
+    model = _model(max_retries=5)
+    create = MagicMock(side_effect=error)
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    with pytest.raises(type(error)):
+        model.sample_text("hi")
+    with pytest.raises(type(error)):
+        model.sample_tool_calls("hi", [{"type": "function", "function": {"name": "f"}}])
+
+    assert create.call_count == 2  # one attempt each, no backoff loop
+    assert model.get_retry_counters(phase="all")["failed_calls_total"] == 2
+
+
+def test_rate_limits_and_server_errors_are_retried() -> None:
+    model = _model(max_retries=5)
+    create = MagicMock(
+        side_effect=[
+            _status_error(openai.RateLimitError, 429),
+            _status_error(openai.InternalServerError, 503),
+            _text_response("ok"),
+        ]
+    )
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    assert model.sample_text("hi") == "ok"
+    assert create.call_count == 3
+
+
+def test_sdk_clients_do_not_retry_underneath_the_bounded_loop() -> None:
+    assert _model()._client.max_retries == 0
+
+
+def _tool_response(name: str | None) -> MagicMock:
+    resp = _text_response("")
+    call = MagicMock()
+    call.function.name = name
+    call.function.arguments = "{}"
+    resp.choices[0].message.tool_calls = [call] if name else []
+    resp.usage = MagicMock(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+    return resp
+
+
+def test_a_retried_tool_call_counts_one_call_and_every_billed_token() -> None:
+    model = _model(max_retries=3)
+    model._temperature = 0.2
+    create = MagicMock(side_effect=[_tool_response(None), _tool_response("f")])
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    calls = model.sample_tool_calls("hi", [{"type": "function", "function": {"name": "f"}}])
+
+    assert [call.name for call in calls] == ["f"]
+    assert model.get_retry_counters(phase="all") == {
+        "calls_total": 1,
+        "failed_calls_total": 0,
+        "retries_total": 1,
+    }
+    assert model.get_usage_counters()["prompt_tokens"] == 20  # both billed attempts
+    assert create.call_args.kwargs["temperature"] == 0.2  # sim.llm.temperature, not 0.5
+
+
+def test_structured_output_meters_a_billed_reply_it_cannot_parse() -> None:
+    model = _model(max_retries=1)
+    bad, good = _text_response("not json"), _text_response(json.dumps({"k": 1}))
+    for resp in (bad, good):
+        resp.usage = MagicMock(prompt_tokens=7, completion_tokens=1, total_tokens=8)
+    model._client = MagicMock()
+    model._client.chat.completions.create = MagicMock(side_effect=[bad, good])
+
+    assert model.sample_structured("p", {"title": "t", "type": "object"}) == {"k": 1}
+    assert model.get_usage_counters()["prompt_tokens"] == 14
+
+
+def test_usage_lands_in_the_calling_turn_phase_not_the_model_wide_one() -> None:
+    model = _model()
+    resp = _text_response("ok")
+    resp.usage = MagicMock(prompt_tokens=5, completion_tokens=1, total_tokens=6)
+    model._client = MagicMock()
+    model._client.chat.completions.create = MagicMock(return_value=resp)
+    model.set_retry_phase("probe")  # a concurrent sweep's model-wide bracket
+
+    model.set_runtime_context(agent_name="a", phase="action")
+    model.sample_text("hi")
+    model.clear_runtime_context()
+
+    assert model.get_usage_counters("action")["prompt_tokens"] == 5
+    assert model.get_usage_counters("probe")["prompt_tokens"] == 0
+
+
+def test_empty_choice_reply_is_an_unmatched_attempt_not_a_crash() -> None:
+    from silisocs.runtime.language_models.base import extract_choice_response
+
+    assert extract_choice_response("  \n ") == ""
+
+
+def test_openai_compatible_never_sends_the_openai_key(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    model = OpenAICompatibleLanguageModel(model_name="x", api_base="http://third.party/v1")
+    assert model._client.api_key != "sk-openai-secret"
+
+
+def test_openai_provider_honors_api_base(monkeypatch) -> None:
+    from silisocs.runtime.language_models import select_large_language_model
+
+    model = select_large_language_model(
+        "gpt-4o-mini",
+        "log.jsonl",
+        False,
+        provider="openai",
+        api_key="k",
+        api_base="http://proxy.local/v1",
+    )
+    assert str(model._client.base_url).startswith("http://proxy.local/v1")

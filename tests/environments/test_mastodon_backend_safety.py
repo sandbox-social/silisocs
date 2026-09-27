@@ -110,7 +110,8 @@ def test_mastodon_user_mapping_clears_server_only_with_reset_flag() -> None:
 
     app.set_user_mapping({"Alice Smith": "user0001", "Bob Jones": "user0002"})
 
-    assert calls == [("check_env", None), ("clear", 3)]
+    # Exactly the run's accounts are reset — never one more.
+    assert calls == [("check_env", None), ("clear", 2)]
 
 
 def test_mastodon_actions_tolerate_missing_action_logger() -> None:
@@ -226,6 +227,7 @@ def test_mastodon_failed_live_op_leaves_no_committed_row() -> None:
 
     logger = Logger()
     ops = SimpleNamespace(
+        relationship=lambda _u, _t: {},  # not yet following/blocking
         follow=_boom,
         block_user=_boom,
         update_bio=_boom,
@@ -239,9 +241,13 @@ def test_mastodon_failed_live_op_leaves_no_committed_row() -> None:
         (
             "follow_user",
             {"agent_name": "Alice Smith", "target_user": "Bob Jones"},
-            "Error following",
+            "Error trying to follow",
         ),
-        ("block_user", {"agent_name": "Alice Smith", "target_user": "Bob Jones"}, "Error blocking"),
+        (
+            "block_user",
+            {"agent_name": "Alice Smith", "target_user": "Bob Jones"},
+            "Error trying to block",
+        ),
         (
             "update_profile",
             {"agent_name": "Alice Smith", "bio": "new bio"},

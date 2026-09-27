@@ -1,3 +1,93 @@
+## Unreleased
+
+### 💥 BREAKING CHANGES
+
+- **config**: rename `output_rootname` to `output_dir` with a migration error (checkpoint schema v7)
+- **runtime**: `silisocs.runtime.execution.concurrency` moved to `silisocs.runtime.concurrency`
+- **backends**: unexpected action failures re-raise and count; `@app_action` rejects unannotated parameters; a recommender that fails to initialize raises
+- **engine**: an explicit `flow_order: []` means no serial prefix
+- **runtime**: a fresh run refuses a used `output_dir`; auto-resume refuses config drift; checkpoint schema v8 (JSON RNG state, v7 still resumes)
+- **studio**: every request needs the printed token (no localhost bypass)
+- **agents**: persona params are strict (offered fields only reach classes that declare them); OpenClaw raises until its transport exists
+- **studies**: unknown `run_defaults` keys and planner-owned override keys raise
+- See [docs/upgrading.md](docs/upgrading.md) → "0.4.0 to 0.5.0" for migrations
+
+### ✨ Features
+
+- **runtime,studio**: checkpoint branching from any saved step (`sim.checkpoint.source_step`), per-agent/per-flow action prompt templates, and the `reproduce` agent workflow
+- **demo**: add scenario and study product tours
+- **studio**: optimistic-concurrency saves that keep the author's YAML
+- **evaluations**: registry-driven probe scoring + out-of-tree seam tests
+- **runtime**: YAML-reachable extensibility — plugins, custom sources, control, health counters
+- **runtime**: programmatic run API — compose_config + run_simulation
+- **runtime,studio**: runner-emitted run_events.jsonl replaces liveness inference
+- **studio**: surface run failures, honest archive, remote-read auth, UI test hooks
+- **cli**: list human subcommands under --help and point tutorial at the docs site
+- **demo**: scripted production pipeline for the demo videos
+- **scenarios,studies**: bundled misinformation demo view, CTA study, and HTTP e2e
+
+### 🐛🚑️ Fixes
+
+- **security**: Studio no longer executes viewer code named by a run manifest; Host/Origin allowlist blocks DNS rebinding; sandboxed viewers; checkpoints never unpickle; secrets masked in Hydra snapshots and checkpoints; harness proxy tokens are random; `.dockerignore` keeps `.env` out of images; OpenAI keys never sent to other endpoints
+- **backends**: omitted optional arguments get their defaults; `ValueError` rejects an action without counting it; one backend state lock serializes actions and in-memory observation; recommender rank order kept; username collisions raise; reddit hot score; counter/commit fixes across twitter, reddit, mastodon and the reference backends
+- **engines**: hash-seed-independent component order; stateless `fixed_order`; executor seam keeps thread/asyncio semantics identical; empty output ends a turn; per-flow filters reach harness tool bridges
+- **runtime**: permanent LLM errors fail fast; interrupted runs record `interrupted`; run lifecycle restores cwd/stdout and closes writers and backends; durable JSONL flush; old checkpoints resume again
+- **agents**: harness tool failures are counted; probes never run full harness turns; proxy streams SSE; class-scoped shared memories; Concordia tool/structured specs reach the agent
+- **studies,evaluations**: unbiased cross-seed means (`n_missing`); filtered and parallel runs merge instead of overwriting; exact Hydra override round-trip and precedence; one shared answer normalizer; submitit keeps filters; process-group timeouts
+- **studio**: async SSE with keepalive; queue and monitors survive errors; atomic job claims; PID-reuse safe; bounded caches; one job→run lookup
+- **branching**: capability and database-isolation checks run in the child; config drift is refused; branch-from-final-step refused
+- **mastodon**: never log generated credentials
+- **scenario-gen,studies,runtime**: creation workflows work end-to-end and fail loudly
+- **backends,gm,evaluations**: every silent failure now raises or counts
+- **studio**: surface every failure instead of a blank 500 or silence
+- **cli**: make --help safe and config errors exit cleanly
+- **config**: real cross-reference validation and loud construction errors
+- **config**: accept OpenAI-compatible preset providers in validation
+- **packaging,scenarios,demo**: honest dependencies, election assets, demo exits
+- **engines**: keep a control command that races engine startup
+- **backends**: name the entity and action in not-found errors
+- **studio,runtime**: policy-aware preflight activity estimate, atomic manifest write
+- **evaluations**: surface study metrics and completed runs on StudyArtifact
+- **studio**: make interactive holds, finished runs, and preflight honest
+- close findings from three adversarial branch reviews (runtime, studio, analysis, studies)
+
+### ♻️  Refactorings
+
+- **backends**: SocialBackendApp is a pure interface again
+- **backends**: push twitter/reddit duplication into the base classes
+- **runtime**: one strict instantiation contract for every class_path seam
+- **runtime**: kernel concurrency module, full layer contracts, blocking lint
+- **runtime,environments**: machine-enforced layering via import-linter
+- **studies**: split run_study into plan, execute, and cli modules
+- **studies,evaluations**: one copy of everything, dead code deleted
+- **engine,studio**: policies own their preflight estimates
+- **studio**: split app.py into per-area routers on app.state
+- **studio**: move inline template JS to static modules, two renderers
+- **studio**: split forms by startup cost, type the app state, slice routers by domain
+- **studio**: one client composer, one viewer poll, slim JSON islands
+- **tests**: tier the flat test directory into domain subpackages
+
+### ⚡️ Performance
+
+- **studio**: fast bind with a warming screen for cold workspaces
+
+### ✅🤡🧪 Tests
+
+- **studio**: browser-level smoke over the full launch flow
+
+### 🧱 Infrastructure
+
+- **ci**: cross-OS smoke job and install-from-wheel job
+- **release**: wheel invariant test, checkpoint version honesty, docs on PRs, navigable docs
+
+### 📝💡 Documentation
+
+- every audited claim now matches the code, with drift guards
+- make every first-run claim true, with a drift guard
+- consolidate study docs, one canonical slot idiom, slim AGENTS.md
+- glossary, correct golden-path facts, discoverable generators, AGENTS.md drift
+- end-to-end demo tutorial with bundled CLI and Studio videos
+
 ## v0.4.0 (2026-07-30)
 
 ### ✨ Features

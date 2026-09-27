@@ -115,7 +115,7 @@ def test_slurm_templates_are_public_safe() -> None:
     assert offenders == []
 
 
-def test_slurm_array_exports_all_current_filters_and_hooks() -> None:
+def test_slurm_array_exports_all_current_filters_and_hooks(tmp_path: Path) -> None:
     script = PROJECT_ROOT / "slurm_scripts" / "study-array-template.sh"
     result = subprocess.run(
         [
@@ -124,6 +124,8 @@ def test_slurm_array_exports_all_current_filters_and_hooks() -> None:
             "silisocs.studies.run_study",
             "--study",
             str(STUDY_ROOT / "study_template_v1" / "study.yaml"),
+            "--repo-root",
+            str(tmp_path),
             "slurm-array",
             "--base-script",
             str(script),
@@ -164,10 +166,13 @@ def test_slurm_array_exports_all_current_filters_and_hooks() -> None:
         in stdout
     )
     assert "RUNNER_PYTHON=/usr/bin/python" in stdout
-    assert "SILISOCS_HPC_SETUP_COMMAND=echo setup" in stdout
-    assert "SILISOCS_HPC_SERVER_COMMAND=echo server" in stdout
+    assert "SILISOCS_HPC_SETUP_COMMAND='echo setup'" in stdout
+    assert "SILISOCS_HPC_SERVER_COMMAND='echo server'" in stdout
     assert "SILISOCS_HPC_SERVER_READY_URL=http://127.0.0.1:8000/health" in stdout
     assert "SILISOCS_HPC_SERVER_TIMEOUT_SECONDS=42" in stdout
+    # Values travel in a sourced env file (sbatch --export splits on commas), and
+    # ALL keeps the submitting shell's environment (PATH, API keys) in the job.
+    assert "--export=ALL,SILISOCS_STUDY_ENV=" in stdout
 
 
 def test_submitit_job_commands_use_current_filters() -> None:
@@ -281,14 +286,9 @@ def test_study_artifact_metadata_reads_current_effective_config(tmp_path: Path) 
         ),
         encoding="utf-8",
     )
-    overrides_dir = run_dir / "configs" / "resource_market_001"
-    overrides_dir.mkdir(parents=True)
-    (overrides_dir / "overrides.yaml").write_text(
-        yaml.safe_dump(["world=resource_market", "seed=99"]),
-        encoding="utf-8",
-    )
+    command = ["python", "-m", "silisocs.runtime.runner", "seed=99", "run_name=a b"]
 
-    metadata = extract_run_metadata(run_dir, config_path="scenarios/resource_market/conf")
+    metadata = extract_run_metadata(run_dir, command)
 
     assert metadata["model_name"] == "scripted"
     assert metadata["model_config"] == "scripted"
@@ -297,17 +297,17 @@ def test_study_artifact_metadata_reads_current_effective_config(tmp_path: Path) 
     assert metadata["max_steps"] == 3
     assert metadata["num_agents"] == 2
     assert metadata["seed"] == 99
-    assert metadata["cli_overrides"] == ["world=resource_market", "seed=99"]
-    assert (
-        metadata["run_command"] == "uv run python -m silisocs.runtime.runner --config-path "
-        "scenarios/resource_market/conf world=resource_market seed=99"
-    )
+    # The exact argv the study launched, shell-quoted (not re-derived from a guess).
+    assert metadata["run_command"] == "python -m silisocs.runtime.runner seed=99 'run_name=a b'"
 
 
 def _study_with_seeds(seeds: object) -> dict:
     return {
         "schema_version": 1,
-        "study": {"name": "s", "run_defaults": {"scenario": "default", "num_steps": 1}},
+        "study": {
+            "name": "s",
+            "run_defaults": {"scenario": "default", "overrides": {"num_steps": 1}},
+        },
         "hypotheses": {
             "h_focus": {
                 "conditions": {

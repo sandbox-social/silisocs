@@ -13,17 +13,14 @@ import pytest
 from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.agents.harness.proxy import HarnessModelProxy, UsageAccumulator
 from silisocs.agents.harness.runtime import _upstream_from_model, setup_harness_proxy
+from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
 from silisocs.runtime.telemetry.engine_metrics import collect_usage_summary
 
 
-class _ScriptedModel:
-    """A model with no HTTP endpoint (like ScriptedLanguageModel)."""
-
-
-class _HttpModel:
-    _model_name = "gpt-4o-mini"
-    _api_base = "https://api.example.com/v1"
-    _api_key = "sk-real-key"
+def _http_model() -> OpenAILanguageModel:
+    return OpenAILanguageModel(
+        "gpt-4o-mini", api_key="sk-real-key", api_base="https://api.example.com/v1"
+    )
 
 
 class _CaptureLogger:
@@ -122,12 +119,12 @@ def test_pricing_applies_to_harness_usage() -> None:
 
 
 def test_upstream_from_scripted_model_is_scripted() -> None:
-    upstream = _upstream_from_model(_ScriptedModel())
+    upstream = _upstream_from_model(ScriptedLanguageModel())
     assert upstream["kind"] == "scripted"
 
 
 def test_upstream_from_http_model_forwards() -> None:
-    upstream = _upstream_from_model(_HttpModel())
+    upstream = _upstream_from_model(_http_model())
     assert upstream["kind"] == "http"
     assert upstream["base_url"] == "https://api.example.com/v1"
     assert upstream["api_key"] == "sk-real-key"
@@ -136,8 +133,8 @@ def test_upstream_from_http_model_forwards() -> None:
 
 def test_setup_harness_proxy_binds_agents_and_exposes_usage() -> None:
     agents = [
-        FakeHarnessAgent(_ScriptedModel(), name="Alice"),
-        FakeHarnessAgent(_ScriptedModel(), name="Bob"),
+        FakeHarnessAgent(ScriptedLanguageModel(), name="Alice"),
+        FakeHarnessAgent(ScriptedLanguageModel(), name="Bob"),
         object(),  # a non-harness object must be ignored
     ]
     proxy = setup_harness_proxy(agents)

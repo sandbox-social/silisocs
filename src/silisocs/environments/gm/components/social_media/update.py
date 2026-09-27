@@ -128,12 +128,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
             return
         log_fn = getattr(self.backend, "_log_action_event", None)
         if callable(log_fn):
-            try:
-                payload = dict(data)
-                payload.setdefault("step_count", self._step_count)
-                log_fn("system", label, payload)
-            except Exception:
-                logger.debug("Failed to log recsys diagnostic event: %s", label, exc_info=True)
+            log_fn("system", label, {"step_count": self._step_count, **data})
 
     def _current_episode(self) -> int | None:
         """Return current engine episode index when available."""
@@ -387,10 +382,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
         getter = getattr(backend, "recsys_active_types", None)
         if not callable(getter):
             return set()
-        try:
-            return {str(value).strip() for value in getter() if str(value).strip()}
-        except Exception:  # pragma: no cover - defensive
-            return set()
+        return {str(value).strip() for value in getter() if str(value).strip()}
 
     def get_state(self) -> dict[str, Any]:
         """Return serializable component state for checkpoints."""

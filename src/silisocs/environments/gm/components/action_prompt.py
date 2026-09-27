@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.agents.harness.bridge import ToolSurface
@@ -67,6 +67,16 @@ class DefaultActionPromptComponent(ActionPromptComponent):
             if context is not None
             else {}
         )
+        self._action_allowed: Callable[[str, str], bool] | None = None
+
+    def bind_action_filter(self, action_allowed: Callable[[str, str], bool]) -> None:
+        """Apply the GM resolve component's per-flow filter to harness Tool Bridges.
+
+        ``action_allowed(agent_name, action_name)`` is the check the resolve component
+        runs on native actions; a harness executes during ``act`` (before resolve), so
+        the surface must apply it itself.
+        """
+        self._action_allowed = action_allowed
 
     def _prompt_template(self, agent_name: str) -> str:
         if agent_name in self._agent_prompt_templates:
@@ -79,6 +89,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
             backend=self._backend,
             agent_name=agent_name,
             harness_logger=getattr(self._backend, "harness_logger", None),
+            action_allowed=self._action_allowed,
         )
         return ActionSpec(
             prompt=format_action_prompt(self._prompt_template(agent_name), agent_name),

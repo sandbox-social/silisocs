@@ -76,7 +76,10 @@ forwarded observation-settings bag.
 ### Built-in Next-Acting Components
 
 - `all_agents`: all agents are active each step.
-- `fixed_order`: one active agent in cyclic order.
+- `fixed_order`: one active agent per step in cyclic order — step `s` belongs to
+  `sequence[s % len(sequence)]`, which acts in whichever flow's batch (or chain
+  hop) it is a candidate of. Selection is a pure function of the step, so it is
+  stateless and replay-stable.
 
 This slot is the home of environment-derived selection. Config-derived activity
 models (`activity_probability`, `activity_markov`) are sim-level participation
@@ -194,7 +197,9 @@ when the constructor accepts them.
 - Initialize component: subclass `InitializeComponent` and implement
   `initialize(*, agents, gm_context, context) -> None`.
 - Next-acting component: subclass `NextActingComponent` and implement
-  `acting_agent_names() -> list[str]`.
+  `acting_agent_names() -> list[str]`. To select per batch or per step instead,
+  override `select_acting(candidates, *, step)` (the GM calls it once per
+  scheduled batch; its default delegates to `acting_agent_names()`).
 - Action-prompt component: subclass `ActionPromptComponent` and implement
   `action_prompt(agent_name) -> ActionSpec`.
 - Observe component: subclass `ObservationComponent` and implement
@@ -205,7 +210,9 @@ when the constructor accepts them.
   `update(*, step, agents, context=None) -> None`.
 
 Stateful components may override `get_state()` and `set_state(state)` for
-checkpoint resume. Keep backend domain state in the backend; component state is
+checkpoint resume — override both: restoring non-empty saved state onto a
+component that only inherits the no-op `set_state()` fails loudly rather than
+dropping it. Keep backend domain state in the backend; component state is
 for component-local cursors, caches, or policy state.
 
 **Social-only components must declare `requires_social_backend`.** A component
@@ -234,7 +241,7 @@ replacing a whole component while a run is live (used by the `swap_component`
 intervention). It rebuilds the component from its slot config with the GM's live
 wiring, then re-points both the typed slot attribute and the component registry.
 Only STATELESS components (empty `get_state()`) are swappable — a component that
-carries state (a `fixed_order` cursor, the recsys updater) is refused, and should
+carries state (e.g. the recsys updater) is refused, and should
 be retuned via `set_params` / the `set_component_params` intervention instead.
 The v1 whitelist is `observe` / `next_acting` / `update`; `resolve` and
 `action_prompt` are excluded because they are validated as a pair against the

@@ -9,38 +9,20 @@ turn).
 Routing is by agent name: the :class:`SurfaceRegistry` maps each agent to its currently
 bound surface (the adapter binds it right before dispatching the agent's WS turn, and
 clears it after). :class:`OpenClawMcpTools` holds the transport-free JSON-RPC core
-(``initialize`` / ``tools/list`` / ``tools/call``) so it is unit-testable in-process; the
-stdio/HTTP transport that wraps it for the live gateway is a thin, separately-run shell.
+(``initialize`` / ``tools/list`` / ``tools/call``) so it is unit-testable in-process.
+
+Not yet built: the transport. A gateway-spawned stdio server would be a separate process
+that cannot reach this process's registry, so the live path needs an MCP-over-HTTP
+server hosted inside the runner, authenticated per agent (see docs/harness_agents.md).
 """
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
-from silisocs.agents.harness.bridge import ToolSurface
+from silisocs.agents.harness.bridge import SurfaceRegistry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-
-
-class SurfaceRegistry:
-    """Thread-safe map of agent name -> the ToolSurface bound for its current turn."""
-
-    def __init__(self) -> None:
-        self._surfaces: dict[str, ToolSurface] = {}
-        self._lock = threading.Lock()
-
-    def bind(self, agent_name: str, surface: ToolSurface) -> None:
-        with self._lock:
-            self._surfaces[str(agent_name)] = surface
-
-    def clear(self, agent_name: str) -> None:
-        with self._lock:
-            self._surfaces.pop(str(agent_name), None)
-
-    def get(self, agent_name: str) -> ToolSurface | None:
-        with self._lock:
-            return self._surfaces.get(str(agent_name))
 
 
 def _to_mcp_tool(schema: dict[str, Any]) -> dict[str, Any]:

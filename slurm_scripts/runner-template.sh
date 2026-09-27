@@ -24,27 +24,40 @@ SILISOCS_HPC_SERVER_COMMAND="${SILISOCS_HPC_SERVER_COMMAND:-}"
 SILISOCS_HPC_SERVER_READY_URL="${SILISOCS_HPC_SERVER_READY_URL:-}"
 SILISOCS_HPC_SERVER_TIMEOUT_SECONDS="${SILISOCS_HPC_SERVER_TIMEOUT_SECONDS:-600}"
 
+# Run "$@" in the same login shell as the setup prelude, so what it sets up
+# (module load, venv activation) applies to the command.
+with_setup() {
+  if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
+    bash -lc "{ ${SILISOCS_HPC_SETUP_COMMAND}
+} && exec \"\$@\"" bash "$@"
+  else
+    "$@"
+  fi
+}
+
 cleanup() {
   if [[ -n "${SILISOCS_SERVER_PID:-}" ]]; then
-    kill "${SILISOCS_SERVER_PID}" >/dev/null 2>&1 || true
+    # The server leads its own session (setsid): kill the whole group.
+    kill -- "-${SILISOCS_SERVER_PID}" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
 cd "${REPO_ROOT}"
 
-if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
-  echo "Running SILISOCS_HPC_SETUP_COMMAND"
-  bash -lc "${SILISOCS_HPC_SETUP_COMMAND}"
-fi
-
 if [[ -n "${SILISOCS_HPC_SERVER_COMMAND}" ]]; then
   echo "Starting SILISOCS_HPC_SERVER_COMMAND"
-  bash -lc "${SILISOCS_HPC_SERVER_COMMAND}" &
+  SERVER_SCRIPT="${SILISOCS_HPC_SERVER_COMMAND}"
+  if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
+    SERVER_SCRIPT="{ ${SILISOCS_HPC_SETUP_COMMAND}
+} && ${SILISOCS_HPC_SERVER_COMMAND}"
+  fi
+  setsid bash -lc "${SERVER_SCRIPT}" &
   SILISOCS_SERVER_PID=$!
   if [[ -n "${SILISOCS_HPC_SERVER_READY_URL}" ]]; then
     echo "Waiting for ${SILISOCS_HPC_SERVER_READY_URL}"
     for _ in $(seq 1 "${SILISOCS_HPC_SERVER_TIMEOUT_SECONDS}"); do
+      kill -0 "${SILISOCS_SERVER_PID}" 2>/dev/null || { echo "Server exited early" >&2; exit 1; }
       if curl -fsS "${SILISOCS_HPC_SERVER_READY_URL}" >/dev/null; then
         break
       fi
@@ -75,4 +88,4 @@ EOF
 fi
 
 printf 'Executing:\n%s\n' "${CMD[*]}"
-"${CMD[@]}"
+with_setup "${CMD[@]}"

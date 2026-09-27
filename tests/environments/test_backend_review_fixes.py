@@ -4,13 +4,10 @@ Covers: twitter trending column indices, twitter unlike guard/clamp, twitter +
 reddit mute feed filtering, reddit unlike_post (votes table), reddit
 leave_subreddit guard, reddit downvote/dislike single-counting, hallucinated
 reply/comment target ids rejecting instead of raising IntegrityError, ``r/``
-prefixed subreddit names in setup, and the recommendation commit staying inside
-the connection block.
+prefixed subreddit names in setup.
 """
 
 from __future__ import annotations
-
-import inspect
 
 import pytest
 
@@ -223,7 +220,7 @@ def test_reddit_comment_on_missing_post_or_parent_raises_value_error(tmp_path) -
 
         with pytest.raises(ValueError, match="Post not found"):
             platform.create_comment("alice", 99999, "hi")
-        with pytest.raises(ValueError, match="Parent comment not found"):
+        with pytest.raises(ValueError, match="not found on post"):
             platform.create_comment("alice", post_id, "hi", parent_id=88888)
 
         with platform.get_connection() as conn:
@@ -254,8 +251,10 @@ def test_reddit_setup_accepts_r_slash_prefixed_subreddit_names(tmp_path) -> None
         stats = app._last_initialization_stats
         assert stats["num_subreddits"] == 1
         assert stats["num_subscriptions"] == 2
-        assert app._platform.get_subreddit_id("politics") is not None
-        assert app._platform.get_subreddit_id("r/politics") is None
+        # Lookups normalize the prefix too, so an agent's "r/politics" resolves.
+        politics_id = app._platform.get_subreddit_id("politics")
+        assert politics_id is not None
+        assert app._platform.get_subreddit_id("r/politics") == politics_id
     finally:
         app.shutdown()
 
@@ -267,24 +266,3 @@ def test_subreddit_name_helper_normalizes_and_still_rejects_empty() -> None:
     for bad in ({"names": "politics"}, {"name": "  "}, {"name": "r/"}):
         with pytest.raises(ValueError, match="non-empty 'name'"):
             _subreddit_name(bad)
-
-
-# --------------------------------------------------------------------------- #
-# update_recommendations commits inside the connection context
-# --------------------------------------------------------------------------- #
-
-
-def test_twitter_update_recommendations_commits_inside_connection_block() -> None:
-    """A commit failure must reach get_connection's discard-and-reraise cleanup.
-
-    Committing after the ``with`` left an open write transaction on a
-    thread-local connection the pool keeps handing back.
-    """
-    source = inspect.getsource(TwitterLikePlatform.update_recommendations)
-    body = source[source.index("with self.get_connection() as conn:") :]
-    commit_line = next(line for line in body.splitlines() if "conn.commit()" in line)
-    indent = len(commit_line) - len(commit_line.lstrip())
-    with_line = next(
-        line for line in body.splitlines() if "with self.get_connection() as conn:" in line
-    )
-    assert indent > len(with_line) - len(with_line.lstrip())

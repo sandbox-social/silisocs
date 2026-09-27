@@ -59,3 +59,16 @@ def test_validate_resolve_tool_calling_helper() -> None:
     validate_resolve_tool_calling(
         tool_calling_mode="none", resolve_built_in="parsed_action", resolve_path="p"
     )
+
+
+def test_custom_resolve_class_path_is_not_checked_against_built_in() -> None:
+    """``class_path`` wins over ``built_in``: a custom resolve owns its tool-call handling."""
+    cfg = _cfg(tool_mode="single", resolve="parsed_action")
+    cfg.env.gm.components.resolve.class_path = "mypkg.MyToolResolve"
+    assert RuntimeProjection.from_cfg(cfg).tool_calling_mode == "single"
+    validate_resolve_tool_calling(
+        tool_calling_mode="single",
+        resolve_built_in="parsed_action",
+        resolve_path="p",
+        resolve_class_path="mypkg.MyToolResolve",
+    )

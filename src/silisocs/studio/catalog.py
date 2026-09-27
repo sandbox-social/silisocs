@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,9 +29,11 @@ _discovery_cache: dict[tuple[Path, Path], tuple[float, list[RunRecord]]] = {}
 # view request otherwise builds a fresh artifact and re-parses from scratch. Keyed
 # by resolved run path, a run's artifact is reused until its action-event logs
 # change size/mtime — so an unchanged run parses once and a live run growing on
-# disk invalidates itself. A dict + lock keeps concurrent HTTP workers safe.
+# disk invalidates itself. Parsed logs are large, so only the most recently used
+# runs stay; a lock keeps concurrent HTTP workers safe.
 _ArtifactSignature = tuple[tuple[str, float, int], ...]
-_artifact_cache: dict[Path, tuple[_ArtifactSignature, RunRecord]] = {}
+_ARTIFACT_CACHE_SIZE = 16
+_artifact_cache: OrderedDict[Path, tuple[_ArtifactSignature, RunRecord]] = OrderedDict()
 _artifact_cache_lock = threading.Lock()
 
 
@@ -64,7 +67,7 @@ class RunRecord:
     modified: float
 
 
-def _run_directories(root: Path) -> list[Path]:
+def run_directories(root: Path) -> list[Path]:
     """Every run directory below an output root, in one walk."""
     candidates: set[Path] = set()
     for dirpath, _, filenames in os.walk(root):
@@ -101,7 +104,7 @@ def discover_runs(
         return cached[1]
     records = [
         RunRecord(path.relative_to(root).as_posix(), path, load_run(path), path.stat().st_mtime)
-        for path in _run_directories(scan_root)
+        for path in run_directories(scan_root)
     ]
     records.sort(key=lambda record: record.modified, reverse=True)
     _discovery_cache[cache_key] = (now, records)
@@ -152,15 +155,24 @@ def find_run(root: Path, run_id: str, *, use_cache: bool = True) -> RunRecord:
     thus its parsed-once event views) via ``_artifact_cache``.
     """
     resolved = (root / run_id).resolve()
-    if not resolved.is_relative_to(root.resolve()) or not resolved.is_dir():
+    # Only a manifest-backed run directory is a run — never a per-GM shard,
+    # a checkpoints folder, or the output root itself.
+    if (
+        not resolved.is_relative_to(root.resolve())
+        or not (resolved / "run_manifest.json").is_file()
+    ):
         raise KeyError(run_id)
     signature = _action_events_signature(resolved)
     if use_cache:
         with _artifact_cache_lock:
             cached = _artifact_cache.get(resolved)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
+            if cached is not None and cached[0] == signature:
+                _artifact_cache.move_to_end(resolved)
+                return cached[1]
     record = RunRecord(run_id, resolved, load_run(resolved), resolved.stat().st_mtime)
     with _artifact_cache_lock:
         _artifact_cache[resolved] = (signature, record)
+        _artifact_cache.move_to_end(resolved)
+        while len(_artifact_cache) > _ARTIFACT_CACHE_SIZE:
+            _artifact_cache.popitem(last=False)
     return record

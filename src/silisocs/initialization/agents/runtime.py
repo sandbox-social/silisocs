@@ -68,7 +68,7 @@ def build_agent_initialization_context(
     generated_memories: Sequence[str] = (),
 ) -> AgentInitializationContext:
     """Build the typed payload for one agent."""
-    shared = tuple(_normalize_memories(context.shared_memories))
+    shared = tuple(_normalize_memories(context.shared_memories_for(agent_name)))
     specific = tuple(_normalize_memories(context.player_specific_memories.get(agent_name, ())))
     generated = tuple(_normalize_memories(generated_memories))
     memories = tuple(item for item in (*shared, *generated, *specific) if item)

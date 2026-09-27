@@ -195,7 +195,9 @@ def test_mixed_open_ended_and_single_action_in_one_step() -> None:
     # Telemetry stays well-formed under a mixed-policy step.
     assert result.active_agent_names == ("Alice", "Bob")
     assert result.worker_limit >= 1
-    assert result.requested_workers == 2
+    # requested_workers is the PEAK concurrent turns: the two flows' batches drain
+    # one at a time under the flow strategy, so the peak is one turn.
+    assert result.requested_workers == 1
     assert result.action_phase["active_agents"] == 2
     assert "retry" in result.action_phase
     assert not result.degraded

@@ -7,10 +7,13 @@ shared repositories/managers off the typed
 """
 
 import asyncio
+import hmac
 import importlib
 import logging
 import os
+import secrets
 import threading
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -30,6 +33,21 @@ from silisocs.studio.workspace import WorkspaceCatalog
 _WARMUP_GRACE_SECONDS = 0.5
 
 _log = logging.getLogger("silisocs.studio")
+
+# Host names Studio answers to regardless of configuration. Anything else must be
+# allowed explicitly: a Host allowlist is what defeats DNS rebinding, where a
+# hostile page re-points its own name at 127.0.0.1 to become "same origin".
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+TOKEN_COOKIE = "studio_token"
+
+
+def _host_name(netloc: str) -> str:
+    """The lower-cased host of a ``host[:port]`` value (brackets stripped for IPv6)."""
+    return (urlsplit(f"//{netloc}").hostname or "").lower()
+
+
+def _token_matches(candidate: str, token: str) -> bool:
+    return bool(candidate) and hmac.compare_digest(candidate.encode(), token.encode())
 
 
 class StudioWarmup:
@@ -94,10 +112,19 @@ def create_app(
     repo_root: str | Path = ".",
     max_concurrent_runs: int = 1,
     scenario_repositories: tuple[str | Path, ...] = (),
+    auth_token: str | None = None,
+    allowed_hosts: Iterable[str] = (),
 ):
-    """Create Studio, keeping FastAPI/Jinja imports inside the optional extra."""
+    """Create Studio, keeping FastAPI/Jinja imports inside the optional extra.
+
+    Every request needs the control-plane token (``auth_token``, else
+    ``STUDIO_AUTH_TOKEN``, else a random one generated here and exposed as
+    ``app.state.studio.auth_token`` for the launcher to print), and must address
+    Studio by a local host name or one of ``allowed_hosts``.
+    """
     try:
         from fastapi import FastAPI, Request
+        from fastapi.middleware.gzip import GZipMiddleware
         from fastapi.responses import JSONResponse, RedirectResponse, Response
         from fastapi.templating import Jinja2Templates
     except ImportError as exc:
@@ -129,7 +156,9 @@ def create_app(
     templates = Jinja2Templates(directory=str(package / "templates"))
     templates.env.globals["plugin_pages"] = plugin_pages
 
-    viewers = ViewerDispatch(root)
+    token = auth_token or os.environ.get("STUDIO_AUTH_TOKEN") or secrets.token_urlsafe(32)
+    hosts = LOCAL_HOSTS | {_host_name(host) for host in allowed_hosts if host}
+    viewers = ViewerDispatch(root, token)
     # Started here, not in the lifespan: the server must be answering while it
     # warms, and a plain (lifespan-less) ``TestClient`` gets the same app.
     warmup = StudioWarmup(workspace)
@@ -203,6 +232,11 @@ def create_app(
         ),
     }
 
+    # Pages reference assets by content version, so a browser holding an old
+    # copy under its long-lived cache header fetches the new one after an upgrade.
+    versions = {name: asset.etag.strip('"')[:12] for name, asset in assets.items()}
+    templates.env.globals["asset"] = lambda name: f"/assets/{name}?v={versions[name]}"
+
     # Everything the routers need, resolved once and typed. They read it through
     # `studio_state(request)`, so nothing here is a module-level singleton: one
     # process can host several Studio apps with different roots.
@@ -219,6 +253,7 @@ def create_app(
         warmup=warmup,
         assets=assets,
         viewers=viewers,
+        auth_token=token,
     )
 
     for page in plugin_pages:
@@ -243,47 +278,47 @@ def create_app(
 
     @app.middleware("http")
     async def protect_control_plane(request: Request, call_next):
-        token = os.environ.get("STUDIO_AUTH_TOKEN", "")
-        client_host = request.client.host if request.client else ""
-        local = client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
-        # A browser cannot attach the Bearer header on page loads, so the token
-        # may also arrive once as ?token=<value> (set as a cookie below) or via
-        # that cookie on subsequent requests.
-        supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+        # Nothing here trusts the client's address: on a shared host every other
+        # user is "localhost" too, so reads and writes alike need the token.
+        host = request.headers.get("host", "")
+        if _host_name(host) not in hosts:
+            return Response(f"Studio does not answer to host {host!r}", status_code=400)
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).netloc != host:
+            # A browser attaches Origin to cross-origin requests (another site,
+            # or another port on this host); only Studio's own pages may call it.
+            return Response("Cross-origin Studio request rejected", status_code=403)
+        if request.url.path.startswith("/viewers/"):
+            # Viewer pages run in a sandboxed iframe without Studio's cookie; the
+            # dispatcher authorizes them by their per-viewer capability path.
+            return await call_next(request)
         via_query = request.query_params.get("token", "")
-        authorized = bool(token) and token in (
-            supplied,
-            request.cookies.get("studio_token", ""),
+        supplied = (
+            request.headers.get("authorization", "").removeprefix("Bearer "),
+            request.cookies.get(TOKEN_COOKIE, ""),
             via_query,
         )
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            # CSRF: a browser attaches Origin to every cross-origin POST, so a
-            # cross-site page cannot forge a control-plane call at localhost.
-            # Same-origin Studio fetches and header-less clients (curl) pass.
-            origin = request.headers.get("origin")
-            if origin and urlsplit(origin).netloc != request.headers.get("host", ""):
-                return Response("Cross-site control-plane request rejected", status_code=403)
-            if (token and not authorized) or (not token and not local):
-                return Response("Studio control-plane authorization required", status_code=401)
-        elif token and not local and not authorized:
-            # Reads leak run configs and logs; beyond localhost they need the
-            # same token as mutations (localhost reads stay open by design).
-            return Response("Studio authorization required", status_code=401)
-        if token and via_query == token and request.method == "GET":
-            # Set the session cookie, then redirect to the same URL WITHOUT the
-            # token so the secret never lands in access logs, history, or
-            # copied links.
+        if not any(_token_matches(value, token) for value in supplied):
+            return Response(
+                "Studio authorization required: open the tokenized URL silisocs-studio "
+                "printed at startup (…/?token=…).",
+                status_code=401,
+            )
+        if _token_matches(via_query, token) and request.method == "GET":
+            # Trade the token for the session cookie, then redirect to the same
+            # URL WITHOUT it so the secret never lands in history or copied links.
             stripped = urlencode(
                 [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
             )
             target = request.url.path + (f"?{stripped}" if stripped else "")
             response: Response = RedirectResponse(target, status_code=303)
-            response.set_cookie("studio_token", token, httponly=True, samesite="lax")
+            response.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="lax")
             return response
-        response = await call_next(request)
-        if token and via_query == token:
-            response.set_cookie("studio_token", token, httponly=True, samesite="lax")
-        return response
+        return await call_next(request)
+
+    # Outermost: compresses pages and the vendored bundles (plotly alone is
+    # 1.3 MB); Starlette never buffers a text/event-stream response.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     # Registration order is the matching order: plugin pages first (a plugin may
     # own a path Studio also serves), then one router per domain. `runs` is last

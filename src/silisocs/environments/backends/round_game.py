@@ -137,7 +137,7 @@ class SimultaneousRoundGame(BackendApp):
         self._resolved.add(rnd)
         self._record(result.narrative)
         self._log_action_event(
-            "",
+            "system",
             "round_resolved",
             {
                 "round": int(rnd),

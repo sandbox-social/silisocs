@@ -20,6 +20,8 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import InterpolationResolutionError
 
 from silisocs.runtime.class_loading import load_attr
+from silisocs.runtime.configuration.projection import RuntimeProjection
+from silisocs.runtime.configuration.scenario_files import scenario_file_candidates
 from silisocs.runtime.model_fields import MODEL_FIELDS
 
 # Shared config-key vocabularies (single source of truth for both the config
@@ -44,6 +46,17 @@ ENGINE_STEP_PARAM_KEYS: frozenset[str] = frozenset(
 # The uniform policy-slot shape ({built_in|class_path, params}) used by every
 # sim.engine sub-slot.
 _POLICY_SLOT_KEYS: frozenset[str] = frozenset({"built_in", "class_path", "params"})
+# sim.checkpoint keys (``branch`` is validated by runtime/execution/branching.py).
+_CHECKPOINT_KEYS: set[str] = {
+    "every_n_steps",
+    "explicit_steps",
+    "source_run",
+    "source_step",
+    "auto_resume",
+    "branch",
+    "save",
+    "restore",
+}
 # The two named rates every ``activity_transition_rates`` entry may declare. They
 # are named, never positional, so neither number's meaning depends on its order.
 _ACTIVITY_RATE_KEYS: tuple[str, ...] = ("inactive_to_active", "active_to_inactive")
@@ -363,27 +376,11 @@ def validate_data_files(cfg: DictConfig, scenario_path: Path) -> None:
     classes_path, class_pipeline = selected if selected is not None else ("", {})
 
     def _resolve_local_path(raw_path: str) -> Path | None:
-        """_resolve_local_path.
-
-        :param str raw_path:
-        :type raw_path: str
-
-        :returns: Path | None
-        :rtype: Path | None
-        """
+        """The file the persona loader would read for ``raw_path``, or None."""
         if not raw_path:
             return None
-        candidate_paths = [
-            Path(raw_path),
-            scenario_path / raw_path,
-            scenario_path / "input" / raw_path,
-            scenario_path / "input" / "personas" / raw_path,
-            scenario_path / "input" / "news_data" / raw_path,
-        ]
-        for candidate in candidate_paths:
-            if candidate.exists():
-                return candidate
-        return None
+        candidates = scenario_file_candidates(Path(raw_path), scenario_path)
+        return next((candidate for candidate in candidates if candidate.exists()), None)
 
     # Validate persona file
     if not class_pipeline and hasattr(cfg, "data") and hasattr(cfg.data, "persona_file"):
@@ -487,6 +484,9 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
         },
     )
     _assert_allowed_keys(cfg, "sim.memory", set(_POLICY_SLOT_KEYS))
+    _assert_allowed_keys(cfg, "sim.checkpoint", _CHECKPOINT_KEYS)
+    _assert_allowed_keys(cfg, "sim.checkpoint.save", set(_POLICY_SLOT_KEYS))
+    _assert_allowed_keys(cfg, "sim.checkpoint.restore", set(_POLICY_SLOT_KEYS))
     _assert_allowed_keys(cfg, "sim.telemetry", {"record_active_agent_names"})
     # ``pricing`` is telemetry-only (cost reporting): read by the usage summary,
     # ignored by model construction/dedup (build_global_llm_config reads only
@@ -968,6 +968,7 @@ def validate_scenario_config(cfg: DictConfig, scenario_path: Path | None = None)
     # 1. Validate structure
     validate_scenario_structure(cfg)
     validate_runtime_structure(cfg)
+    RuntimeProjection.from_cfg(cfg)  # action_mode / tool_calling / resolve alignment
     validate_class_paths(cfg)
 
     # 2. Validate cross-references

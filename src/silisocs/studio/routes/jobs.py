@@ -6,26 +6,37 @@
 # NOTE: no `from __future__ import annotations` in the route modules. FastAPI
 # resolves handler annotations at registration time; keeping them real objects
 # is the contract the whole router surface relies on.
+#
+# Handlers that touch the filesystem or subprocesses are plain `def` (FastAPI
+# runs them on its threadpool); a JSON body arrives as `payload = Body(...)`,
+# so a malformed or non-object body is a 422, never a 500.
 
+import asyncio
 import json
 import secrets
-from pathlib import Path
 from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
+from silisocs.studio.jobs import JobEventTail
+from silisocs.studio.jobs.tail import tail_text
 from silisocs.studio.launch import ScenarioNotFoundError, prepare_launch, project_environment
-from silisocs.studio.routes.lookups import discover_all_runs, record_or_404
+from silisocs.studio.routes.lookups import record_or_404
+from silisocs.studio.routes.params import JsonObject
+from silisocs.studio.routes.projections import job_json, job_run_id
 from silisocs.studio.state import studio_state
 
 router = APIRouter()
 
+_STREAM_POLL_SECONDS = 0.4
+# An idle stream still writes a comment this often: it keeps proxies from
+# timing the connection out and is how a closed tab is noticed.
+_STREAM_KEEPALIVE_SECONDS = 15.0
 
-def _branch_body(body: Any) -> int | None:
-    if not isinstance(body, dict):
-        raise ValueError("Branch request must be a JSON object")
+
+def _branch_body(body: dict[str, Any]) -> int | None:
     checkpoint_step = body.get("checkpoint_step")
     if checkpoint_step is not None and (
         isinstance(checkpoint_step, bool) or not isinstance(checkpoint_step, int)
@@ -34,36 +45,28 @@ def _branch_body(body: Any) -> int | None:
     return checkpoint_step
 
 
+def _job_or_404(request: Request, job_id: str):
+    try:
+        return studio_state(request).jobs.store.get(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+
+
 @router.get("/live", response_class=HTMLResponse)
 def live_page(request: Request, job: str | None = None):
     state = studio_state(request)
-    selected = None
-    if job:
-        try:
-            selected = state.jobs.store.get(job)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Job not found") from exc
-    all_jobs = state.jobs.store.list()
-    run_id = None
-    if selected and selected.output_dir:
-        match = next(
-            (
-                record
-                for record in discover_all_runs(state)
-                if record.path.resolve() == Path(selected.output_dir).resolve()
-            ),
-            None,
-        )
-        run_id = match.id if match else None
-    interactive = bool(selected and selected.to_dict().get("interactive"))
+    selected = _job_or_404(request, job) if job else None
+    log_lines, log_offset = tail_text(selected.log_path) if selected else ([], 0)
     return state.templates.TemplateResponse(
         request,
         "live.html",
         {
-            "jobs": all_jobs,
+            "jobs": state.jobs.store.list(),
             "job": selected,
-            "run_id": run_id,
-            "interactive": interactive,
+            "run_id": job_run_id(state, selected) if selected else None,
+            "interactive": bool(selected and selected.control_path),
+            "log_lines": log_lines,
+            "log_offset": log_offset,
             "active": "live",
         },
     )
@@ -71,50 +74,67 @@ def live_page(request: Request, job: str | None = None):
 
 @router.get("/api/jobs")
 def api_jobs(request: Request):
-    return {"items": [job.to_dict() for job in studio_state(request).jobs.store.list()]}
+    state = studio_state(request)
+    return {"items": [job_json(state, job) for job in state.jobs.store.list()]}
 
 
 @router.get("/api/jobs/{job_id}")
 def api_job(request: Request, job_id: str):
-    try:
-        return studio_state(request).jobs.store.get(job_id).to_dict()
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail="Job not found") from exc
+    return job_json(studio_state(request), _job_or_404(request, job_id))
 
 
 @router.post("/api/jobs/{job_id}/stop")
 def api_stop_job(request: Request, job_id: str):
+    state = studio_state(request)
     try:
-        return studio_state(request).jobs.stop(job_id).to_dict()
+        return job_json(state, state.jobs.stop(job_id))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
 
 
 @router.get("/api/jobs/{job_id}/stream")
-def api_job_stream(request: Request, job_id: str):
+async def api_job_stream(request: Request, job_id: str, log_offset: int = 0):
+    """Server-sent job events; ``log_offset`` resumes the log where a page's render ended.
+
+    Async on purpose: an idle job sleeps on the event loop instead of pinning a
+    threadpool thread, and each poll's file reads run off the loop.
+    """
     jobs = studio_state(request).jobs
     try:
-        jobs.store.get(job_id)
+        tail = await asyncio.to_thread(JobEventTail, jobs.store, job_id, log_offset=log_offset)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
 
-    def stream():
-        for item in jobs.events(job_id):
-            yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+    async def stream():
+        quiet = 0.0
+        while not await request.is_disconnected():
+            events = await asyncio.to_thread(tail.poll)
+            for item in events:
+                yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+            if tail.done:
+                return
+            quiet = 0.0 if events else quiet + _STREAM_POLL_SECONDS
+            if quiet >= _STREAM_KEEPALIVE_SECONDS:
+                quiet = 0.0
+                yield ": keepalive\n\n"
+            await asyncio.sleep(_STREAM_POLL_SECONDS)
 
-    return StreamingResponse(stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"}
+    )
 
 
 @router.post("/api/launch")
-async def api_launch(request: Request):
+def api_launch(request: Request, payload: JsonObject):
     state = studio_state(request)
-    payload = await request.json()
+    payload = dict(payload)
     source_id = str(payload.pop("source", None) or "workspace")
     try:
         source = state.workspace.source(source_id)
         spec = prepare_launch(
             payload,
-            repository_root=state.repo_root,
+            repository_root=source.path,
+            scenario_root=source.scenario_root,
             output_root=state.output_root,
             draft_root=state.studio_state / "launch_configs",
         )
@@ -132,11 +152,11 @@ async def api_launch(request: Request):
         env=project_environment(state, source_id),
         control_path=spec.control_path,
     )
-    return job.to_dict()
+    return job_json(state, job)
 
 
 @router.post("/api/runs/{run_id:path}/branches/plan")
-async def api_plan_branch(request: Request, run_id: str):
+def api_plan_branch(request: Request, run_id: str, body: JsonObject):
     """Resolve a branch request without creating output or queueing a process."""
     from silisocs.runtime.execution.branching import plan_checkpoint_branch  # noqa: PLC0415
     from silisocs.studio.branches import find_parent_job  # noqa: PLC0415
@@ -144,7 +164,6 @@ async def api_plan_branch(request: Request, run_id: str):
     state = studio_state(request)
     record = record_or_404(state, run_id)
     try:
-        body = await request.json()
         checkpoint_step = _branch_body(body)
         find_parent_job(state.jobs, record.path)
         overrides = body.get("overrides") or []
@@ -161,7 +180,7 @@ async def api_plan_branch(request: Request, run_id: str):
             continuation_seed=seed,
             overrides=tuple(overrides),
         )
-    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+    except (ValueError, FileNotFoundError, yaml.YAMLError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "planned": True,
@@ -172,7 +191,7 @@ async def api_plan_branch(request: Request, run_id: str):
 
 
 @router.post("/api/runs/{run_id:path}/branches")
-async def api_create_branches(request: Request, run_id: str):
+def api_create_branches(request: Request, run_id: str, body: JsonObject):
     """Plan a batch, then queue each child as an ordinary run."""
     from silisocs.studio.branches import (  # noqa: PLC0415
         find_parent_job,
@@ -183,7 +202,6 @@ async def api_create_branches(request: Request, run_id: str):
     state = studio_state(request)
     record = record_or_404(state, run_id)
     try:
-        body = await request.json()
         checkpoint_step = _branch_body(body)
         interactive = body.get("interactive", True)
         start_paused = body.get("start_paused", True)
@@ -219,26 +237,22 @@ async def api_create_branches(request: Request, run_id: str):
             env=env,
             scenario=parent_job.scenario,
         )
-    except (ValueError, FileNotFoundError, json.JSONDecodeError, yaml.YAMLError) as exc:
+    except (ValueError, FileNotFoundError, yaml.YAMLError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "group_id": group_id,
         "parent_run_id": run_id,
         "items": [
-            {**job.to_dict(), "branch_id": item.id, "name": item.name, **item.plan.to_dict()}
+            {**job_json(state, job), "branch_id": item.id, "name": item.name, **item.plan.to_dict()}
             for job, item in zip(jobs, prepared, strict=True)
         ],
     }
 
 
 @router.post("/api/jobs/{job_id}/control")
-async def api_job_control(request: Request, job_id: str):
+def api_job_control(request: Request, job_id: str, body: JsonObject):
     try:
-        body = await request.json()
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
-    try:
-        return studio_state(request).jobs.control(job_id, body if isinstance(body, dict) else {})
+        return studio_state(request).jobs.control(job_id, body)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except ValueError as exc:

@@ -33,7 +33,9 @@ class ListMemoryBank:
     def __init__(self, sentence_embedder: Callable[[str], np.ndarray] | None = None):
         self._memory_bank_lock = threading.Lock()
         self._memory_bank: list[str] = []
-        self._stored_hashes: set[int] = set()
+        # Dedup index, derived from the bank (never checkpointed: Python's str hash is
+        # salted per process, so persisted hashes would not match after a resume).
+        self._stored: set[str] = set()
         self._embedder = sentence_embedder
 
     @staticmethod
@@ -46,34 +48,28 @@ class ListMemoryBank:
 
     def get_state(self) -> dict[str, Any]:
         with self._memory_bank_lock:
-            return {
-                "stored_hashes": list(self._stored_hashes),
-                "memory_bank": list(self._memory_bank),
-            }
+            return {"memory_bank": list(self._memory_bank)}
 
     def set_state(self, state: dict[str, Any]) -> None:
+        # A legacy ``stored_hashes`` entry is ignored: the index is rebuilt from the bank.
         with self._memory_bank_lock:
-            stored_hashes = state.get("stored_hashes", [])
             memory_bank = state.get("memory_bank", [])
             if isinstance(memory_bank, str):
                 memory_bank = pd.read_json(StringIO(memory_bank))["text"].tolist()
-            if not isinstance(stored_hashes, Sequence) or isinstance(stored_hashes, (str, bytes)):
-                stored_hashes = []
             if not isinstance(memory_bank, Sequence) or isinstance(memory_bank, (str, bytes)):
                 memory_bank = []
-            self._stored_hashes = {int(value) for value in stored_hashes}
             self._memory_bank = [str(value) for value in memory_bank]
+            self._stored = set(self._memory_bank)
 
     def add(self, text: str) -> None:
         text = self._normalize(str(text))
         if not text:
             return
-        hashed = hash(text)
         with self._memory_bank_lock:
-            if hashed in self._stored_hashes:
+            if text in self._stored:
                 return
             self._memory_bank.append(text)
-            self._stored_hashes.add(hashed)
+            self._stored.add(text)
 
     def extend(self, texts: Iterable[str]) -> None:
         for text in texts:

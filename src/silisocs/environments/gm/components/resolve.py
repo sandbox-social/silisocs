@@ -355,8 +355,12 @@ class _BaseResolveComponent(ResolveComponent):
             spec = self._flow_filters.get(DEFAULT_FLOW_TAG)
         return spec
 
-    def _action_allowed(self, agent_name: str, action_name: str) -> bool:
-        """Return whether ``agent_name``'s flow permits ``action_name``."""
+    def action_allowed(self, agent_name: str, action_name: str) -> bool:
+        """Return whether ``agent_name``'s flow permits ``action_name``.
+
+        Public so the GM can hand the same check to harness Tool Bridges, which
+        execute during ``act`` (before resolve).
+        """
         if not self._flow_filters:
             return True
         spec = self._filter_for_agent(agent_name)
@@ -421,7 +425,7 @@ class ParsedActionResolveComponent(_BaseResolveComponent):
             _record_parse_failure(active_agent, action_text, "no ACTION TYPE block found")
             return ""
         action_type = action_data["action_type"].strip().lower()
-        if not self._action_allowed(active_agent, action_type):
+        if not self.action_allowed(active_agent, action_type):
             return self._reject_filtered_action(active_agent, action_type)
         target_id = action_data["target_id"]
         if action_type in _TARGET_REQUIRED_ACTIONS and not target_id.isdigit():
@@ -460,7 +464,7 @@ class GenericActionResolveComponent(_BaseResolveComponent):
             _record_parse_failure(active_agent, action_text, "no ACTION: line found")
             return ""
         action_name = action_match.group(1).strip()
-        if not self._action_allowed(active_agent, action_name):
+        if not self.action_allowed(active_agent, action_name):
             return self._reject_filtered_action(active_agent, action_name)
         args_text = action_text[action_match.end() :].strip()
         if _RUNTIME_ARG_PATTERN.search(args_text):
@@ -493,7 +497,7 @@ class ToolCallingResolveComponent(_BaseResolveComponent):
         # later in the batch cannot leave earlier calls partially committed.
         plans: list[tuple[str, Any]] = []  # ("reject", message) | ("call", (name, payload))
         for tool_name, payload in tool_calls:
-            if not self._action_allowed(active_agent, tool_name):
+            if not self.action_allowed(active_agent, tool_name):
                 plans.append(("reject", self._reject_filtered_action(active_agent, tool_name)))
                 continue
             payload = dict(payload)

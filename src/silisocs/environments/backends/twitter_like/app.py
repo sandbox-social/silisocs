@@ -22,6 +22,7 @@ from silisocs.environments.backends.base import (
     record_unexpected_action_error,
 )
 from silisocs.environments.backends.event_semantics import social_event_semantics
+from silisocs.environments.backends.social.identity import username_for, username_mapping
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
@@ -60,8 +61,8 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         roots={"post", "quote_repost"},
         replies={"reply"},
         reactions={"like", "repost"},
-        follows={"follow", "unfollow", "mute_user", "unmute_user"},
-        negative={"dislike_post", "report_post"},
+        follows={"follow", "unfollow"},
+        negative={"dislike_post", "report_post", "mute_user"},
         reads={"get_own_timeline", "get_trending", "timeline_retrieval"},
         content_ids=("post_id", "tweet_id"),
         response_ids=("post_id",),
@@ -120,9 +121,7 @@ class TwitterLikeApp(PlatformBackedSocialApp):
 
         # Create users in ONE bulk transaction (N serialized create round-trips
         # otherwise dominate init), then log the per-user init events.
-        for display_name in agent_names:
-            username = self._display_name_to_username(display_name)
-            self._user_mapping[display_name] = username
+        self._user_mapping.update(username_mapping(agent_names))
         self._platform.create_users(
             [
                 (self._user_mapping[display_name], str(agent_bios.get(display_name, "")))
@@ -218,9 +217,19 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         """
         result = ""
         for post in timeline:
+            author = f"{post['username']}"
+            content = post["content"]
+            if post.get("type") == "repost":
+                author += f" (reposted @{post.get('quoted_username', '?')})"
+                content = post.get("quoted_content", "")
+            elif post.get("type") == "quote":
+                content += (
+                    f"\n  Quoting @{post.get('quoted_username', '?')}: "
+                    f"{post.get('quoted_content', '')}"
+                )
             result += (
-                f"\n\nUser: {post['username']}\n"
-                f"Content: {post['content']}\n"
+                f"\n\nUser: {author}\n"
+                f"Content: {content}\n"
                 f"Tweet ID: {post['id']}\n"
                 f"Likes: {post['likes_count']}, "
                 f"Reposts: {post['reposts_count']}, "
@@ -284,29 +293,17 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     # Helper methods
     # ------------------------------------------------------------------ #
 
-    def _display_name_to_username(self, display_name: str) -> str:
-        """Convert a display name to a platform username.
-
-        Concatenates first and last name parts into a single lowercase string.
-        """
-        parts = display_name.strip().split()
-        if len(parts) >= 2:
-            return f"{parts[0]}{parts[1]}".lower()
-        return parts[0].lower() if parts else display_name.lower()
-
     def _get_username(self, display_name: str) -> str:
         """Look up the platform username for a display name."""
-        # Try direct mapping first
         if display_name in self._user_mapping:
             return self._user_mapping[display_name]
-        # Try generating from name
-        username = self._display_name_to_username(display_name)
+        username = username_for(display_name)
         if username in set(self._user_mapping.values()):
             return username
         raise ValueError(f"No username found for display name: {display_name}")
 
     def shutdown(self) -> None:
-        """Clean shutdown of the platform engine."""
+        """Clean shutdown of the platform engine (idempotent)."""
         self._platform.shutdown()
 
     def get_state(self) -> dict[str, Any]:
@@ -356,15 +353,17 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     # ------------------------------------------------------------------ #
 
     @app_action
-    def create_tweet(self, agent_name: str, status: str) -> str:
+    def create_tweet(self, agent_name: str, status: str) -> str | ActionResult:
         """Post a new tweet to the timeline.
 
         Args:
             agent_name: The display name of the character you are currently simulating.
-            status: The text content of the tweet (max 280 characters).
+            status: The text content of the tweet.
         """
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
+        if not status.strip():
+            return ActionResult("A tweet needs some text.", committed=False)
         post_id = self._platform.create_post(username, status)
         result_msg = f'{actor_display_name} posted a tweet (ID: {post_id}): "{status}"'
         self._print(result_msg, emoji="📝")
@@ -376,7 +375,7 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         return result_msg
 
     @app_action
-    def reply_to_tweet(self, agent_name: str, status: str, post_id: int) -> str:
+    def reply_to_tweet(self, agent_name: str, status: str, post_id: int) -> str | ActionResult:
         """Reply to an existing tweet.
 
         Args:
@@ -386,6 +385,8 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         """
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
+        if not status.strip():
+            return ActionResult("A reply needs some text.", committed=False)
         reply_id = self._platform.create_post(username, status, reply_to_id=post_id)
         result_msg = f'{actor_display_name} replied to tweet {post_id}: "{status}"'
         self._print(result_msg, emoji="💬")
@@ -505,9 +506,13 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         src_username = self._get_username(agent_name)
         tgt_username = self._get_username(target_user)
         try:
-            self._platform.unfollow(src_username, tgt_username)
-            msg = f"{actor_display_name} unfollowed {target_user_full}."
-            committed = True
+            # Returns False when not following (a no-op that changed nothing).
+            committed = self._platform.unfollow(src_username, tgt_username) is not False
+            msg = (
+                f"{actor_display_name} unfollowed {target_user_full}."
+                if committed
+                else f"{actor_display_name} does not follow {target_user_full}."
+            )
         except ValueError as e:
             msg = f"Error unfollowing {target_user_full}: {e}"
             committed = False
@@ -550,16 +555,9 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         """
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
-        # TwitterLikePlatform doesn't have update_profile, use raw SQL. A DB error
-        # propagates to the counted invoke boundary; only a genuinely unmatched
-        # username is an (uncommitted) rejection.
-        with self._platform.get_connection() as conn:
-            cursor = conn.execute("UPDATE users SET bio = ? WHERE username = ?", (bio, username))
-            conn.commit()
-        if not cursor.rowcount:
-            msg = f"Profile not updated: no user matching {actor_display_name}."
-            self._print(msg, emoji="✏️")
-            return ActionResult(msg, committed=False)
+        # A DB error propagates to the counted invoke boundary; an unknown user
+        # raises ValueError, an (uncommitted) rejection.
+        self._platform.update_profile(username, bio)
         msg = f'Profile updated for {actor_display_name}: "{bio}"'
         self._print(msg, emoji="✏️")
         self._log_action_event(
@@ -585,7 +583,7 @@ class TwitterLikeApp(PlatformBackedSocialApp):
                 msg = (
                     f"Profile of {target_user_full} (@{tgt_username}):\n"
                     f"  Bio: {profile.get('bio', '')}\n"
-                    f"  Posts: {profile.get('post_count', 0)}\n"
+                    f"  Posts: {profile.get('posts_count', 0)}\n"
                     f"  Followers: {profile.get('followers_count', 0)}\n"
                     f"  Following: {profile.get('following_count', 0)}\n"
                 )

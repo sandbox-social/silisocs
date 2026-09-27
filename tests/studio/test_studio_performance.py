@@ -12,11 +12,13 @@ import json
 import pytest
 
 pytest.importorskip("fastapi")
+
 from fastapi.testclient import TestClient
 
 from silisocs.design.assets import CachedAsset
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.studio.app import create_app
+from tests.studio._client import studio_client
 
 
 def _make_run(root, name="demo/run-1", events=3):
@@ -56,7 +58,7 @@ def _make_run(root, name="demo/run-1", events=3):
     ["plotly.js", "cytoscape.js", "tokens.css", "studio.js", "manrope.woff2"],
 )
 def test_assets_are_revalidated_not_redownloaded(tmp_path, name):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     first = client.get(f"/assets/{name}")
     assert first.status_code == 200
     assert first.headers["cache-control"] == "public, max-age=86400"
@@ -70,12 +72,12 @@ def test_assets_are_revalidated_not_redownloaded(tmp_path, name):
 
 
 def test_unknown_asset_is_a_404(tmp_path):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     assert client.get("/assets/nope.js").status_code == 404
 
 
 def test_chart_runtimes_are_loaded_only_when_a_page_needs_them(tmp_path):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     page = client.get("/")
 
     assert page.status_code == 200
@@ -88,7 +90,7 @@ def test_chart_runtimes_are_loaded_only_when_a_page_needs_them(tmp_path):
 
 
 def test_plotly_bundle_contains_only_the_cartesian_surface(tmp_path):
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     bundle = client.get("/assets/plotly.js")
 
     assert bundle.status_code == 200
@@ -111,7 +113,7 @@ def test_cached_asset_matches_only_its_own_etag():
 def test_only_the_active_tab_reads_the_runs_events(tmp_path, monkeypatch):
     _make_run(tmp_path)
     app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
-    client = TestClient(app)
+    client = studio_client(app)
 
     reads = []
     from silisocs.evaluations import run_artifact as artifact_module
@@ -137,7 +139,7 @@ def test_a_runs_events_are_parsed_once_per_request(tmp_path, monkeypatch):
     """The overview view builds five panels; they share one parse, not five."""
     _make_run(tmp_path)
     app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
-    client = TestClient(app)
+    client = studio_client(app)
 
     from silisocs.evaluations import run_artifact as artifact_module
 
@@ -155,7 +157,7 @@ def test_a_runs_events_are_parsed_once_per_request(tmp_path, monkeypatch):
 
 def test_analysis_view_links_preserve_the_active_tab(tmp_path):
     _make_run(tmp_path)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     analyze = client.get("/runs/demo/run-1?tab=analyze&view=overview")
     watch = client.get("/runs/demo/run-1?tab=watch&view=overview")
@@ -257,7 +259,7 @@ def test_scenario_page_defers_and_scopes_run_history(tmp_path, monkeypatch):
     (conf / "agents" / "default.yaml").write_text(
         "# @package agents\npersona_pipeline:\n  classes: {}\n"
     )
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
     walked = []
     real_walk = catalog.os.walk
     monkeypatch.setattr(
@@ -270,7 +272,7 @@ def test_scenario_page_defers_and_scopes_run_history(tmp_path, monkeypatch):
     assert page.status_code == 200
     assert walked == []
     # The page loads the composer module, which fetches the history separately.
-    assert '<script src="/assets/scenario.js">' in page.text
+    assert '<script src="/assets/scenario.js?v=' in page.text
     assert "loadScenarioHistory()" in client.get("/assets/scenario.js").text
 
     history = client.get("/api/scenarios/demo/runs")
@@ -290,7 +292,7 @@ def test_event_growth_reads_a_prediscovered_file_list_incrementally(tmp_path):
     shards otherwise), so the watch ribbon and the run artifact never disagree
     about which logs a run has.
     """
-    from silisocs.studio.jobs import _event_stream_files, _read_event_growth
+    from silisocs.studio.jobs.tail import _event_stream_files, _read_event_growth
 
     root = tmp_path / "run"
     root.mkdir(parents=True)
@@ -350,7 +352,7 @@ def _slow_workspace_scan(monkeypatch):
 
 def test_ready_reports_the_warmup_phase_and_then_ready(tmp_path, monkeypatch):
     release = _slow_workspace_scan(monkeypatch)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     warming = client.get("/api/ready").json()
     assert warming == {"ready": False, "phase": warming["phase"]}
@@ -366,7 +368,7 @@ def test_page_loads_get_the_warming_screen_only_while_the_workspace_is_indexed(
 ):
     """A slow first index answers browsers immediately instead of stalling them."""
     release = _slow_workspace_scan(monkeypatch)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
     browser = {"accept": "text/html,application/xhtml+xml"}
 
     warming = client.get("/", headers=browser)
@@ -388,10 +390,10 @@ def test_the_warming_screen_stays_behind_the_auth_middleware(tmp_path, monkeypat
     monkeypatch.setenv("STUDIO_AUTH_TOKEN", "secret")
     release = _slow_workspace_scan(monkeypatch)
     app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
-    remote = TestClient(app, client=("203.0.113.9", 40000))
+    anonymous = TestClient(app, base_url="http://127.0.0.1")
 
-    assert remote.get("/", headers={"accept": "text/html"}).status_code == 401
-    assert remote.get("/api/ready").status_code == 401
+    assert anonymous.get("/", headers={"accept": "text/html"}).status_code == 401
+    assert anonymous.get("/api/ready").status_code == 401
     release.set()
 
 

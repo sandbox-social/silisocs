@@ -258,16 +258,10 @@ class FixedCountTurnPolicy(_DrivenTurnPolicy):
 
         while remaining_actions > 0 and attempts_left != 0:
             action_result = yield _should_observe(mode, action_index=action_index)
-            raw_action = action_result.raw_action
-            rendered_action = action_result.rendered_action
-
-            action = rendered_action or raw_action
-            if action:
-                last_action = action
-            else:
-                break
-
-            emitted = max(1, _count_structured_actions(raw_action or action))
+            emitted = _count_structured_actions(action_result.raw_action)
+            if not emitted:
+                break  # an empty/SKIP output ends the turn
+            last_action = action_result.rendered_action
             if self.count_committed:
                 # Prefer the resolve report's committed count; fall back to emitted
                 # when the resolver can't report per-call outcomes (committed is None).
@@ -305,23 +299,19 @@ class OpenEndedTurnPolicy(_DrivenTurnPolicy):
             action_result = yield _should_observe(mode, action_index=action_index)
 
             raw_action = action_result.raw_action
-            rendered_action = action_result.rendered_action
-            resolved_result = action_result.resolved_result
-            action = rendered_action or raw_action
-
-            if not action:
-                break
-
-            actions_used += max(1, _count_structured_actions(raw_action or action))
+            emitted = _count_structured_actions(raw_action)
+            if not emitted:
+                break  # an empty/SKIP output ends the turn
+            actions_used += emitted
             action_index += 1
 
             if _is_finished_event(
                 raw_action=raw_action,
-                resolved_result=resolved_result,
+                resolved_result=action_result.resolved_result,
                 finished_signal=finished_signal,
             ):
                 break
 
-            last_action = action
+            last_action = action_result.rendered_action
 
         return last_action

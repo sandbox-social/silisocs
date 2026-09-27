@@ -55,6 +55,7 @@ def select_large_language_model(
             raise ValueError("OPENAI_API_KEY or sim.llm.api_key is required for provider=openai.")
         return OpenAILanguageModel(
             api_key=effective_api_key,
+            api_base=api_base,
             model_name=model_name,
             temperature=temperature,
             log_file=log_file,

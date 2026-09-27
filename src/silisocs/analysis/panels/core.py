@@ -8,6 +8,8 @@ from typing import Any
 from silisocs.analysis.charts import line_figure, table
 from silisocs.analysis.inputs import event_frame, probe_frame
 from silisocs.analysis.panel import Figure, Grid, Markdown, Panel, Table, register_panel
+from silisocs.evaluations.normalize import parse_number
+from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 
 
@@ -78,16 +80,14 @@ class ProbeTrendsPanel(Panel):
 
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Figure:
         assert isinstance(artifact, RunArtifact)
+        # Same typing and number parsing as the study evaluators, so this panel
+        # and probe_metrics_detailed plot the same values.
+        type_map = load_probe_type_map(artifact.run_dir)
         by_probe: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
         for event in probe_frame(artifact):
-            response = event.value
-            if not isinstance(response, (int, float, str)):
-                continue
-            try:
-                numeric = float(response)
-            except ValueError:
-                continue
-            by_probe[event.probe][event.episode].append(numeric)
+            numeric = parse_number(event.value)
+            if probe_kind(event.probe, event.value, type_map) == "numeric" and numeric is not None:
+                by_probe[event.probe][event.episode].append(numeric)
         return line_figure(
             {
                 probe: {episode: sum(values) / len(values) for episode, values in episodes.items()}

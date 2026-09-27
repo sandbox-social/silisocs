@@ -150,17 +150,24 @@ class PublicGoodsApp(SimultaneousRoundGame):
         # Reject rather than clamp: a malformed amount is a formatting error the
         # agent can retry, and silently coercing it to a valid contribution would
         # be indistinguishable from a deliberate choice in the cooperation metric.
+        if self.current_episode() >= int(self.num_rounds):
+            return ActionResult(
+                f"The game is over: all {int(self.num_rounds)} rounds have been played.",
+                committed=False,
+            )
         try:
             requested = float(amount)
         except (TypeError, ValueError):
             requested = float("nan")
-        if not 0.0 <= requested <= float(self.endowment):
+        # A whole number of tokens only: rounding 2.5 (to 2, banker's rounding)
+        # would record a contribution the agent never chose.
+        if not (0.0 <= requested <= float(self.endowment) and requested.is_integer()):
             return ActionResult(
-                f"Contribution must be a number of tokens between 0 and "
+                f"Contribution must be a whole number of tokens between 0 and "
                 f"{int(self.endowment)}; got {amount!r}.",
                 committed=False,
             )
-        contribution = round(requested)
+        contribution = int(requested)
         error = self.record_choice(agent_name, float(contribution))
         if error:
             return ActionResult(error, committed=False)

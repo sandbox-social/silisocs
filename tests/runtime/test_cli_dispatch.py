@@ -210,7 +210,7 @@ def _validation_raises(exc: Exception) -> Any:
 
 def _validate_only(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
     monkeypatch.setattr(session, "validate_scenario_config", _validation_raises(exc))
-    session._resolve_output_directory(
+    session._prepare_output_directory(
         OmegaConf.create({"scenario_name": "nonexistent"}),
         cast(Any, _StubMetrics()),
         logging.getLogger("test_cli_dispatch"),

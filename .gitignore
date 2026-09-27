@@ -188,6 +188,7 @@ lib/
 # *.html
 
 clientcred.secret
+*_usercred.secret
 notes.txt
 .yamllint
 
@@ -206,6 +207,9 @@ site/
 experiments/*/generated/
 experiments/studies/*/generated/
 experiments/studies/*/runs/
+# Per-run output dirs written inside hypothesis/condition trees
+experiments/studies/**/run_*/
+experiments/studies/**/seed_*/
 
 # Replication outputs and local run artifacts
 replications/**/generated/
@@ -257,7 +261,5 @@ v1 v2 ambitious product roadmap.md
 #LLM-Coding files
 .claude/*
 !.claude/commands/
-.claude/commands/*
-!.claude/commands/reproduce.md
 .codex
-.agentsbuild/
+build/

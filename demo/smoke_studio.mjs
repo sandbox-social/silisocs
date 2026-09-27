@@ -1,7 +1,7 @@
 // Browser smoke for Silisocs Studio: boot every page a first-time user touches
 // and fail on ANY JavaScript error along the way.
 //
-//   STUDIO_URL=http://127.0.0.1:8765 CHROME=/path/to/chromium \
+//   STUDIO_URL=http://127.0.0.1:8765 STUDIO_TOKEN=<token> CHROME=/path/to/chromium \
 //   SMOKE_SCENARIO=misinformation node smoke_studio.mjs
 //
 // This is the browser half of `tests/e2e/test_studio_browser_smoke.py` — that test
@@ -18,6 +18,7 @@
 import { chromium } from "playwright-core";
 
 const STUDIO = process.env.STUDIO_URL ?? "http://127.0.0.1:8765";
+const TOKEN = process.env.STUDIO_TOKEN;
 const SCENARIO = process.env.SMOKE_SCENARIO ?? "misinformation";
 const EXECUTABLE = process.env.CHROME;
 const HEADED = process.env.SMOKE_HEADED === "1";
@@ -28,6 +29,14 @@ if (!EXECUTABLE) {
   console.error("[smoke] CHROME is not set — no browser to drive.");
   process.exit(2);
 }
+if (!TOKEN) {
+  console.error("[smoke] STUDIO_TOKEN is not set — Studio rejects every request without it.");
+  process.exit(2);
+}
+
+/** GET a Studio JSON API route from Node, carrying the control-plane token. */
+const api = async route =>
+  (await fetch(`${STUDIO}${route}`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
 
 // Two classes of console noise are not JavaScript problems and would make the
 // smoke flaky, so they are excluded by pattern (everything else fails the run):
@@ -92,7 +101,7 @@ async function step(name, body) {
 async function pollJob(jobId, predicate, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const job = await (await fetch(`${STUDIO}/api/jobs/${jobId}`)).json();
+    const job = await api(`/api/jobs/${jobId}`);
     if (predicate(job)) return job;
     if (["failed", "killed", "orphaned"].includes(job.status)) {
       throw new Error(`job ${jobId} is ${job.status} (exit ${job.exit_code})`);
@@ -133,7 +142,8 @@ async function playUntilFinished(jobId) {
 
 async function main() {
   await step("home page boots", async () => {
-    await page.goto(`${STUDIO}/`, { waitUntil: "load" });
+    // The tokenized URL trades the token for Studio's session cookie.
+    await page.goto(`${STUDIO}/?token=${TOKEN}`, { waitUntil: "load" });
     await page.waitForSelector("#main-content");
     // The warming screen is a different document: if it is still up, the
     // server was not ready and every later assertion would be misleading.
@@ -196,7 +206,7 @@ async function main() {
     const deadline = Date.now() + 30_000;
     let seen = null;
     for (;;) {
-      const runs = await (await fetch(`${STUDIO}/api/runs`)).json();
+      const runs = await api("/api/runs");
       seen = runs.items.find(item => item.path === job.output_dir) ?? null;
       if (seen?.status === "success") return seen.id;
       if (Date.now() >= deadline) break;

@@ -42,11 +42,13 @@ class EventLoopThread:
     which is what preserves the existing barrier/ordering semantics. Coroutines
     that need blocking work (sync agents, observe/resolve sections, thread-
     wrapped model calls) hop out via ``asyncio.to_thread``, which uses the
-    loop's default executor (bounded at ``min(32, cpu + 4)`` workers).
+    loop's default executor; :meth:`ensure_thread_capacity` sizes it to the
+    in-flight turn limit so helper threads never cap concurrency below it.
     """
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
+        self._thread_capacity = 0
         self._thread = threading.Thread(target=self._run, name="silisocs-async-turns", daemon=True)
         self._thread.start()
 
@@ -63,9 +65,22 @@ class EventLoopThread:
         """Schedule a coroutine on the loop; the future resolves with its result."""
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
+    def ensure_thread_capacity(self, workers: int) -> None:
+        """Grow the loop's default executor (``asyncio.to_thread``) to ``workers`` threads.
+
+        Grow-only, and installed on the loop thread ahead of any later submission
+        (``call_soon_threadsafe`` is FIFO). Threads spawn lazily, so headroom is free.
+        """
+        if workers <= self._thread_capacity:
+            return
+        self._thread_capacity = workers
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="silisocs-to-thread")
+        self._loop.call_soon_threadsafe(self._loop.set_default_executor, executor)
+
     def shutdown(self) -> None:
         """Stop the loop and join its thread. Callers drain their futures first."""
         if self._thread.is_alive():
+            self.submit(self._loop.shutdown_default_executor()).result()
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join()
         if not self._loop.is_closed():

@@ -48,7 +48,7 @@ class LaunchSpec:
 
 
 def _config_directory(
-    payload: Mapping[str, Any], repository: Path, draft_root: Path
+    payload: Mapping[str, Any], scenario_root: Path, draft_root: Path
 ) -> tuple[str, Path, Any]:
     scenario = str(payload.get("scenario") or "").strip()
     config_payload = payload.get("config_yaml")
@@ -56,7 +56,7 @@ def _config_directory(
         raise ValueError("Provide exactly one of scenario or config_yaml")
     if config_payload is None:
         scenario = ScenarioRepository.validate_name(scenario)
-        config_dir = repository / "scenarios" / scenario / "conf"
+        config_dir = scenario_root / scenario / "conf"
         if not config_dir.is_dir():
             raise ScenarioNotFoundError(f"Scenario {scenario!r} not found")
         return scenario, config_dir, None
@@ -82,37 +82,40 @@ def _config_directory(
 
 
 def _output_directory(
-    payload: Mapping[str, Any], repository: Path, output_root: Path, scenario: str
+    payload: Mapping[str, Any], output_root: Path, scenario: str
 ) -> tuple[Path, list[str]]:
+    """Resolve the run's output directory, which must lie inside the output root.
+
+    Studio only indexes the output root, so a run written elsewhere would be
+    invisible to it. A relative path is relative to the output root, and the
+    runner always receives the resolved absolute path.
+    """
     overrides = payload.get("overrides") or []
     if not isinstance(overrides, list) or not all(isinstance(item, str) for item in overrides):
         raise ValueError("overrides must be a list of strings")
+    is_output = [item.lstrip("+").startswith("output_dir=") for item in overrides]
     output_overrides = [
-        item.split("=", 1)[1]
-        for item in overrides
-        if item.lstrip("+").startswith("output_dir=") and "=" in item
+        item.split("=", 1)[1] for item, flag in zip(overrides, is_output, strict=True) if flag
     ]
     if len(output_overrides) > 1 or any(not value.strip() for value in output_overrides):
         raise ValueError("Provide one non-empty output_dir override")
 
-    explicit_output = output_overrides[0] if output_overrides else None
     requested_output = payload.get("output_dir")
     if requested_output is not None and not isinstance(requested_output, str):
         raise ValueError("output_dir must be a path string")
-    if explicit_output and requested_output:
+    if output_overrides and requested_output:
         raise ValueError("Use the output_dir payload field or an output_dir override, not both")
 
-    selected = explicit_output or requested_output
+    selected = output_overrides[0] if output_overrides else requested_output
     output_dir = (
-        Path(selected).expanduser()
+        (output_root / Path(selected).expanduser()).resolve()
         if selected
         else output_root / scenario / f"studio_{uuid.uuid4().hex[:12]}"
     )
-    if not output_dir.is_absolute():
-        output_dir = repository / output_dir
-    if not explicit_output:
-        overrides = [*overrides, f"++output_dir={output_dir.resolve()}"]
-    return output_dir.resolve(), overrides
+    if not output_dir.is_relative_to(output_root):
+        raise ValueError(f"output_dir must be inside the Studio output root {output_root}")
+    kept = [item for item, flag in zip(overrides, is_output, strict=True) if not flag]
+    return output_dir, [*kept, f"++output_dir={output_dir}"]
 
 
 def prepare_launch(
@@ -121,16 +124,19 @@ def prepare_launch(
     repository_root: str | Path,
     output_root: str | Path,
     draft_root: str | Path,
+    scenario_root: str | Path | None = None,
 ) -> LaunchSpec:
-    """Validate a launch payload without importing FastAPI or simulation internals."""
-    repository = Path(repository_root).resolve()
+    """Validate a launch payload without importing FastAPI or simulation internals.
+
+    A named scenario is looked up under ``scenario_root`` (default:
+    ``<repository_root>/scenarios``) — the connected repository it belongs to.
+    """
+    scenarios = Path(scenario_root or Path(repository_root) / "scenarios").resolve()
     scenario, config_dir, config_payload = _config_directory(
-        payload, repository, Path(draft_root).resolve()
+        payload, scenarios, Path(draft_root).resolve()
     )
-    output_dir, overrides = _output_directory(
-        payload, repository, Path(output_root).resolve(), scenario
-    )
-    control_path, overrides = _apply_interactive(payload, output_dir, overrides)
+    output_dir, overrides = _output_directory(payload, Path(output_root).resolve(), scenario)
+    control_path, overrides = apply_interactive(payload, output_dir, overrides)
     command = [
         sys.executable,
         "-m",
@@ -153,7 +159,7 @@ def prepare_launch(
     )
 
 
-def _apply_interactive(
+def apply_interactive(
     payload: Mapping[str, Any], output_dir: Path, overrides: list[str]
 ) -> tuple[Path | None, list[str]]:
     """Return the run-control overrides for an interactive launch.

@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
 
   devcontainer:
@@ -7,7 +5,7 @@ services:
       context: .
       target: dev
       args:
-        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
         UID: ${UID:-1000}
         GID: ${GID:-1000}
     volumes:
@@ -23,7 +21,7 @@ services:
       [
         "sh",
         "-c",
-        "sudo chown user $$SSH_AUTH_SOCK && cp --update /opt/build/uv/uv.lock /workspaces/mastodon-sim/ && mkdir -p /workspaces/mastodon-sim/.git/hooks/ && cp --update /opt/build/git/* /workspaces/mastodon-sim/.git/hooks/ && zsh"
+        "sudo chown user $$SSH_AUTH_SOCK && cp --update /opt/build/uv/uv.lock /workspaces/silisocs/ && mkdir -p /workspaces/silisocs/.git/hooks/ && cp --update /opt/build/git/* /workspaces/silisocs/.git/hooks/ && zsh"
       ]
     environment:
       - SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock
@@ -36,13 +34,13 @@ services:
     profiles:
       - dev
 
+  # The app image runs the `silisocs` CLI (e.g. `docker compose run app tutorial /tmp/run`);
+  # it serves nothing, so no port is published.
   app:
     build:
       context: .
       target: app
     tty: true
-    ports:
-      - "8000:8000"
     profiles:
       - app
 

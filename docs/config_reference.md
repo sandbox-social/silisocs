@@ -100,6 +100,7 @@ files override these defaults via Hydra composition (see `AGENTS.md`).
 | `sim.checkpoint.branch.checkpoint_step` | `null` | null |
 | `sim.checkpoint.branch.mode` | `null` | null |
 | `sim.checkpoint.branch.continuation_seed` | `null` | null |
+| `sim.checkpoint.branch.override_keys` | `[]` | list |
 | `sim.checkpoint.save.built_in` | `"monolithic_json"` | str |
 | `sim.checkpoint.save.class_path` | `null` | null |
 | `sim.checkpoint.save.params` | `{}` | dict |

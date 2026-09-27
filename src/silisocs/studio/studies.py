@@ -27,7 +27,7 @@ class StudyRepository:
     @staticmethod
     def validate_id(study_id: str) -> str:
         value = str(study_id).strip()
-        if not value or any(part in value for part in ("/", "\\", "..")):
+        if not value or any(part in value for part in ("/", "\\", "..")) or value.startswith("."):
             raise ValueError("Study id must be a safe directory name")
         return value
 
@@ -80,24 +80,27 @@ class StudyRepository:
         return legacy if legacy.is_file() and not default.is_file() else default
 
     def list(self) -> list[dict[str, Any]]:
+        """Every study with its planned run count; an unreadable one carries its ``error``.
+
+        One malformed ``study.yaml`` must not take the whole list (and page) down
+        with it, nor vanish from it: it is listed with the parser's message.
+        """
         if not self.root.is_dir():
             return []
         items = []
         for path in sorted(self.root.iterdir()):
-            if path.is_dir() and (
-                (path / "study.yaml").is_file() or (path / "study.yml").is_file()
-            ):
-                item = self.load(
-                    path.name,
-                    include_definition=False,
-                    include_board=False,
+            if not (path.is_dir() and self.definition_path(path.name).is_file()):
+                continue
+            try:
+                item = self.load(path.name, include_board=False)
+            except (ValueError, yaml.YAMLError) as exc:  # UnicodeDecodeError is a ValueError
+                items.append(
+                    {"id": path.name, "name": path.name, "question": "", "error": str(exc)}
                 )
-                definition_path = path / "study.yaml"
-                if not definition_path.is_file():
-                    definition_path = path / "study.yml"
-                definition = yaml.safe_load(definition_path.read_text(encoding="utf-8")) or {}
-                item["run_count"] = planned_run_count(definition)
-                items.append(item)
+                continue
+            item["run_count"] = planned_run_count(item.pop("definition"))
+            del item["yaml"], item["fingerprint"]
+            items.append(item)
         return items
 
     def count(self) -> int:
@@ -126,6 +129,8 @@ class StudyRepository:
         # round-trips, so hashing the decoded text equals hashing the raw bytes).
         text = path.read_bytes().decode("utf-8")
         definition = yaml.safe_load(text) or {}
+        if not isinstance(definition, dict):
+            raise ValueError(f"{path.name} must contain a mapping")
         meta = definition.get("study") or {}
         result = {
             "id": study_id,

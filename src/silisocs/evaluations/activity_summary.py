@@ -1,8 +1,10 @@
 """Compute lightweight per-run summaries.
 
 Modes:
-- activity: action label counts and basic run coverage (reads action_events.jsonl)
-- probes: probe label coverage and response counts (reads probe_events.jsonl)
+- activity: action label counts and basic run coverage (the run's action events)
+- probes: probe label coverage and response counts (the run's probe events)
+
+Runs are loaded through :func:`~silisocs.evaluations.run_artifact.load_run`.
 """
 
 from __future__ import annotations
@@ -13,17 +15,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import resolve_action_event_files
-from silisocs.evaluations.run_artifact import iter_jsonl
+from silisocs.evaluations.normalize import safe_int
+from silisocs.evaluations.run_artifact import load_run
 
 VALID_MODES = {"activity", "probes"}
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+def _episodes(events: list[dict[str, Any]]) -> list[int]:
+    """The distinct step indices the events cover (0-based; step 0 counts)."""
+    return sorted({safe_int(e["episode"]) for e in events if e.get("episode") is not None})
 
 
 def _summarize_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -47,9 +47,7 @@ def _summarize_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     users = sorted({str(e.get("source_user", "")).strip() for e in events if _agent_event(e)})
 
-    episodes = sorted(
-        {_safe_int(e.get("episode"), 0) for e in events if _safe_int(e.get("episode"), 0) > 0}
-    )
+    episodes = _episodes(events)
 
     return {
         "summary_type": "activity",
@@ -74,15 +72,11 @@ def _summarize_probes(events: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(data, dict) and "probe_return" in data:
             responses_present += 1
 
-    episodes = sorted(
-        {_safe_int(e.get("episode"), 0) for e in probe_rows if _safe_int(e.get("episode"), 0) > 0}
-    )
-
     return {
         "summary_type": "probes",
         "total_probe_events": len(probe_rows),
         "probe_labels": dict(probe_labels),
-        "probe_episodes": episodes,
+        "probe_episodes": _episodes(probe_rows),
         "responses_present": responses_present,
     }
 
@@ -104,23 +98,19 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Run evaluator and write summary JSON."""
     args = parse_args()
-    run_dir = Path(args.run_dir).expanduser().resolve()
+    run = load_run(Path(args.run_dir).expanduser().resolve())
     out_path = Path(args.output).expanduser().resolve()
 
-    if args.mode == "probes":
-        event_files = [run_dir / "probe_events.jsonl"]
-    else:
-        # Multi-GM runs isolate action logs under per-GM subdirectories.
-        event_files = resolve_action_event_files(run_dir)
-    event_files = [path for path in event_files if path.is_file()]
+    probes = args.mode == "probes"
+    event_files = run.probe_event_files() if probes else run.action_event_files()
     if not event_files:
-        raise FileNotFoundError(f"Missing events file(s) for mode {args.mode!r} in {run_dir}")
+        raise FileNotFoundError(
+            f"Run manifest lists no events for mode {args.mode!r}: {run.run_dir}"
+        )
+    events = list(run.iter_probes() if probes else run.iter_actions())
+    payload = _summarize_probes(events) if probes else _summarize_activity(events)
 
-    # Tolerant shared reader (skips blank/malformed lines), per the run-artifact contract.
-    events: list[dict[str, Any]] = list(iter_jsonl(event_files))
-    payload = _summarize_activity(events) if args.mode == "activity" else _summarize_probes(events)
-
-    payload["run_dir"] = str(run_dir)
+    payload["run_dir"] = str(run.run_dir)
     payload["source_file"] = ", ".join(str(path) for path in event_files)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

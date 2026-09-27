@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import logging
 import os
-import pickle
 import random
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -16,7 +14,10 @@ from typing import Any
 from silisocs.agents.base_agent import Agent
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.exceptions import CheckpointError
-from silisocs.runtime.checkpointing.policy import CHECKPOINT_SCHEMA_VERSION
+from silisocs.runtime.checkpointing.policy import (
+    CHECKPOINT_SCHEMA_VERSION,
+    SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS,
+)
 from silisocs.runtime.checkpointing.save import (
     CheckpointSaveStrategy,
     MonolithicJsonSaveStrategy,
@@ -26,7 +27,7 @@ from silisocs.runtime.checkpointing.serialization import json_safe
 from silisocs.runtime.class_loading import load_attr
 from silisocs.runtime.construction.assembly import RuntimeObjects, add_agent, add_game_master
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
-from silisocs.runtime.io import flush_jsonl_writers
+from silisocs.runtime.io import flush_jsonl_writers, redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -105,8 +106,9 @@ def make_checkpoint_data(runtime: RuntimeObjects, *, step: int | None = None) ->
         state_getter = getattr(obj, "get_state", None)
         role = spec.role if isinstance(spec.role, RuntimeRole) else RuntimeRole(str(spec.role))
         # json_safe builds fresh containers recursively (it never mutates its
-        # input), so no defensive deepcopy is needed before it.
-        params = json_safe(spec.params)
+        # input), so no defensive deepcopy is needed before it. Credentials (a
+        # per-class ``model.api_key``) are masked: restore never reads them back.
+        params = redact_secrets(json_safe(spec.params))
         if isinstance(params, dict):
             params = _dedupe_shared_memories(params, shared_memories_table)
         objects[obj.name] = {
@@ -137,7 +139,8 @@ def save_checkpoint(
     layout is delegated to ``save_strategy`` (``sim.checkpoint.save``), which
     defaults to the monolithic single-JSON format.
     """
-    flush_jsonl_writers(timeout_s=5.0)
+    # The checkpoint must never get ahead of the event logs replay/resume read.
+    flush_jsonl_writers()
     checkpoint_data = make_checkpoint_data(runtime, step=step)
     if state_callback is not None:
         state_callback(checkpoint_data)
@@ -256,23 +259,24 @@ def load_checkpoint_into_runtime(
     *,
     models: dict[str, Any],
     object_to_model: dict[str, str],
+    memory_factory: Any | None = None,
 ) -> None:
     """Load checkpointed object state into an existing runtime object set.
 
     Validation happens for every object before any state is applied, so an
     invalid checkpoint leaves the runtime untouched. If applying state fails
     partway despite validation, a :class:`CheckpointError` is raised because
-    the runtime can no longer be trusted and must be rebuilt.
+    the runtime can no longer be trusted and must be rebuilt. ``memory_factory``
+    is the run's memory policy, given to agents the checkpoint adds.
     """
-    if checkpoint.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+    if checkpoint.get("schema_version") not in SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS:
         writer = checkpoint.get("silisocs_version") or "an older silisocs release"
         raise ValueError(
             f"Unsupported checkpoint schema version {checkpoint.get('schema_version')!r} "
-            f"(this runtime writes v{CHECKPOINT_SCHEMA_VERSION}; the checkpoint was "
-            f"written by silisocs {writer}). Checkpoints do not migrate across "
-            "schema versions — re-run the simulation, or restore with the "
-            "silisocs release that wrote it (schema bumps are listed in "
-            "docs/upgrading.md)."
+            f"(this runtime reads v{sorted(SUPPORTED_CHECKPOINT_SCHEMA_VERSIONS)} and writes "
+            f"v{CHECKPOINT_SCHEMA_VERSION}; the checkpoint was written by silisocs "
+            f"{writer}). Re-run the simulation, or restore with the silisocs release "
+            "that wrote it (schema bumps are listed in docs/upgrading.md)."
         )
     staged = _stage_checkpoint_objects(
         runtime, checkpoint, models=models, object_to_model=object_to_model
@@ -289,6 +293,7 @@ def load_checkpoint_into_runtime(
                     models=models,
                     object_to_model=object_to_model,
                     state=dict(state),
+                    memory_factory=memory_factory,
                 )
             else:
                 add_game_master(
@@ -481,17 +486,27 @@ def select_resume_source(
 
 
 def restore_rng_state_from_metadata(metadata: Mapping[str, Any]) -> None:
-    """Restore Python's random state from checkpoint metadata if present."""
-    raw = metadata.get("rng_state_b64")
-    if not raw:
+    """Restore Python's random state from checkpoint metadata if present.
+
+    The state is plain JSON (``[version, [ints...], gauss_next]``), never a pickle:
+    checkpoints are shared artifacts, and unpickling one would run its code. A v7
+    checkpoint's pickled ``rng_state_b64`` is therefore skipped, with a warning.
+    """
+    raw = metadata.get("rng_state")
+    if raw is None:
+        if metadata.get("rng_state_b64"):
+            logger.warning(
+                "Checkpoint predates schema v8: its pickled Python RNG state is not "
+                "restored (unpickling a checkpoint can run code). `random`-module draws "
+                "after this resume will not match the original run; seed-derived "
+                "policies (participation, routers, interventions) are unaffected."
+            )
         return
-    if not isinstance(raw, str):
-        raise ValueError("Checkpoint runtime_metadata.rng_state_b64 must be a string.")
     try:
-        state = pickle.loads(base64.b64decode(raw.encode("ascii")))
-    except Exception as exc:
-        raise ValueError("Failed to decode checkpoint RNG state.") from exc
-    random.setstate(state)
+        version, internal, gauss_next = raw
+        random.setstate((int(version), tuple(int(value) for value in internal), gauss_next))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed checkpoint runtime_metadata.rng_state: {exc}") from exc
 
 
 def _runtime_metadata(runtime: RuntimeObjects) -> dict[str, Any]:
@@ -521,10 +536,10 @@ def _runtime_metadata(runtime: RuntimeObjects) -> dict[str, Any]:
             }
         )
 
-    rng_state_bytes = pickle.dumps(random.getstate(), protocol=pickle.HIGHEST_PROTOCOL)
+    version, internal, gauss_next = random.getstate()
     return {
         "game_masters": game_master_artifacts,
-        "rng_state_b64": base64.b64encode(rng_state_bytes).decode("ascii"),
+        "rng_state": [version, list(internal), gauss_next],
     }
 
 

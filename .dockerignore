@@ -1,5 +1,36 @@
 # Caches
 .*_cache/
+__pycache__/
+*.py[cdo]
 
 # Git
 .git/
+
+# Secrets and local environment
+.env*
+store.env*
+*.secret
+.venv
+.claude/
+.codex/
+
+# Run outputs, build products, and logs
+outputs/
+.silisocs/
+site/
+build/
+dist/
+*.egg-info/
+logs/
+log/
+*.log
+reports/
+experiments/**/runs/
+experiments/**/generated/
+replications/**/runs/
+emnlp_demo_planning/
+
+# Demo tooling (Node deps and rendered media)
+demo/node_modules/
+demo/build/
+docs/assets/videos/

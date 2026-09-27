@@ -1,21 +1,21 @@
 """The Tool Bridge: exposes a GM backend's action catalog to a harness agent.
 
 A :class:`ToolSurface` is built per turn from the acting agent's GM backend. It is the
-single, backend-agnostic seam every harness adapter consumes. It adds no filtering of its
-own — the backend already owns that: :meth:`schemas` returns
-``backend.generate_tool_schemas()`` (already restricted to the backend's
-``enabled_actions``/``excluded_actions``), and :meth:`execute` forwards to
-``backend.invoke_action_with_kwargs`` (which validates the call, rejects unknown/excluded
-actions, and logs the action event just like a native turn). The surface only adds the
-harness concerns: injecting the runtime-owned actor argument (via
-``backend.action_accepts_param``, shared with the native resolve components), turning
-exceptions into results the harness loop reacts to instead of crashing, and recording each
-call to ``harness_events.jsonl``.
+single, backend-agnostic seam every harness adapter consumes. The backend owns the
+catalog: :meth:`schemas` returns ``backend.generate_tool_schemas()`` (already restricted
+to the backend's ``enabled_actions``/``excluded_actions``), and :meth:`execute` forwards
+to ``backend.invoke_action_detailed`` (which validates the call, logs committed actions
+just like a native turn, and reports whether it committed). The surface adds only the
+harness concerns: the GM's per-flow action filter (``action_allowed``, the same check the
+native resolve applies), injecting the runtime-owned actor argument (via
+``backend.action_accepts_param``, shared with the native resolve components), counting
+every call that did not commit, and recording each call to ``harness_events.jsonl``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.agents.harness.types import ExecutedToolCall
@@ -28,7 +28,6 @@ HARNESS_TOOL_FAILURES_COUNTER = "harness_tool_failures"
 EVENT_TOOL_EXECUTED = "tool_executed"
 EVENT_TOOL_FAILED = "tool_failed"
 EVENT_TURN_COMPLETED = "turn_completed"
-EVENT_PROBE_ANSWERED = "probe_answered"
 
 _RESERVED_ACTOR_ARGS = RUNTIME_OWNED_ACTION_PARAMS
 _RESULT_PREVIEW_CHARS = 500
@@ -37,6 +36,10 @@ _RESULT_PREVIEW_CHARS = 500
 def _preview(text: str) -> str:
     text = str(text or "")
     return text if len(text) <= _RESULT_PREVIEW_CHARS else text[:_RESULT_PREVIEW_CHARS] + "…"
+
+
+def _schema_name(schema: Mapping[str, Any]) -> str:
+    return str(((schema or {}).get("function") or {}).get("name") or "").strip()
 
 
 class ToolSurface:
@@ -48,10 +51,12 @@ class ToolSurface:
         backend: Any,
         agent_name: str,
         harness_logger: Any = None,
+        action_allowed: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._backend = backend
         self._agent_name = str(agent_name)
         self._harness_logger = harness_logger
+        self._action_allowed = action_allowed
         self._executed: list[ExecutedToolCall] = []
 
     @property
@@ -60,7 +65,7 @@ class ToolSurface:
 
     @property
     def executed(self) -> tuple[ExecutedToolCall, ...]:
-        """Every tool call run through this surface so far this turn, in order."""
+        """Every tool call attempted through this surface so far this turn, in order."""
         return tuple(self._executed)
 
     # ------------------------------------------------------------------ #
@@ -70,18 +75,15 @@ class ToolSurface:
     def schemas(self) -> list[dict[str, Any]]:
         """Return the OpenAI-compatible tool schemas this agent may call.
 
-        Already restricted to the backend's ``enabled_actions``/``excluded_actions`` —
-        the surface adds no filtering of its own.
+        The backend's catalog (its ``enabled_actions``/``excluded_actions`` applied),
+        minus any action the agent's per-flow filter forbids.
         """
-        generate = getattr(self._backend, "generate_tool_schemas", None)
-        return list(generate() or []) if callable(generate) else []
+        schemas = list(self._backend.generate_tool_schemas() or [])
+        return [schema for schema in schemas if self._allowed(_schema_name(schema))]
 
     def tool_names(self) -> list[str]:
         """Return just the callable action names (schema name field)."""
-        return [
-            str(((schema or {}).get("function") or {}).get("name") or "").strip()
-            for schema in self.schemas()
-        ]
+        return [_schema_name(schema) for schema in self.schemas()]
 
     # ------------------------------------------------------------------ #
     # Execution
@@ -90,50 +92,48 @@ class ToolSurface:
     def execute(self, name: str, arguments: Mapping[str, Any] | None = None) -> ExecutedToolCall:
         """Validate and run one tool call, returning the result for the harness loop."""
         call = self._execute(str(name or "").strip(), dict(arguments or {}))
+        if not call.ok:
+            SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
         self._executed.append(call)
         self._log_event(call)
         return call
 
+    def _allowed(self, name: str) -> bool:
+        return self._action_allowed is None or self._action_allowed(self._agent_name, name)
+
     def _execute(self, name: str, arguments: dict[str, Any]) -> ExecutedToolCall:
-        if not name:
+        def refused(error: str, result: str) -> ExecutedToolCall:
             return ExecutedToolCall(
-                name=name,
-                arguments=arguments,
-                ok=False,
-                error="empty-name",
-                result="No action name was provided.",
+                name=name, arguments=arguments, ok=False, error=error, result=result
             )
 
+        if not name:
+            return refused("empty-name", "No action name was provided.")
         reserved = sorted(set(arguments) & _RESERVED_ACTOR_ARGS)
         if reserved:
-            return ExecutedToolCall(
-                name=name,
-                arguments=arguments,
-                ok=False,
-                error="reserved-argument",
-                result=(
-                    "These arguments are managed by the platform and must not be supplied: "
-                    + ", ".join(reserved)
-                ),
+            return refused(
+                "reserved-argument",
+                "These arguments are managed by the platform and must not be supplied: "
+                + ", ".join(reserved),
+            )
+        if not self._allowed(name):
+            return refused(
+                "flow-filtered",
+                f"Action '{name}' is not permitted for your role in this scenario. "
+                "Choose a different action from your available options.",
             )
 
         payload = dict(arguments)
         if self._backend.action_accepts_param(name, RUNTIME_AGENT_PARAM):
             payload[RUNTIME_AGENT_PARAM] = self._agent_name
-
-        try:
-            result = str(self._backend.invoke_action_with_kwargs(name, payload))
-        except Exception as exc:  # defensive: backends normally return error strings
-            SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
-            return ExecutedToolCall(
-                name=name,
-                arguments=arguments,
-                ok=False,
-                error=str(exc),
-                result=f"Action '{name}' could not be completed: {exc}",
-            )
-
-        return ExecutedToolCall(name=name, arguments=arguments, ok=True, result=result)
+        committed, result = self._backend.invoke_action_detailed(name, payload)
+        return ExecutedToolCall(
+            name=name,
+            arguments=arguments,
+            ok=bool(committed),
+            error="" if committed else "not-committed",
+            result=str(result),
+        )
 
     # ------------------------------------------------------------------ #
     # Telemetry
@@ -154,3 +154,28 @@ class ToolSurface:
                 "result_preview": _preview(call.result),
             }
         )
+
+
+class SurfaceRegistry:
+    """Thread-safe map of a key (agent or harness session) -> its bound ToolSurface.
+
+    For harnesses whose tool handlers are process-global and may run on the harness's
+    own worker threads (Hermes, OpenClaw's MCP server): an adapter binds the surface for
+    the duration of a turn and the handler looks it up by the key it is called with.
+    """
+
+    def __init__(self) -> None:
+        self._surfaces: dict[str, ToolSurface] = {}
+        self._lock = threading.Lock()
+
+    def bind(self, key: str, surface: ToolSurface) -> None:
+        with self._lock:
+            self._surfaces[str(key)] = surface
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._surfaces.pop(str(key), None)
+
+    def get(self, key: str) -> ToolSurface | None:
+        with self._lock:
+            return self._surfaces.get(str(key))

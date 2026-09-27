@@ -16,8 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from silisocs.runtime.execution.branching import BranchPlan, override_key, plan_checkpoint_branch
+from silisocs.runtime.execution.branching import (
+    BranchPlan,
+    override_key,
+    plan_branch,
+    resolve_branch_source,
+)
 from silisocs.studio.jobs import Job, JobManager
+from silisocs.studio.launch import apply_interactive
 
 _MANAGED_KEYS = frozenset(
     {
@@ -35,6 +41,7 @@ _MANAGED_KEYS = frozenset(
         "sim.checkpoint.branch.checkpoint_step",
         "sim.checkpoint.branch.mode",
         "sim.checkpoint.branch.continuation_seed",
+        "sim.checkpoint.branch.override_keys",
     }
 )
 
@@ -53,7 +60,7 @@ class PreparedBranch:
 
 
 def _scalar(value: Any) -> str:
-    """Render a scalar as Hydra-safe JSON/YAML syntax."""
+    """Render a value as Hydra-safe JSON syntax."""
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -94,8 +101,7 @@ def _branch_command(
     interactive: bool,
     start_paused: bool,
 ) -> tuple[list[str], Path | None]:
-    replacement_keys = {override_key(item) for item in plan.overrides}
-    managed = _MANAGED_KEYS | replacement_keys
+    managed = _MANAGED_KEYS | set(plan.override_keys)
     if plan.mode != "resample":
         managed = managed - {"seed"}
     command = [item for item in parent_argv if _argument_key(item) not in managed]
@@ -116,32 +122,21 @@ def _branch_command(
                 if plan.continuation_seed is None
                 else f"sim.checkpoint.branch.continuation_seed={plan.continuation_seed}"
             ),
+            f"sim.checkpoint.branch.override_keys={_scalar(plan.override_keys)}",
         ]
     )
     if plan.continuation_seed is not None:
         command.append(f"seed={plan.continuation_seed}")
-
-    control_path = None
-    if interactive:
-        control_path = output_dir / "run.control"
-        command.extend(
-            [
-                "sim.engine.control.built_in=control_file",
-                f"sim.engine.control.control_file={_scalar(str(control_path))}",
-                f"sim.engine.control.start_paused={'true' if start_paused else 'false'}",
-            ]
-        )
-        if not any(_argument_key(item) == "sim.checkpoint.every_n_steps" for item in command):
-            command.append("sim.checkpoint.every_n_steps=1")
+    payload = {"interactive": interactive, "start_paused": start_paused}
+    control_path, command = apply_interactive(payload, output_dir, command)
     return command, control_path
 
 
 def find_parent_job(jobs: JobManager, run_path: Path) -> Job:
     """Return the Studio job that produced ``run_path``."""
-    resolved = run_path.resolve()
-    for job in jobs.store.list():
-        if job.kind == "run" and job.output_dir and Path(job.output_dir).resolve() == resolved:
-            return job
+    job = jobs.store.for_output(run_path)
+    if job is not None:
+        return job
     raise ValueError(
         "Branching currently requires Studio launch provenance; this run was not launched "
         "by this Studio state directory."
@@ -163,6 +158,8 @@ def prepare_branches(
     if not requests or len(requests) > 32:
         raise ValueError("branches must contain between 1 and 32 requests")
     parent_argv, cwd, env = _parent_launch(parent_job)
+    # One resolution per batch: every sibling shares the same checkpoint.
+    source = resolve_branch_source(parent_run_path, checkpoint_step)
     group_id = uuid.uuid4().hex[:12]
     prepared: list[PreparedBranch] = []
     for index, request in enumerate(requests, start=1):
@@ -176,9 +173,8 @@ def prepare_branches(
         seed = request.get("continuation_seed")
         if mode.strip().lower() == "resample" and seed is None:
             seed = secrets.randbelow(2**31 - 1) + 1
-        plan = plan_checkpoint_branch(
-            parent_run_path,
-            checkpoint_step=checkpoint_step,
+        plan = plan_branch(
+            source,
             mode=mode,
             continuation_seed=seed,
             overrides=tuple(raw_overrides),

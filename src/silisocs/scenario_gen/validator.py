@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,18 +28,13 @@ class ValidationResult:
 
 
 def validate_scenario(world_root: Path | str) -> ValidationResult:
-    """Dry-run a scenario config to confirm it loads and resolves without errors."""
+    """Dry-run a scenario config: build its runtime and run zero steps, in a temp dir.
+
+    Uses the interpreter running this command (not ``uv``) so pip installs work.
+    """
     conf_path = Path(world_root) / "conf"
     result = subprocess.run(
-        [
-            "uv",
-            "run",
-            "silisocs",
-            "--config-path",
-            str(conf_path),
-            "num_steps=1",
-            "sim.llm.provider=scripted",
-        ],
+        [sys.executable, "-m", "silisocs.runtime.config_dry_run", "--config-path", str(conf_path)],
         capture_output=True,
         text=True,
     )
@@ -52,16 +48,7 @@ def validate_scenario(world_root: Path | str) -> ValidationResult:
 def validate_study(study_root: Path | str) -> ValidationResult:
     """Expand a study plan to confirm all conditions and overrides resolve."""
     result = subprocess.run(
-        [
-            "uv",
-            "run",
-            "python",
-            "-m",
-            "silisocs.studies.run_study",
-            "--study",
-            str(study_root),
-            "plan",
-        ],
+        [sys.executable, "-m", "silisocs.studies.run_study", "--study", str(study_root), "plan"],
         capture_output=True,
         text=True,
     )

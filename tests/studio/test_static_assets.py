@@ -26,9 +26,9 @@ import pytest
 import yaml
 
 pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient
 
 from silisocs.studio.app import create_app
+from tests.studio._client import studio_client
 
 # The shared editor flow, by the name each page module calls it by.
 COMPOSER_EXPORTS = ("composerDirtyState", "composerButton", "composerPost", "composerSave")
@@ -85,7 +85,7 @@ def _make_study(workspace: Path, study_id: str = "exp1") -> Path:
 
 def test_the_shared_composer_module_is_served_and_owns_the_editor_flow(tmp_path):
     """One copy of the flow both editors share, reachable as an asset."""
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     composer = client.get("/assets/composer.js")
     assert composer.is_success
@@ -107,7 +107,7 @@ def test_both_composer_pages_load_the_shared_module_before_their_own(tmp_path):
     """composer.js defines what scenario.js/study.js call at parse time."""
     workspace = tmp_path / "workspace"
     _make_study(workspace)
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace)
     )
 
@@ -117,8 +117,8 @@ def test_both_composer_pages_load_the_shared_module_before_their_own(tmp_path):
     ):
         page = client.get(url)
         assert page.is_success, url
-        shared = page.text.index('<script src="/assets/composer.js">')
-        assert shared < page.text.index(f'<script src="/assets/{module}">'), url
+        shared = page.text.index('<script src="/assets/composer.js?v=')
+        assert shared < page.text.index(f'<script src="/assets/{module}?v='), url
 
 
 def test_panel_refresh_keeps_a_409_as_an_awaiting_note_not_an_error(tmp_path):
@@ -132,7 +132,7 @@ def test_panel_refresh_keeps_a_409_as_an_awaiting_note_not_an_error(tmp_path):
     """
     outputs = tmp_path / "outputs"
     _make_run(outputs)
-    client = TestClient(create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(outputs, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     # The server's half of the contract: a not-yet-recorded stream is a 409
     # whose detail names what the panel is waiting for.
@@ -154,7 +154,7 @@ def test_study_island_carries_only_the_keys_its_module_reads(tmp_path):
     _make_study(workspace)
     outputs = tmp_path / "outputs"
     _make_run(outputs)
-    client = TestClient(create_app(outputs, state_dir=tmp_path / "state", repo_root=workspace))
+    client = studio_client(create_app(outputs, state_dir=tmp_path / "state", repo_root=workspace))
 
     island = _island(client.get("/studies/exp1?tab=definition").text)
     assert set(island) == {
@@ -174,7 +174,7 @@ def test_study_island_carries_only_the_keys_its_module_reads(tmp_path):
 
 def test_scenario_island_carries_only_the_keys_its_module_reads(tmp_path):
     workspace = tmp_path / "workspace"
-    client = TestClient(
+    client = studio_client(
         create_app(tmp_path / "outputs", state_dir=tmp_path / "state", repo_root=workspace)
     )
 
@@ -184,7 +184,7 @@ def test_scenario_island_carries_only_the_keys_its_module_reads(tmp_path):
 
 def test_the_viewer_startup_poll_lives_once_in_the_shell(tmp_path):
     """The run page and the explorer poll the same way, through one helper."""
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     assert "window.awaitViewerUrl" in client.get("/assets/studio.js").text
     for name in ("runs.js", "explore.js"):

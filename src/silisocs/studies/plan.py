@@ -18,14 +18,19 @@ composing each unique condition through Hydra (still no writes, no subprocess).
 from __future__ import annotations
 
 import copy
-import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.study_matrix import resolve_scenarios, resolve_seeds
+from silisocs.evaluations.study_matrix import (
+    default_run_dir,
+    resolve_scenarios,
+    resolve_seeds,
+    study_workspace,
+)
 from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS, PYTHON_TOKEN
 from silisocs.studies.study_artifacts import load_study_definition
 from silisocs.studies.study_schema import validate_schema
@@ -49,6 +54,7 @@ PLAN_PREVIEW_ROWS = 10
 # expansion and stays underscore-private.
 __all__ = [
     "DEFAULT_RUNNER_MODULE",
+    "FILTER_KEYS",
     "PLAN_PREVIEW_ROWS",
     "build_run_command",
     "build_submitit_job_commands",
@@ -63,6 +69,7 @@ __all__ = [
     "render_bash_script",
     "resolve_runner_python",
     "resolve_summary_paths",
+    "run_cwd",
     "study_generated_dir",
     "study_workspace_dir",
     "submitit_group_filters",
@@ -91,7 +98,35 @@ def load_yaml(path: Path) -> dict[str, Any]:
         raise StudyConfigError(str(e)) from e
 
 
-def _normalize_override_value(value: Any) -> str:  # noqa: PLR0911
+_BARE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
+_HYDRA_LITERALS = frozenset({"true", "false", "null", "inf", "nan"})
+# Keys the planner sets on every run from the matrix itself (seed, run name, output
+# directory, study name); an override of one would silently desync a run from its id.
+_RESERVED_OVERRIDE_KEYS = frozenset({"seed", "run_name", "output_dir", "experiment_name"})
+
+
+def _is_bare(text: str) -> bool:
+    """Whether Hydra reads ``text`` unquoted back as this exact string."""
+    return (
+        bool(text)
+        and set(text) <= _BARE_CHARS
+        and (text[0].isalpha() or text[0] in "_/")
+        and text.lower() not in _HYDRA_LITERALS
+    )
+
+
+def _quote(text: str) -> str:
+    """Single-quote ``text`` in Hydra's grammar.
+
+    Hydra unescapes only a quote and a backslash run that precedes a quote or the
+    closing quote, so everything else (unicode, newlines, ``${...}``) passes as is.
+    """
+    escaped = re.sub(r"(\\*)('|$)", lambda m: m.group(1) * 2 + ("\\'" if m.group(2) else ""), text)
+    return f"'{escaped}'"
+
+
+def _normalize_override_value(value: Any) -> str:
+    """Render ``value`` as a Hydra override value that parses back to itself."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
@@ -99,51 +134,66 @@ def _normalize_override_value(value: Any) -> str:  # noqa: PLR0911
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        if value == "":
-            return '""'
-        safe = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
-        if all(ch in safe for ch in value):
-            return value
-        return json.dumps(value)
-    # Hydra's override grammar, not JSON: dict keys are bare identifiers, so
-    # json.dumps output ({"k": ...}) is rejected with "no viable alternative".
+        return value if _is_bare(value) else _quote(value)
     if isinstance(value, dict):
-        items = ",".join(f"{k}:{_normalize_override_value(v)}" for k, v in value.items())
-        return "{" + items + "}"
+        # Hydra dict keys cannot be quoted: a key it would retype (``1``, ``true``)
+        # or cannot tokenize must fail here, not reach the run as a different key.
+        bad = [key for key in value if not (isinstance(key, str) and _is_bare(key))]
+        if bad:
+            raise StudyConfigError(f"Override dict keys must be plain identifiers, got {bad!r}")
+        return "{" + ",".join(f"{k}:{_normalize_override_value(v)}" for k, v in value.items()) + "}"
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_normalize_override_value(v) for v in value) + "]"
-    return json.dumps(value, separators=(",", ":"))
+    raise StudyConfigError(f"Unsupported override value type {type(value).__name__}: {value!r}")
+
+
+def _override_path(key: str) -> str:
+    """The config path an override key targets, without its ``+``/``++`` prefix."""
+    return key.lstrip("+")
 
 
 def _merge_overrides(*parts: dict[str, Any]) -> dict[str, Any]:
+    """Merge override layers so the most specific wins AND is emitted last.
+
+    Keys are matched by config path, so a later ``++sim.x`` replaces an earlier
+    ``sim.x`` (and vice versa); insertion order is the emit order Hydra applies.
+    """
     out: dict[str, Any] = {}
     for part in parts:
-        out.update(part)
+        for key, value in part.items():
+            for existing in [k for k in out if _override_path(k) == _override_path(key)]:
+                del out[existing]
+            out[key] = value
     return out
 
 
-def _extract_inline_overrides(run_defaults: dict[str, Any]) -> dict[str, Any]:
-    known = {
+_RUN_DEFAULT_KEYS = frozenset(
+    {
         "config_path",
         "scenario",
-        "scenarios",
         "seed",
         "seeds",
         "seed_repeats",
         "seed_start",
-        "max_concurrent",
-        "timeout_seconds",
         "runner_module",
         "overrides",
         "checkpoint_every_n_steps",
+        "working_directory",
+        "run_name_template",
+        "output_root_override",
     }
-    out: dict[str, Any] = {}
-    for key, value in run_defaults.items():
-        if key in known:
-            continue
-        if "." in key:
-            out[key] = value
-    return out
+)
+
+
+def _extract_inline_overrides(run_defaults: dict[str, Any]) -> dict[str, Any]:
+    """Return ``run_defaults``' dotted keys (inline overrides); reject unknown plain keys."""
+    unknown = sorted(k for k in run_defaults if k not in _RUN_DEFAULT_KEYS and "." not in k)
+    if unknown:
+        raise StudyConfigError(
+            f"study.run_defaults has unknown key(s) {unknown}; "
+            f"valid keys are {sorted(_RUN_DEFAULT_KEYS)} or a dotted config override"
+        )
+    return {key: value for key, value in run_defaults.items() if "." in key}
 
 
 def _checkpoint_cadence_overrides(run_defaults: dict[str, Any]) -> dict[str, Any]:
@@ -480,6 +530,13 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
                 error=StudyConfigError,
             )
             merged = _merge_overrides(default_overrides, hyp_overrides, cond_overrides)
+            reserved = sorted(k for k in merged if _override_path(k) in _RESERVED_OVERRIDE_KEYS)
+            if reserved:
+                raise StudyConfigError(
+                    f"hypotheses.{hyp_id}.conditions.{cond_id}: overrides {reserved} are set "
+                    "by the planner from the run matrix; use seeds/seed, run_name_template, "
+                    "or output_root_override instead"
+                )
 
             for scenario in scenarios:
                 for seed in seeds:
@@ -498,9 +555,9 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
                     if output_root_override:
                         output_dir = format_template_token(output_root_override, template_context)
                     else:
-                        output_dir = (
-                            f"experiments/studies/{study_id}/runs/"
-                            f"{hyp_id}/{cond_id}/{scenario}/seed_{seed}/run"
+                        output_dir = str(
+                            study_workspace(study_id)
+                            / default_run_dir(hyp_id, cond_id, scenario, seed)
                         )
                     command_override = None
                     if command_template is not None:
@@ -543,7 +600,28 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
                         )
                     )
 
+    _reject_colliding_runs(run_specs)
     return run_specs, global_eval_specs, study
+
+
+def _reject_colliding_runs(run_specs: list[RunSpec]) -> None:
+    """Fail when two expanded runs share a run id or an output directory.
+
+    Duplicate seeds/scenarios, or an ``output_root_override`` that omits a varying
+    placeholder, would otherwise launch concurrent runs into the same directory.
+    """
+    for field in ("run_id", "output_dir"):
+        seen: dict[str, str] = {}
+        for spec in run_specs:
+            value = getattr(spec, field)
+            if value is None:
+                continue
+            if value in seen:
+                raise StudyConfigError(
+                    f"Runs {seen[value]} and {spec.run_id} share {field} {value!r}; "
+                    "deduplicate seeds/scenarios or template the missing placeholder"
+                )
+            seen[value] = spec.run_id
 
 
 def runner_overrides(spec: RunSpec) -> list[str]:
@@ -555,18 +633,10 @@ def runner_overrides(spec: RunSpec) -> list[str]:
         # ++ adds-or-overrides: scenario worlds REPLACE the base world group, so a
         # scenario that does not re-declare output_dir would reject a bare override.
         cmd.append(f"++output_dir={_normalize_override_value(spec.output_dir)}")
-    cmd.append(f"experiment_name={spec.study_name}")
-
-    for key in sorted(spec.overrides):
-        if key in {
-            "seed",
-            "run_name",
-            "output_dir",
-            "experiment_name",
-        }:
-            continue
-        cmd.append(f"{key}={_normalize_override_value(spec.overrides[key])}")
-
+    cmd.append(f"experiment_name={_normalize_override_value(spec.study_name)}")
+    # Merge order is emit order (see _merge_overrides): Hydra applies the last
+    # override of a path, so the most specific layer must come last.
+    cmd.extend(f"{key}={_normalize_override_value(value)}" for key, value in spec.overrides.items())
     return cmd
 
 
@@ -619,18 +689,25 @@ def render_bash_script(run_specs: list[RunSpec], repo_root: Path) -> str:
     ]
     for spec in run_specs:
         if spec.execution_mode == "reuse_existing":
-            lines.append(f"# reuse_existing: {spec.run_id} source={spec.reused_source}")
+            # repr keeps a newline in the source path from escaping the comment.
+            lines.append(f"# reuse_existing: {spec.run_id} source={spec.reused_source!r}")
             continue
-        cmd = build_run_command(spec)
-        rendered = " ".join(shlex.quote(token) for token in cmd)
+        rendered = shlex.join(build_run_command(spec))
         if spec.working_directory:
-            working_directory = Path(spec.working_directory).expanduser()
-            if not working_directory.is_absolute():
-                working_directory = repo_root / working_directory
-            rendered = f"(cd {shlex.quote(str(working_directory.resolve()))} && {rendered})"
+            rendered = f"(cd {shlex.quote(str(run_cwd(spec, repo_root)))} && {rendered})"
         lines.append(rendered)
     lines.append("")
     return "\n".join(lines)
+
+
+#: The ``--only-*`` selection filters every verb accepts, as argparse dests.
+FILTER_KEYS = (
+    "only_hypothesis",
+    "only_condition",
+    "only_sub_experiment",
+    "only_seed",
+    "only_run_id",
+)
 
 
 def filter_run_specs(
@@ -723,7 +800,8 @@ def unique_condition_configs(run_specs: list[RunSpec]) -> list[RunSpec]:
         key = (
             spec.config_path,
             spec.working_directory,
-            tuple(sorted((name, repr(value)) for name, value in spec.overrides.items())),
+            # In order: emit order decides which duplicate path Hydra keeps.
+            tuple((name, repr(value)) for name, value in spec.overrides.items()),
         )
         if key in seen:
             continue
@@ -746,13 +824,7 @@ def _config_dir_for_check(spec: RunSpec, repo_root: Path) -> str | None:
     candidate = Path(spec.config_path).expanduser()
     if candidate.is_absolute():
         return str(candidate)
-    base = repo_root
-    if spec.working_directory:
-        working_directory = Path(spec.working_directory).expanduser()
-        base = (
-            working_directory if working_directory.is_absolute() else repo_root / working_directory
-        )
-    resolved = base / candidate
+    resolved = run_cwd(spec, repo_root) / candidate
     return str(resolved) if resolved.is_dir() else spec.config_path
 
 
@@ -786,25 +858,27 @@ def validate_condition_configs(run_specs: list[RunSpec], repo_root: Path) -> lis
     return failures
 
 
+def run_cwd(spec: RunSpec, repo_root: Path) -> Path:
+    """The directory a run's subprocess is launched from (and resolves paths against)."""
+    if not spec.working_directory:
+        return repo_root
+    return (repo_root / Path(spec.working_directory).expanduser()).resolve()
+
+
 def planned_run_dir(spec: RunSpec, repo_root: Path) -> Path | None:
-    """Resolve the planned output directory the same way _run_one_spec does."""
+    """Resolve the planned output directory the way the runner does: against its cwd."""
     if not spec.output_dir:
         return None
-    planned = Path(spec.output_dir)
-    if not planned.is_absolute():
-        planned = (repo_root / planned).resolve()
-    return planned
+    return (run_cwd(spec, repo_root) / spec.output_dir).resolve()
 
 
 def study_workspace_dir(repo_root: Path, study: dict[str, Any]) -> Path:
     """Return the study's workspace directory under the repo root.
 
-    Single source of truth for where a study's artifacts live. ``run``,
-    ``organize``, and ``summary-append`` all resolve from here, so a study kept
-    outside the repo root cannot end up with two artifact trees.
+    ``run``, ``organize``, and ``summary-append`` all resolve from here, so a study
+    kept outside the repo root cannot end up with two artifact trees.
     """
-    study_id = resolve_study_id(study)
-    return repo_root / "experiments" / "studies" / study_id
+    return repo_root / study_workspace(resolve_study_id(study))
 
 
 def study_generated_dir(repo_root: Path, study: dict[str, Any]) -> Path:
@@ -896,18 +970,10 @@ def submitit_group_filters(run_specs: list[RunSpec], array_mode: str) -> list[di
 
 
 def _filter_args_from_mapping(filters: dict[str, str]) -> list[str]:
-    options = {
-        "only_run_id": "--only-run-id",
-        "only_hypothesis": "--only-hypothesis",
-        "only_condition": "--only-condition",
-        "only_sub_experiment": "--only-sub-experiment",
-        "only_seed": "--only-seed",
-    }
     out: list[str] = []
-    for key, option in options.items():
-        value = filters.get(key, "")
-        if value:
-            out.extend([option, value])
+    for key in FILTER_KEYS:
+        if filters.get(key):
+            out.extend([f"--{key.replace('_', '-')}", filters[key]])
     return out
 
 
@@ -918,13 +984,20 @@ def build_submitit_job_commands(
     groups: list[dict[str, str]],
     max_concurrent: int,
     timeout_seconds: int,
+    base_filters: dict[str, str | None] | None = None,
 ) -> list[list[str]]:
-    """Build one ``silisocs-study run`` command per submitted group."""
+    """Build one ``silisocs-study run`` command per submitted group.
+
+    ``base_filters`` are the submission's own ``--only-*`` selections; a group
+    narrows them further (``run`` ANDs every filter), so a job never runs rows the
+    submission excluded.
+    """
     study_arg = os.path.relpath(study_path, repo_root)
     commands: list[list[str]] = []
-    for filters in groups:
+    for group in groups:
+        filters = {key: value for key, value in (base_filters or {}).items() if value} | group
         command = [
-            sys.executable,
+            resolve_runner_python(),
             "-m",
             "silisocs.studies.run_study",
             "--study",

@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from silisocs.studio.form_schema import ChoiceContext
-from silisocs.studio.routes.lookups import discover_all_runs
+from silisocs.studio.routes.lookups import STUDY_RUN_PREFIX, discover_all_runs
 from silisocs.studio.studies import evaluation_presets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from silisocs.studio.jobs import Job
     from silisocs.studio.state import StudioState
 
 
@@ -37,6 +38,25 @@ def run_json(record: Any) -> dict[str, Any]:
         "path": str(record.path),
         "modified": record.modified,
     }
+
+
+def job_run_id(state: StudioState, job: Job) -> str | None:
+    """The run-page id of a job's output, once its manifest makes it a run.
+
+    Output-root runs win the namespace, exactly as ``record_or_404`` resolves.
+    """
+    if not job.output_dir or not (Path(job.output_dir) / "run_manifest.json").is_file():
+        return None
+    path = Path(job.output_dir)
+    for root, prefix in ((state.output_root, ""), (state.studies.root, STUDY_RUN_PREFIX)):
+        if path.is_relative_to(root):
+            return prefix + path.relative_to(root).as_posix()
+    return None
+
+
+def job_json(state: StudioState, job: Job) -> dict[str, Any]:
+    """Project a job record into the JSON shape the API serves, with its run id."""
+    return {**job.to_dict(), "run_id": job_run_id(state, job)}
 
 
 def choice_context(state: StudioState, source_id: str | None = None) -> ChoiceContext:

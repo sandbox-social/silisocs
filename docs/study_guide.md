@@ -279,8 +279,8 @@ specified section by section in
 Cross-replicate statistics (`n`, `mean`, `stdev`, and a t-distribution 95%
 confidence interval as `ci95_low`/`ci95_high`) are generated automatically:
 per condition in `generated/organized/summary.json` under
-`metrics_stats_by_condition`, and per run in each hypothesis `runs.json` under
-`aggregated_stats`.
+`metrics_stats_by_condition`, with `n_missing` counting replicates that did not
+report a metric. Per-run values are in each hypothesis's `runs.json`.
 
 Studio can also read the organized tree directly — see
 [Studio Analysis Panels](analysis_panels.md).

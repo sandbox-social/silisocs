@@ -2,6 +2,7 @@
 
 from silisocs.runtime.checkpointing.policy import (
     CHECKPOINT_SCHEMA_VERSION,
+    checkpoint_schedule,
     should_save_checkpoint,
 )
 from silisocs.runtime.checkpointing.replay_mappers import (
@@ -52,6 +53,7 @@ __all__ = [
     "checkpoint_authoritative_gm_names",
     "checkpoint_has_backend_state",
     "checkpoint_runtime_metadata",
+    "checkpoint_schedule",
     "get_replay_mapper",
     "has_checkpoints",
     "json_safe",

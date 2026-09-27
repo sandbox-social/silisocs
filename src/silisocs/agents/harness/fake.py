@@ -53,10 +53,8 @@ class FakeHarnessAdapter:
 
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         self._turns += 1
-        surface = request.surface
-        if surface is not None:
-            for name, arguments in self._planned_calls(surface):
-                surface.execute(name, arguments)
+        for name, arguments in self._planned_calls(request.surface):
+            request.surface.execute(name, arguments)
         final = self._final_text or f"{request.agent_name} completed a scripted harness turn."
         return HarnessTurnResult(final_text=final, finished=True)
 
@@ -149,10 +147,16 @@ class FakeHarnessAgent(HarnessAgent):
         post_content: str = "Hello from a scripted harness agent.",
         read_first: bool = True,
         final_text: str = "",
-        **persona_fields: Any,
+        observation_history: int | None = 100,
+        context: str = "",
+        bio: str = "",
+        goal: str = "",
+        style: str = "",
+        shared_memories: Sequence[str] = (),
+        specific_memories: Sequence[str] = (),
     ) -> None:
-        # Absorb the persona-pipeline param surface (bio/style/goal/context/memories/...)
-        # the builder passes to every agent, folding it into the harness persona.
+        # The persona-pipeline fields (context/bio/goal/style/memories) fold into the
+        # harness persona, seeded from the same declarative data native agents use.
         adapter = FakeHarnessAdapter(
             script=script,
             post_content=post_content,
@@ -163,6 +167,15 @@ class FakeHarnessAgent(HarnessAgent):
             model,
             name=name,
             adapter=adapter,
-            persona=compose_persona(persona, **persona_fields),
+            persona=compose_persona(
+                persona,
+                context=context,
+                bio=bio,
+                goal=goal,
+                style=style,
+                shared_memories=shared_memories,
+                specific_memories=specific_memories,
+            ),
             probe_mode=probe_mode,
+            observation_history=observation_history,
         )

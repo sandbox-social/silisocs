@@ -10,10 +10,8 @@ import yaml
 
 pytest.importorskip("matplotlib", reason="default evaluator plotting tests require analysis extra")
 
-from silisocs.evaluations.default_evaluators import (
-    _build_payload,
-    _build_probe_plots,
-)
+from silisocs.evaluations.default_evaluators import _build_payload
+from silisocs.evaluations.plots import build_probe_plots
 from silisocs.evaluations.run_artifact import iter_jsonl
 
 
@@ -239,7 +237,7 @@ def test_probe_postprocessor_accepts_nonexistent_output_json_context(tmp_path: P
     output_json.parent.mkdir(parents=True, exist_ok=True)
 
     # In evaluator flow, output_json does not exist yet when postprocessors execute.
-    plots = _build_probe_plots(
+    plots = build_probe_plots(
         "probe_metrics",
         events,
         run_dir,
@@ -297,7 +295,7 @@ def test_probe_scoring_is_registry_driven_for_custom_and_structured_probes(tmp_p
         ],
     )
     # The composed config puts probes under the ``eval`` group (@package eval),
-    # which is where _load_probe_type_map reads them; a config written anywhere
+    # which is where load_probe_type_map reads them; a config written anywhere
     # else yields NO type map and every probe silently falls back to heuristic
     # inference — the failure mode this test exists to catch.
     cfg = {
@@ -334,7 +332,7 @@ def test_probe_lib_module_import_failure_raises(tmp_path: Path) -> None:
     Falling back silently flipped every probe to heuristic type inference —
     different numbers, no trace in the output. The runtime side raises too.
     """
-    from silisocs.evaluations.default_evaluators import _load_probe_type_map
+    from silisocs.evaluations.probe_scoring import load_probe_type_map
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -344,7 +342,7 @@ def test_probe_lib_module_import_failure_raises(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ImportError, match="definitely.not.a.module"):
-        _load_probe_type_map(run_dir)
+        load_probe_type_map(run_dir)
 
 
 def test_probe_lib_module_import_error_names_the_process_boundary(tmp_path: Path) -> None:
@@ -354,7 +352,7 @@ def test_probe_lib_module_import_error_names_the_process_boundary(tmp_path: Path
     runner, where a scenario-local module is simply not on ``sys.path`` — so the
     message points at that, not just at the missing name.
     """
-    from silisocs.evaluations.default_evaluators import _load_probe_type_map
+    from silisocs.evaluations.probe_scoring import load_probe_type_map
 
     run_dir = tmp_path / "run"
     run_dir.mkdir()
@@ -364,7 +362,7 @@ def test_probe_lib_module_import_error_names_the_process_boundary(tmp_path: Path
     )
 
     with pytest.raises(ImportError) as excinfo:
-        _load_probe_type_map(run_dir)
+        load_probe_type_map(run_dir)
 
     message = str(excinfo.value)
     assert "sys.path" in message

@@ -19,12 +19,13 @@ from silisocs.evaluations.action_events import (
     resolve_action_event_files,
     resolve_exposure_event_files,
 )
+from silisocs.evaluations.normalize import safe_int
 from silisocs.evaluations.run_artifact import iter_jsonl as _iter_jsonl
 
 # Keys under an action event's ``data`` that may reference a post the agent
 # engaged with. Includes reply/quote parents (the actually-engaged post) as well
-# as the direct target; the acting agent's own newly-created post id is also here
-# but harmlessly never matches an exposed id (a just-created post wasn't shown).
+# as the direct target; the acting agent's own newly-created post id is also here,
+# which the time-ordered join below excludes (it was created before it was shown).
 _TARGET_ID_KEYS = ("reply_to_id", "quote_of_id", "target_id", "post_id", "tweet_id", "id")
 
 
@@ -46,31 +47,43 @@ def exposure_action_join(run_dir: str | Path) -> dict[str, dict[str, Any]]:
     Returns ``{agent: {exposures, exposed_post_ids, engaged_post_ids,
     engagement_rate}}`` where ``exposures`` counts exposure events, the id sets
     are sorted unique post ids, and ``engagement_rate`` is
-    ``|engaged ∩ exposed| / |exposed|`` (0 when nothing was shown).
+    ``|engaged ∩ exposed| / |exposed|`` (0 when nothing was shown), counting an
+    action only at or after the episode its post was first shown to the agent.
     """
     # Compare post ids as strings throughout: exposure events log ids as JSON
     # numbers, backends log action target ids as strings.
-    exposed: dict[str, set[str]] = defaultdict(set)
+    # agent -> post id -> first episode it was shown to that agent.
+    first_seen: dict[str, dict[str, int]] = defaultdict(dict)
     exposure_counts: dict[str, int] = defaultdict(int)
     for event in _iter_jsonl(resolve_exposure_event_files(run_dir)):
         agent = str(event.get("agent") or "")
         if not agent:
             continue
         exposure_counts[agent] += 1
+        episode = safe_int(event.get("episode"))
         for post in event.get("posts") or []:
             if isinstance(post, dict) and post.get("id") is not None:
-                exposed[agent].add(str(post["id"]))
+                seen = first_seen[agent]
+                seen[str(post["id"])] = min(seen.get(str(post["id"]), episode), episode)
 
-    acted_on: dict[str, set[str]] = defaultdict(set)
+    # Engagement counts only at or after the post was shown: an action before any
+    # exposure — including the actor's own post, whose new id is also in `data`
+    # and may reach their feed later — is not engagement WITH what they were shown.
+    engaged_ids: dict[str, set[str]] = defaultdict(set)
     for event in _iter_jsonl(resolve_action_event_files(run_dir)):
         agent = str(event.get("source_user") or "")
-        if agent:
-            acted_on[agent] |= _action_target_ids(event)
+        seen = first_seen.get(agent, {})
+        episode = safe_int(event.get("episode"))
+        engaged_ids[agent] |= {
+            post_id
+            for post_id in _action_target_ids(event)
+            if post_id in seen and seen[post_id] <= episode
+        }
 
     summary: dict[str, dict[str, Any]] = {}
-    for agent in set(exposure_counts) | set(exposed):
-        exposed_ids = exposed.get(agent, set())
-        engaged = exposed_ids & acted_on.get(agent, set())
+    for agent in set(exposure_counts) | set(first_seen):
+        exposed_ids = set(first_seen.get(agent, {}))
+        engaged = engaged_ids.get(agent, set())
         summary[agent] = {
             "exposures": exposure_counts.get(agent, 0),
             "exposed_post_ids": sorted(exposed_ids, key=str),

@@ -319,10 +319,9 @@ def test_entity_and_series_queries_share_the_event_filter_language(tmp_path) -> 
 def test_exploration_shell_is_lazy_and_query_apis_are_paged(tmp_path, monkeypatch) -> None:
     """The shell/capability request does not parse logs; selected scenes do."""
     pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
     from silisocs.evaluations import run_artifact as artifact_module
     from silisocs.studio.app import create_app
+    from tests.studio._client import studio_client
 
     _artifact(tmp_path / "custom" / "run")
     reads = []
@@ -333,7 +332,7 @@ def test_exploration_shell_is_lazy_and_query_apis_are_paged(tmp_path, monkeypatc
         return real_iter(files)
 
     monkeypatch.setattr(artifact_module, "iter_jsonl", record_iter)
-    client = TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
     page = client.get("/explore/run/custom/run")
     capabilities = client.get("/api/explore/runs/custom/run/capabilities")
@@ -371,11 +370,10 @@ def test_study_exploration_uses_the_same_scene_contract(tmp_path) -> None:
     assert document["artifact"]["hypotheses"] == 1
 
     pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
     from silisocs.studio.app import create_app
+    from tests.studio._client import studio_client
 
-    client = TestClient(
+    client = studio_client(
         create_app(
             tmp_path / "outputs",
             state_dir=tmp_path / "state",
@@ -391,11 +389,10 @@ def test_study_exploration_uses_the_same_scene_contract(tmp_path) -> None:
 
 def _client(tmp_path):
     pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
     from silisocs.studio.app import create_app
+    from tests.studio._client import studio_client
 
-    return TestClient(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    return studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
 
 
 def test_explore_page_serves_module_and_selection_regions(tmp_path) -> None:
@@ -406,7 +403,7 @@ def test_explore_page_serves_module_and_selection_regions(tmp_path) -> None:
 
     assert page.status_code == 200
     # The page ships a data island plus the module; the module owns the boot.
-    assert 'src="/assets/explore.js"' in page.text
+    assert 'src="/assets/explore.js?v=' in page.text
     assert '"page": "explore_run"' in page.text
     assert "initExplore(" in client.get("/assets/explore.js").text
     assert "data-transport" in page.text and "data-evidence" in page.text

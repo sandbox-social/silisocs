@@ -27,6 +27,7 @@ from silisocs.runtime.language_models.openai import OpenAILanguageModel
 from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.runtime.types import ActionOutput, ActionSpec
 from silisocs.simulation_engines.base_engines import RuntimeEngine
+from silisocs.simulation_engines.executors import AsyncioTurnExecutor
 from silisocs.simulation_engines.policies.turns import (
     FixedCountTurnPolicy,
     OpenEndedTurnPolicy,
@@ -114,7 +115,7 @@ def _run_one_step(engine: RuntimeEngine, gm: _GM, agents: list[Any]) -> Any:
     try:
         return engine.run_step(step_index=0, game_masters=[gm], agents=agents, verbose=False)
     finally:
-        engine._shutdown_loop_runner()
+        engine.close()
 
 
 # ------------------------------------------------- LanguageModel async defaults
@@ -334,7 +335,7 @@ def test_engine_rejects_unknown_executor() -> None:
 
 
 def test_engine_defaults_to_threads_executor() -> None:
-    assert RuntimeEngine()._async_turns is False
+    assert RuntimeEngine()._executor.name == "threads"
 
 
 def test_asyncio_executor_runs_mixed_sync_async_roster() -> None:
@@ -466,25 +467,31 @@ def test_run_agent_step_async_handles_duck_typed_sync_agent() -> None:
     assert gm.resolved == ["duck"]
 
 
+def _loop_runner(engine: RuntimeEngine) -> Any:
+    executor = engine._executor
+    assert isinstance(executor, AsyncioTurnExecutor)
+    return executor.runner()
+
+
 def test_loop_runner_shuts_down_and_restarts() -> None:
     def alive(runner: Any) -> bool:
         return bool(runner.alive)
 
     engine = RuntimeEngine(executor="asyncio")
-    first = engine._ensure_loop_runner()
+    first = _loop_runner(engine)
     assert alive(first)
-    engine._shutdown_loop_runner()
+    engine.close()
     assert not alive(first)
-    second = engine._ensure_loop_runner()
+    second = _loop_runner(engine)
     assert second is not first and alive(second)
-    engine._shutdown_loop_runner()
+    engine.close()
 
 
 def test_ensure_loop_runner_is_thread_safe() -> None:
     """Concurrent drivers (the multi_gm path) must build exactly ONE event loop.
 
     Without the double-checked guard, N threads racing on a fresh engine each
-    construct their own EventLoopThread — the shared _async_gate then binds to
+    construct their own EventLoopThread — the shared gate then binds to
     one loop and turns on the others raise 'bound to a different event loop'.
     """
     engine = RuntimeEngine(executor="asyncio")
@@ -495,7 +502,7 @@ def test_ensure_loop_runner_is_thread_safe() -> None:
 
     def worker() -> None:
         barrier.wait()
-        runner = engine._ensure_loop_runner()
+        runner = _loop_runner(engine)
         with guard:
             seen.append(id(runner))
 
@@ -507,7 +514,7 @@ def test_ensure_loop_runner_is_thread_safe() -> None:
     try:
         assert len(set(seen)) == 1  # every thread got the same single runner
     finally:
-        engine._shutdown_loop_runner()
+        engine.close()
 
 
 def test_concurrent_multi_gm_resolves_all_turns_under_asyncio() -> None:
@@ -542,7 +549,7 @@ def test_concurrent_multi_gm_resolves_all_turns_under_asyncio() -> None:
             step_index=0, game_masters=[primary, gm_a, gm_b], agents=[alice, bob], verbose=False
         )
     finally:
-        engine._shutdown_loop_runner()
+        engine.close()
     assert result.failed_turns == ()
     assert gm_a.resolved == ["Alice"]
     assert gm_b.resolved == ["Bob"]

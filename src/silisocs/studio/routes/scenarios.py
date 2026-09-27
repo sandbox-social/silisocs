@@ -17,7 +17,7 @@ from silisocs.studio.catalog import discover_runs
 from silisocs.studio.compose import field_values
 from silisocs.studio.form_providers import materialize_form_schema
 from silisocs.studio.routes.lookups import scenario_or_404
-from silisocs.studio.routes.params import require_file_mapping
+from silisocs.studio.routes.params import JsonObject, require_file_mapping
 from silisocs.studio.routes.projections import choice_context, run_json
 from silisocs.studio.save_conflicts import NEW_DOCUMENT, SaveConflictError
 from silisocs.studio.state import studio_state
@@ -142,13 +142,12 @@ def api_scenario_runs(request: Request, scenario_name: str, source: str = "works
 
 
 @router.post("/api/scenarios")
-async def api_save_scenario(request: Request):
+def api_save_scenario(request: Request, payload: JsonObject):
     """Write a scenario's documents, refusing a save built on stale bytes.
 
     ``fingerprints`` (and the optional ``baselines`` the conflict diff reads)
     are opt-in: a payload without them overwrites, as it always did.
     """
-    payload = await request.json()
     name = str(payload.get("name") or "")
     source = str(payload.get("source") or "workspace")
     files = require_file_mapping(payload.get("files") or {})

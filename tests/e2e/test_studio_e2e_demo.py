@@ -16,9 +16,8 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient
-
 from silisocs.studio.app import create_app
+from tests.studio._client import studio_client
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def demo(tmp_path_factory):
     """One launched-and-finished scripted run shared by the assertions below."""
     tmp_path = tmp_path_factory.mktemp("studio_e2e")
-    client = TestClient(
+    client = studio_client(
         create_app(
             tmp_path / "outputs",
             state_dir=tmp_path / "state",

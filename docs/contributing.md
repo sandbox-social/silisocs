@@ -29,6 +29,7 @@ Thank you for considering contributing to this project! We appreciate your effor
 - Sync the full release-test environment: `uv sync --all-extras --group dev --group docs`
 - Run the pre-commit suite: `uv run --group dev poe lint`
 - Run tests with coverage (defaults to non-LLM tests): `uv run --group dev poe test`
+- The suite no longer stops at the first failure; for a fast local loop use `uv run pytest -x --ff`
 - Build the documentation site via Poe: `uv run --group dev --group docs poe docs`
 - Build the documentation site directly: `uv run --group docs properdocs build --strict`
 - Install git hooks: `uv run pre-commit install`

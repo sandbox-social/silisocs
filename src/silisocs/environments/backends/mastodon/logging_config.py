@@ -1,27 +1,12 @@
-"""Logging configuration for the application."""
+"""Logger for the Mastodon ops.
 
-import sys
+A plain stdlib logger: importing this module configures no handlers (the
+application decides where logs go), and stdlib tracebacks never print local
+variables such as client secrets or access tokens.
+"""
 
-from loguru import logger
+import logging
 
-# Remove any pre-configured handlers
-logger.remove()
+logger = logging.getLogger("silisocs.mastodon")
 
-# Add a new handler with the desired configuration
-logger.add(
-    sys.stdout, level="INFO", format="{time} {level} {message}", backtrace=True, diagnose=True
-)
-
-# Optionally, you can add more handlers for file logging, etc.
-logger.add(
-    "app.log",
-    rotation="1 week",
-    retention="1 month",
-    level="INFO",
-    format="{time} {level} {message}",
-)
-
-
-# Function to configure logging (if needed to do additional setup)
-def configure_logging():
-    """Configure logging for the application."""
+__all__ = ["logger"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -8,8 +9,6 @@ from typing import Any
 
 from silisocs.environments.backends.social.sqlite_engine import SqliteSocialEngineBase
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("RedditLikePlatform")
 
 
@@ -129,7 +128,6 @@ class RedditLikePlatform(SqliteSocialEngineBase):
                 created_at REAL,
                 upvotes INTEGER DEFAULT 0,
                 downvotes INTEGER DEFAULT 0,
-                dislikes_count INTEGER DEFAULT 0,
                 comment_count INTEGER DEFAULT 0,
                 FOREIGN KEY(user_id) REFERENCES users(id),
                 FOREIGN KEY(subreddit_id) REFERENCES subreddits(id)
@@ -200,106 +198,103 @@ class RedditLikePlatform(SqliteSocialEngineBase):
 
     def get_subreddit_id(self, name: str) -> int | None:
         with self.get_connection() as conn:
-            row = conn.execute("SELECT id FROM subreddits WHERE name = ?", (name,)).fetchone()
+            row = conn.execute(
+                "SELECT id FROM subreddits WHERE name = ?", (name.removeprefix("r/"),)
+            ).fetchone()
             return row["id"] if row else None
 
     # --- Write Actions: Users & Subreddits ---
+    #
+    # Each write runs as ONE atomic unit on the single write path (``_run_write``),
+    # so its checks and writes commit together. A ``ValueError`` is a rejection the
+    # acting agent sees; ``False`` is an idempotent no-op.
 
-    def update_profile(self, username: str, bio: str, sync: bool = True) -> Any:
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError("User not found")
-        queries = [("UPDATE users SET bio = ? WHERE id = ?", (bio, user_id))]
-        return self._execute_write(queries, sync=sync)
-
-    def create_subreddit(self, name: str, description: str = "", sync: bool = True) -> Any:
-        # Strip r/ if user provided it
-        name = name.removeprefix("r/")
-        try:
-            queries = [
-                (
-                    "INSERT INTO subreddits (name, description, created_at) VALUES (?, ?, ?)",
-                    (name, description, time.time()),
-                )
-            ]
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
-            return self.get_subreddit_id(name)
-
-    def join_subreddit(self, username: str, subreddit_name: str, sync: bool = True):
+    def _membership_ids(self, username: str, subreddit_name: str) -> tuple[int, int]:
         user_id = self.get_user_id(username)
         sub_id = self.get_subreddit_id(subreddit_name)
         if not user_id or not sub_id:
             raise ValueError("User or Subreddit not found")
+        return user_id, sub_id
 
-        queries = [
-            (
-                "INSERT INTO subreddit_members (user_id, subreddit_id, created_at) VALUES (?, ?, ?)",
+    def create_subreddit(self, name: str, description: str = "") -> int | bool:
+        """Create a subreddit and return its id; False when the name already exists."""
+        name = name.removeprefix("r/").strip()
+        if not name:
+            raise ValueError("A subreddit needs a name")
+
+        def work(conn: sqlite3.Connection) -> int | bool:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO subreddits (name, description, created_at) VALUES (?, ?, ?)",
+                (name, description, time.time()),
+            )
+            return int(cursor.lastrowid or 0) if cursor.rowcount else False
+
+        return self._run_write(work)
+
+    def join_subreddit(self, username: str, subreddit_name: str) -> bool:
+        """Join a subreddit; False when already a member."""
+        user_id, sub_id = self._membership_ids(username, subreddit_name)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute(
+                "INSERT OR IGNORE INTO subreddit_members (user_id, subreddit_id, created_at) "
+                "VALUES (?, ?, ?)",
                 (user_id, sub_id, time.time()),
-            ),
-            ("UPDATE subreddits SET members_count = members_count + 1 WHERE id = ?", (sub_id,)),
-        ]
-        try:
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
-            return False  # Already joined
+            ).rowcount:
+                return False
+            conn.execute(
+                "UPDATE subreddits SET members_count = members_count + 1 WHERE id = ?", (sub_id,)
+            )
+            return True
 
-    def leave_subreddit(self, username: str, subreddit_name: str, sync: bool = True):
-        user_id = self.get_user_id(username)
-        sub_id = self.get_subreddit_id(subreddit_name)
-        if not user_id or not sub_id:
-            raise ValueError("User or Subreddit not found")
+        return bool(self._run_write(work))
 
-        # Only decrement when the membership actually exists, and clamp at zero, so
-        # leaving a subreddit the user never joined cannot corrupt members_count.
-        # Mirrors the duplicate-join guard in join_subreddit.
-        with self.get_connection() as conn:
-            existing = conn.execute(
-                "SELECT 1 FROM subreddit_members WHERE user_id = ? AND subreddit_id = ?",
-                (user_id, sub_id),
-            ).fetchone()
-        if not existing:
-            return False
+    def leave_subreddit(self, username: str, subreddit_name: str) -> bool:
+        """Leave a subreddit; False when not a member."""
+        user_id, sub_id = self._membership_ids(username, subreddit_name)
 
-        queries = [
-            (
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute(
                 "DELETE FROM subreddit_members WHERE user_id = ? AND subreddit_id = ?",
                 (user_id, sub_id),
-            ),
-            (
+            ).rowcount:
+                return False
+            conn.execute(
                 "UPDATE subreddits SET members_count = MAX(0, members_count - 1) WHERE id = ?",
                 (sub_id,),
-            ),
-        ]
-        return self._execute_write(queries, sync=sync)
+            )
+            return True
 
-    def block(self, username: str, target_username: str, sync: bool = True):
+        return bool(self._run_write(work))
+
+    def block(self, username: str, target_username: str) -> bool:
+        """Block a user; False for self or an existing block."""
         blocker_id = self.get_user_id(username)
         blocked_id = self.get_user_id(target_username)
         if not blocker_id or not blocked_id:
             raise ValueError("User not found")
-
-        queries = [
-            (
-                "INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
-                (blocker_id, blocked_id, time.time()),
-            )
-        ]
-        try:
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
+        if blocker_id == blocked_id:
             return False
+        return bool(
+            self._run_write(
+                lambda conn: (
+                    conn.execute(
+                        "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) "
+                        "VALUES (?, ?, ?)",
+                        (blocker_id, blocked_id, time.time()),
+                    ).rowcount
+                )
+            )
+        )
 
     # --- Write Actions: Content & Votes ---
 
     def create_post(
         self, username: str, subreddit_name: str, title: str, content: str = "", sync: bool = True
     ) -> Any:
-        user_id = self.get_user_id(username)
-        subreddit_name = subreddit_name.removeprefix("r/")
-        sub_id = self.get_subreddit_id(subreddit_name)
-        if not user_id or not sub_id:
-            raise ValueError("User or Subreddit not found")
+        user_id, sub_id = self._membership_ids(username, subreddit_name)
+        if not str(title or "").strip():
+            raise ValueError("A post needs a title")
 
         queries = [
             (
@@ -320,145 +315,120 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         user_id = self.get_user_id(username)
         if not user_id:
             raise ValueError(f"User {username} not found")
+        if not str(content or "").strip():
+            raise ValueError("A comment needs some text")
 
-        with self.get_connection() as conn:
+        def work(conn: sqlite3.Connection) -> int:
             post = conn.execute("SELECT user_id FROM posts WHERE id = ?", (post_id,)).fetchone()
             if not post:
                 raise ValueError("Post not found")
             target_user_id = post["user_id"]
-
-            if parent_id:
+            if parent_id is not None:
                 parent = conn.execute(
-                    "SELECT user_id FROM comments WHERE id = ?", (parent_id,)
+                    "SELECT user_id FROM comments WHERE id = ? AND post_id = ?",
+                    (parent_id, post_id),
                 ).fetchone()
                 if not parent:
-                    raise ValueError("Parent comment not found")
+                    raise ValueError(f"Comment {parent_id} not found on post {post_id}")
                 target_user_id = parent["user_id"]
-
-        queries = [
-            (
-                "INSERT INTO comments (post_id, parent_id, user_id, content, created_at) VALUES (?, ?, ?, ?, ?)",
+            comment_id = conn.execute(
+                "INSERT INTO comments (post_id, parent_id, user_id, content, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (post_id, parent_id, user_id, content, time.time()),
-            ),
-            ("UPDATE posts SET comment_count = comment_count + 1 WHERE id = ?", (post_id,)),
-        ]
-
-        # Activity/Notification for reply
-        if target_user_id != user_id:
-            queries.append(
-                (
-                    "INSERT INTO activities (target_user_id, source_user_id, action_type, target_type, reference_id, created_at) VALUES (?, ?, 'reply', ?, ?, ?)",
+            ).lastrowid
+            conn.execute(
+                "UPDATE posts SET comment_count = comment_count + 1 WHERE id = ?", (post_id,)
+            )
+            if target_user_id != user_id:
+                conn.execute(
+                    "INSERT INTO activities (target_user_id, source_user_id, action_type, "
+                    "target_type, reference_id, created_at) VALUES (?, ?, 'reply', ?, ?, ?)",
                     (
                         target_user_id,
                         user_id,
-                        "comment" if parent_id else "post",
-                        parent_id or post_id,
+                        "comment" if parent_id is not None else "post",
+                        parent_id if parent_id is not None else post_id,
                         time.time(),
                     ),
                 )
-            )
+            return int(comment_id or 0)
 
-        return self._execute_write(queries, sync=sync)
+        return self._run_write(work, sync=sync)
 
     def vote(
-        self, username: str, target_id: int, target_type: str, vote_value: int, sync: bool = True
-    ):
-        """Vote value is 1 for upvote, -1 for downvote, 0 to revoke vote."""
+        self,
+        username: str,
+        target_id: int,
+        target_type: str,
+        vote_value: int,
+        *,
+        only_if: int | None = None,
+    ) -> bool:
+        """Set a vote: 1 upvote, -1 downvote, 0 revoke; False when nothing changes.
+
+        ``only_if`` applies the change only when the user's current vote equals it
+        (e.g. revoke an upvote but not a downvote). Voting on your own content is
+        recorded but earns no karma.
+        """
         if target_type not in ("post", "comment"):
             raise ValueError("target_type must be post or comment")
         if vote_value not in (-1, 0, 1):
             raise ValueError("vote_value must be -1, 0, or 1")
-
         user_id = self.get_user_id(username)
         if not user_id:
             raise ValueError("User not found")
+        table = f"{target_type}s"  # one of two fixed table names, never agent text
 
-        table = f"{target_type}s"
-
-        with self.get_connection() as conn:
+        def work(conn: sqlite3.Connection) -> bool:
             target = conn.execute(
                 f"SELECT user_id FROM {table} WHERE id = ?", (target_id,)
             ).fetchone()
             if not target:
                 raise ValueError(f"{target_type.capitalize()} not found")
-            owner_id = target["user_id"]
-
-            # Get existing vote
             existing = conn.execute(
                 "SELECT vote_value FROM votes WHERE user_id = ? AND target_id = ? AND target_type = ?",
                 (user_id, target_id, target_type),
             ).fetchone()
-            existing_val = existing["vote_value"] if existing else 0
-
-        if existing_val == vote_value:
-            return False  # Nothing to do — no state change (mirrors like/mute no-ops)
-
-        queries: list[tuple[str, tuple[Any, ...]]] = []
-        # Update or delete vote record
-        if vote_value == 0:
-            queries.append(
-                (
-                    "DELETE FROM votes WHERE user_id = ? AND target_id = ? AND target_type = ?",
-                    (user_id, target_id, target_type),
-                )
+            current = existing["vote_value"] if existing else 0
+            if current == vote_value or (only_if is not None and current != only_if):
+                return False
+            conn.execute(
+                "DELETE FROM votes WHERE user_id = ? AND target_id = ? AND target_type = ?",
+                (user_id, target_id, target_type),
             )
-        elif existing_val == 0:
-            queries.append(
-                (
-                    "INSERT INTO votes (user_id, target_id, target_type, vote_value, created_at) VALUES (?, ?, ?, ?, ?)",
+            if vote_value:
+                conn.execute(
+                    "INSERT INTO votes (user_id, target_id, target_type, vote_value, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (user_id, target_id, target_type, vote_value, time.time()),
                 )
+            up_delta = (vote_value == 1) - (current == 1)
+            down_delta = (vote_value == -1) - (current == -1)
+            conn.execute(
+                f"UPDATE {table} SET upvotes = upvotes + (?), downvotes = downvotes + (?) "
+                "WHERE id = ?",
+                (up_delta, down_delta, target_id),
             )
-        else:
-            queries.append(
-                (
-                    "UPDATE votes SET vote_value = ? WHERE user_id = ? AND target_id = ? AND target_type = ?",
-                    (vote_value, user_id, target_id, target_type),
+            if target["user_id"] != user_id:
+                conn.execute(
+                    "UPDATE users SET karma = karma + (?) WHERE id = ?",
+                    (up_delta - down_delta, target["user_id"]),
                 )
-            )
+            return True
 
-        # Calculate deltas for counts
-        # e.g. existing was 1, new is -1. old upvote -1, new downvote +1
-        up_delta = 0
-        down_delta = 0
-
-        if existing_val == 1:
-            up_delta -= 1
-        elif existing_val == -1:
-            down_delta -= 1
-
-        if vote_value == 1:
-            up_delta += 1
-        elif vote_value == -1:
-            down_delta += 1
-
-        # Apply deltas to target table
-        if up_delta != 0 or down_delta != 0:
-            queries.append(
-                (
-                    f"UPDATE {table} SET upvotes = upvotes + (?), downvotes = downvotes + (?) WHERE id = ?",
-                    (up_delta, down_delta, target_id),
-                )
-            )
-
-        # Apply karma delta to user (karma = simple sum of up_delta - down_delta)
-        karma_delta = up_delta - down_delta
-        if karma_delta != 0:
-            queries.append(
-                ("UPDATE users SET karma = karma + (?) WHERE id = ?", (karma_delta, owner_id))
-            )
-
-        # Submit to queue
-        return self._execute_write(queries, sync=sync)
+        return bool(self._run_write(work))
 
     # --- Read / Feed Methods ---
 
     def search_subreddits(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        # Escape LIKE wildcards so an agent's '%' or '_' matches literally.
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self.get_connection() as conn:
-            search_term = f"%{query}%"
+            search_term = f"%{escaped}%"
             rows = conn.execute(
-                "SELECT * FROM subreddits WHERE name LIKE ? OR description LIKE ? LIMIT ?",
-                (search_term, search_term, limit),
+                "SELECT * FROM subreddits WHERE name LIKE ? ESCAPE '\\' "
+                "OR description LIKE ? ESCAPE '\\' LIMIT ?",
+                (search_term, search_term, self._limit(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -492,6 +462,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         cursor: int | None = None,
     ) -> dict[str, Any]:
         """Generic feed router. Supported types: 'home', 'popular'"""
+        limit = self._limit(limit)
         if feed_type == "home":
             assert username is not None, "username required for home feed"
             return self._feed_home(username, limit, cursor)
@@ -524,13 +495,11 @@ class RedditLikePlatform(SqliteSocialEngineBase):
     def get_subreddit_feed(
         self, subreddit_name: str, limit: int = 25, cursor: int | None = None
     ) -> dict[str, Any]:
-        subreddit_name = subreddit_name.removeprefix("r/")
         sub_id = self.get_subreddit_id(subreddit_name)
         if not sub_id:
             raise ValueError("Subreddit not found")
 
-        # Sort by hot approximation (upvotes * simple time decay, or just recent + score for now)
-        # We will just do recent for simplicity and speed.
+        # Newest first (id order), paged by id.
         query = """
             SELECT p.*, u.username, s.name as subreddit_name
             FROM posts p
@@ -541,22 +510,30 @@ class RedditLikePlatform(SqliteSocialEngineBase):
             ORDER BY p.id DESC
             LIMIT ?
         """
-        return self._paged_feed(query, (sub_id, cursor, cursor, limit))
+        return self._paged_feed(query, (sub_id, cursor, cursor, self._limit(limit)))
 
     def _feed_popular(self, limit: int = 25, cursor: int | None = None) -> dict[str, Any]:
-        # Score-based sorting (Upvotes - Downvotes). Pagination with score is harder than ID, so we'll
-        # approximate "Trending" by grabbing high score posts from recent IDs.
-        query = """
-            SELECT p.*, u.username, s.name as subreddit_name
-            FROM posts p
-            JOIN users u ON p.user_id = u.id
-            JOIN subreddits s ON p.subreddit_id = s.id
-            WHERE (? IS NULL OR p.id < ?)
-            AND (p.upvotes - p.downvotes) > 0
-            ORDER BY (p.upvotes - p.downvotes) DESC, p.id DESC
-            LIMIT ?
+        """Positive-score posts, highest score first.
+
+        Score order does not follow id order, so this feed pages by OFFSET:
+        ``cursor`` is the number of posts already returned.
         """
-        return self._paged_feed(query, (cursor, cursor, limit))
+        offset = int(cursor or 0)
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*, u.username, s.name as subreddit_name
+                FROM posts p
+                JOIN users u ON p.user_id = u.id
+                JOIN subreddits s ON p.subreddit_id = s.id
+                WHERE (p.upvotes - p.downvotes) > 0
+                ORDER BY (p.upvotes - p.downvotes) DESC, p.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+        posts = self._parse_posts(rows)
+        return {"posts": posts, "next_cursor": offset + len(posts) if posts else None}
 
     def get_user_feed(
         self, username: str, limit: int = 25, cursor: int | None = None
@@ -574,7 +551,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
             ORDER BY p.id DESC
             LIMIT ?
         """
-        return self._paged_feed(query, (user_id, cursor, cursor, limit))
+        return self._paged_feed(query, (user_id, cursor, cursor, self._limit(limit)))
 
     def get_post_comments(
         self, post_id: int, limit: int = 100, as_tree: bool = True
@@ -591,7 +568,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
             LIMIT ?
         """
         with self.get_connection() as conn:
-            rows = conn.execute(query, (post_id, limit)).fetchall()
+            rows = conn.execute(query, (post_id, self._limit(limit, maximum=500))).fetchall()
 
             flat_comments = {}
             top_level = []
@@ -663,62 +640,21 @@ class RedditLikePlatform(SqliteSocialEngineBase):
     # Extended social methods (mirrored from Twitter)
     # ================================================================ #
 
-    def _current_post_vote(self, user_id: int, post_id: int) -> int:
-        """Return the user's current vote on a post (1, -1, or 0 if none)."""
-        with self.get_connection() as conn:
-            row = conn.execute(
-                "SELECT vote_value FROM votes "
-                "WHERE user_id = ? AND target_id = ? AND target_type = 'post'",
-                (user_id, post_id),
-            ).fetchone()
-        return int(row["vote_value"]) if row else 0
+    # These route through the canonical ``vote()`` (votes table), so a downvote
+    # shares one source of truth with the ``downvote`` action and cannot
+    # double-count ``posts.downvotes``. False means nothing changed.
 
     def dislike_post(self, username: str, post_id: int) -> bool:
-        """Downvote a post.
-
-        Routed through the canonical ``vote()`` (votes table) so a downvote shares
-        one source of truth with the ``downvote`` action and cannot double-count
-        ``posts.downvotes``. Returns False if the user has already downvoted.
-        """
-        user_id = self.get_user_id(username)
-        if not user_id:
-            return False
-        if self._current_post_vote(user_id, post_id) == -1:
-            return False
-        try:
-            self.vote(username, post_id, "post", -1)
-            return True
-        except ValueError as e:
-            logger.error(f"Error downvoting post {post_id}: {e}")
-            return False
+        """Downvote a post."""
+        return self.vote(username, post_id, "post", -1)
 
     def unlike_post(self, username: str, post_id: int) -> bool:
-        """Remove an upvote from a post (revokes the user's upvote in ``votes``)."""
-        user_id = self.get_user_id(username)
-        if not user_id:
-            return False
-        if self._current_post_vote(user_id, post_id) != 1:
-            return False
-        try:
-            self.vote(username, post_id, "post", 0)
-            return True
-        except ValueError as e:
-            logger.error(f"Error removing upvote for post {post_id}: {e}")
-            return False
+        """Remove the user's upvote from a post."""
+        return self.vote(username, post_id, "post", 0, only_if=1)
 
     def undo_dislike_post(self, username: str, post_id: int) -> bool:
-        """Remove a downvote from a post (revokes the user's downvote in ``votes``)."""
-        user_id = self.get_user_id(username)
-        if not user_id:
-            return False
-        if self._current_post_vote(user_id, post_id) != -1:
-            return False
-        try:
-            self.vote(username, post_id, "post", 0)
-            return True
-        except ValueError as e:
-            logger.error(f"Error removing downvote for post {post_id}: {e}")
-            return False
+        """Remove the user's downvote from a post."""
+        return self.vote(username, post_id, "post", 0, only_if=-1)
 
     # ================================================================ #
     # Recommendation system
@@ -770,18 +706,17 @@ class RedditLikePlatform(SqliteSocialEngineBase):
             f"Initialized recsys type '{recsys_type}'. Active types: {list(self._recsys_types.keys())}"
         )
 
-    def reddit_hot_score(self, upvotes: int, downvotes: int, created_at: float) -> float:
-        """Reddit hot-score algorithm."""
-        import math
+    @staticmethod
+    def reddit_hot_score(upvotes: int, downvotes: int, created_at: float) -> float:
+        """Reddit hot score: log-scaled net votes plus a recency bonus.
 
+        Newer posts score higher (``created_at / 45000`` grows with time), and the
+        score depends only on the post, not on when it is computed.
+        """
         score = upvotes - downvotes
-        now = time.time()
-        age_seconds = now - created_at
-
         order = math.log10(max(abs(score), 1))
         sign = 1 if score > 0 else -1 if score < 0 else 0
-
-        return sign * order + (age_seconds / 45000)
+        return sign * order + created_at / 45000
 
     def update_recommendations(
         self, active_user_ids: list[int] | None = None, max_posts: int = 10
@@ -809,21 +744,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
             return 0
 
         with self.get_connection() as conn:
-            # Get users
-            user_rows: list[Any] = []
-            if active_user_ids:
-                for chunk in self._iter_in_chunks(active_user_ids):
-                    placeholders = ",".join("?" * len(chunk))
-                    user_rows.extend(
-                        conn.execute(
-                            f"SELECT id, username, bio FROM users WHERE id IN ({placeholders})",
-                            chunk,
-                        ).fetchall()
-                    )
-            else:
-                user_rows = conn.execute("SELECT id, username, bio FROM users").fetchall()
-
-            users = [{"id": r[0], "username": r[1], "bio": r[2] or ""} for r in user_rows]
+            users = self._recsys_users(conn, active_user_ids)
 
             # Get recent posts
             cursor = conn.execute(
@@ -845,68 +766,39 @@ class RedditLikePlatform(SqliteSocialEngineBase):
                 logger.debug("No users or posts found; skipping recommendations update")
                 return 0
 
-            # Replace only the scoped users' rows (every live recsys type is
-            # recomputed for them below); a full update clears the table.
-            if active_user_ids:
-                for chunk in self._iter_in_chunks(active_user_ids):
-                    delete_placeholders = ",".join("?" * len(chunk))
-                    conn.execute(
-                        f"DELETE FROM recommendations WHERE user_id IN ({delete_placeholders})",
-                        chunk,
-                    )
-            else:
-                conn.execute("DELETE FROM recommendations")
-            rows_written = 0
-
-            # Generate recommendations for each algorithm type
-            for recsys_type, state in self._recsys_types.items():
-                logger.debug(f"Computing {recsys_type} recommendations for {len(users)} users")
-
-                if recsys_type == "reddit":
-                    rec_matrix = self._rec_reddit(users, posts, max_posts)
-                elif recsys_type == "twhin":
-                    # Pass the model state for this algorithm type
-                    rec_matrix = self._rec_embedding(users, posts, max_posts, state)
-                else:
-                    logger.warning(f"Unknown recsys_type '{recsys_type}'; skipping")
-                    continue
-
-                # Store recommendations with algorithm type (one executemany,
-                # not N*max_posts single-row round-trips)
-                cursor = conn.executemany(
-                    "INSERT OR IGNORE INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-                    [
-                        (user_id, post_id, recsys_type)
-                        for user_id, post_ids in rec_matrix.items()
-                        for post_id in post_ids
-                    ],
-                )
-                rows_written += max(int(cursor.rowcount or 0), 0)
-
-                logger.info(f"Updated {recsys_type} recommendations for {len(rec_matrix)} users")
-
-            conn.commit()
-            logger.info(
-                f"Recommendations update complete for {len(self._recsys_types)} algorithm types"
+        # Compute every type first, then swap the rows in one short write: a failed
+        # computation propagates and leaves the previous recommendations in place.
+        rec_matrices = {
+            recsys_type: (
+                self._rec_reddit(users, posts, max_posts)
+                if recsys_type == "reddit"
+                else self._rec_embedding(users, posts, max_posts, state)
             )
-            return rows_written
+            for recsys_type, state in self._recsys_types.items()
+        }
+        return self._store_recommendations(rec_matrices, active_user_ids)
 
     def _rec_reddit(self, users: list, posts: list, max_posts: int) -> dict:
-        """Reddit hot-score recommendations."""
+        """Reddit hot-score recommendations.
+
+        The hot score does not depend on the viewer, so posts are ranked once and
+        each user takes the top ``max_posts`` that are not their own.
+        """
+        ranked = sorted(
+            posts,
+            key=lambda p: self.reddit_hot_score(p["upvotes"], p["downvotes"], p["created_at"]),
+            reverse=True,
+        )
         rec_matrix = {}
         for user in users:
-            user_id = user["id"]
-            scored = []
-            for post in posts:
-                if post["user_id"] != user_id:
-                    score = self.reddit_hot_score(
-                        post["upvotes"], post["downvotes"], post["created_at"]
-                    )
-                    scored.append((post["id"], score))
-
-            scored.sort(key=lambda x: x[1], reverse=True)
-            rec_matrix[user_id] = [p[0] for p in scored[:max_posts]]
-
+            own = user["id"]
+            picks: list[int] = []
+            for post in ranked:
+                if len(picks) == max_posts:
+                    break
+                if post["user_id"] != own:
+                    picks.append(post["id"])
+            rec_matrix[own] = picks
         return rec_matrix
 
     def _rec_embedding(
@@ -929,70 +821,58 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         model = recsys_state["model"]
         embeddings_cache = recsys_state.get("embeddings_cache", {})
 
-        try:
-            import torch
+        import torch
 
-            rec_matrix = {}
+        rec_matrix = {}
 
-            # Posts are append-only, so batch-encode only ids not already in the
-            # persistent embeddings_cache and reassemble in post order, avoiding
-            # re-encoding the same posts each recsys update (mirrors the Twitter backend).
-            post_ids = [int(p["id"]) for p in posts]
-            missing = [
-                (i, p["content"])
-                for i, (pid, p) in enumerate(zip(post_ids, posts, strict=False))
-                if ("post_emb", pid) not in embeddings_cache
+        # Posts are append-only, so batch-encode only ids not already in the
+        # persistent embeddings_cache and reassemble in post order, avoiding
+        # re-encoding the same posts each recsys update (mirrors the Twitter backend).
+        post_ids = [int(p["id"]) for p in posts]
+        missing = [
+            (i, p["content"])
+            for i, (pid, p) in enumerate(zip(post_ids, posts, strict=False))
+            if ("post_emb", pid) not in embeddings_cache
+        ]
+        if missing:
+            new_embeddings = model.encode(
+                [text for _, text in missing], batch_size=32, convert_to_tensor=True
+            )
+            for row, (idx, _) in enumerate(missing):
+                embeddings_cache[("post_emb", post_ids[idx])] = new_embeddings[row]
+        post_embeddings = torch.stack([embeddings_cache[("post_emb", pid)] for pid in post_ids])
+
+        for user in users:
+            user_id = user["id"]
+            bio = user["bio"] or "no bio"
+
+            # Keyed on the bio too, so an update_profile re-embeds the user.
+            cache_key = ("user", user_id, bio)
+            if cache_key not in embeddings_cache:
+                stale_keys = [k for k in embeddings_cache if k[:2] == ("user", user_id)]
+                for key in stale_keys:
+                    del embeddings_cache[key]
+                embeddings_cache[cache_key] = model.encode(bio, convert_to_tensor=True)
+            user_emb = embeddings_cache[cache_key]
+
+            sims = torch.nn.functional.cosine_similarity(user_emb.unsqueeze(0), post_embeddings)
+            scored = [
+                (post["id"], float(sims[i]))
+                for i, post in enumerate(posts)
+                if post["user_id"] != user_id
             ]
-            if missing:
-                new_embeddings = model.encode(
-                    [text for _, text in missing], batch_size=32, convert_to_tensor=True
-                )
-                for row, (idx, _) in enumerate(missing):
-                    embeddings_cache[("post_emb", post_ids[idx])] = new_embeddings[row]
-            post_embeddings = torch.stack([embeddings_cache[("post_emb", pid)] for pid in post_ids])
+            scored.sort(key=lambda x: x[1], reverse=True)
+            rec_matrix[user_id] = [p[0] for p in scored[:max_posts]]
 
-            # For each user
-            for user in users:
-                user_id = user["id"]
-                bio = user["bio"] or "no bio"
-
-                # Get or compute user embedding
-                cache_key = ("user", user_id)
-                if cache_key not in embeddings_cache:
-                    user_emb = model.encode(bio, convert_to_tensor=True)
-                    embeddings_cache[cache_key] = user_emb
-                else:
-                    user_emb = embeddings_cache[cache_key]
-
-                # Compute similarities
-                sims = torch.nn.functional.cosine_similarity(user_emb.unsqueeze(0), post_embeddings)
-
-                # Score posts
-                scored = []
-                for i, post in enumerate(posts):
-                    if post["user_id"] != user_id:
-                        scored.append((post["id"], float(sims[i])))
-
-                scored.sort(key=lambda x: x[1], reverse=True)
-                rec_matrix[user_id] = [p[0] for p in scored[:max_posts]]
-
-            # Evict post embeddings outside the current candidate window — the
-            # cache otherwise accumulates a tensor for every post ever seen,
-            # an unbounded leak over a long run. User keys are stable per user
-            # (bounded), so they are retained.
-            live_post_ids = set(post_ids)
-            stale = [
-                key
-                for key in embeddings_cache
-                if isinstance(key, tuple)
-                and len(key) == 2
-                and key[0] == "post_emb"
-                and key[1] not in live_post_ids
-            ]
-            for key in stale:
-                del embeddings_cache[key]
-
-            return rec_matrix
-        except Exception as e:
-            logger.error(f"Error in embedding recsys: {e}", exc_info=True)
-            return {}
+        # Evict post embeddings outside the current candidate window — the
+        # cache otherwise accumulates a tensor for every post ever seen,
+        # an unbounded leak over a long run.
+        live_post_ids = set(post_ids)
+        stale = [
+            key
+            for key in embeddings_cache
+            if len(key) == 2 and key[0] == "post_emb" and key[1] not in live_post_ids
+        ]
+        for key in stale:
+            del embeddings_cache[key]
+        return rec_matrix

@@ -6,6 +6,8 @@ from dotenv import find_dotenv, load_dotenv
 
 from silisocs.environments.backends.mastodon.logging_config import logger
 
+_EXPECTED_VARS = ("API_BASE_URL", "EMAIL_PREFIX", "MASTODON_CLIENT_ID", "MASTODON_CLIENT_SECRET")
+
 
 def load_env() -> bool:
     """Load environment variables from .env file."""
@@ -13,74 +15,29 @@ def load_env() -> bool:
 
 
 def get_env_variable(var_name: str) -> str:
-    """
-    Get the value of an environment variable.
-
-    Args:
-        var_name (str): The name of the environment variable to retrieve.
-
-    Returns
-    -------
-        str: The value of the environment variable.
-
-    Raises
-    ------
-        ValueError: If the environment variable is not set.
-    """
+    """Return an environment variable's value, raising ``ValueError`` when it is unset."""
     value = os.getenv(var_name)
     if value is None:
-        logger.error(f"Environment variable {var_name} is not set.")
         raise ValueError(f"Environment variable {var_name} is not set.")
     return value
 
 
-def mask_password(value: str) -> str:
-    """Mask the password with asterisks, showing only the first and last character."""
-    if len(value) <= 2:
-        return "*" * len(value)
-    return value[0] + "*" * (len(value) - 2) + value[-1]
-
-
 def check_env() -> None:
-    """Check the environment variables and print their values."""
-    # Attempt to load the .env file
+    """Report which expected environment variables are set (never their values)."""
     if load_env():
-        logger.info("Successfully loaded .env file from:" + find_dotenv())
+        logger.info("Loaded .env file from: %s", find_dotenv())
     else:
-        logger.warning("Warning: .env file not found or empty.")
-
-    # List of expected environment variables
-    expected_vars = [
-        "API_BASE_URL",
-        "EMAIL_PREFIX",
-        "MASTODON_CLIENT_ID",
-        "MASTODON_CLIENT_SECRET",
-    ]
-
-    # Check and print each environment variable
-    for var in expected_vars:
-        value = os.getenv(var)
-        if value:
-            if var.endswith(("_SECRET", "_ID")):
-                logger.info(f"{var}: {mask_password(value)}")
-            else:
-                logger.info(f"{var}: {value}")
+        logger.warning(".env file not found or empty.")
+    password_vars = sorted(var for var in os.environ if var.endswith("_PASSWORD"))
+    for var in (*_EXPECTED_VARS, *password_vars):
+        if os.getenv(var):
+            logger.info("%s: set", var)
         else:
-            logger.warning(f"{var}: Not set")
-
-    # Check for user passwords
-    user_passwords = [var for var in os.environ if var.endswith("_PASSWORD")]
-    for var in user_passwords:
-        value = os.getenv(var)
-        if value:
-            masked_value = mask_password(value)
-            logger.info(f"{var}: {masked_value}")
-        else:
-            logger.warning(f"{var}: Not set")
+            logger.warning("%s: not set", var)
 
 
 if __name__ == "__main__":
     check_env()
 else:
-    # Load environment variables when this module is imported
+    # Load environment variables once, when the ops are first imported.
     load_env()

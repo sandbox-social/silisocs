@@ -57,7 +57,7 @@ class AppInitializeGameMasterInitializer(GameMasterInitializer):
 
 
 class SocialMediaGameMasterInitializer(GameMasterInitializer):
-    """Initialize social-media users, graph/subreddit state, and action metadata."""
+    """Initialize social-media users and graph/subreddit state."""
 
     requires_social_backend = True
 
@@ -77,11 +77,6 @@ class SocialMediaGameMasterInitializer(GameMasterInitializer):
                 f"Social GM initializer requires SocialBackendApp, got "
                 f"{backend.__class__.__name__}."
             )
-        _bind_agent_action_metadata(
-            agents=agents,
-            backend=backend,
-            action_output_mode="",
-        )
         setup = getattr(backend, "setup_social_state", None)
         if not callable(setup):
             raise TypeError(
@@ -211,27 +206,3 @@ def _backend_for_context(gm_context: Any) -> Any:
     if backend is None:
         raise TypeError(f"Game master context {gm_context!r} has no backend.")
     return backend
-
-
-def _bind_agent_action_metadata(
-    *,
-    agents: Sequence[Agent],
-    backend: Any,
-    action_output_mode: str,
-) -> None:
-    catalog = backend.action_catalog() if callable(getattr(backend, "action_catalog", None)) else []
-    allowed_action_types = sorted(
-        {
-            str(item.get("selectable_name", "")).strip().upper()
-            for item in catalog
-            if str(item.get("selectable_name", "")).strip()
-        }
-    )
-    for agent in agents:
-        setter = getattr(agent, "set_allowed_action_types", None)
-        existing = getattr(agent, "_allowed_action_types", None)
-        if callable(setter) and not existing:
-            setter(allowed_action_types)
-        mode_setter = getattr(agent, "set_action_output_mode", None)
-        if callable(mode_setter) and action_output_mode:
-            mode_setter(action_output_mode)

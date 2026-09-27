@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
 import queue
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, ClassVar
 
 logger = logging.getLogger("SqliteSocialEngine")
@@ -50,8 +52,14 @@ class SqliteSocialEngineBase:
 
     default_db_path: ClassVar[str] = "social.db"
 
-    def __init__(self, db_path: str | None = None, use_queue: bool = True):
+    def __init__(self, db_path: str | None = None, use_queue: bool = True, read_only: bool = False):
+        """Open (and, unless ``read_only``, create) the platform database.
+
+        ``read_only`` opens an existing database without creating or migrating
+        anything — the platform viewers use it so viewing a run never writes to it.
+        """
         self.db_path = db_path or self.default_db_path
+        self.read_only = read_only
         self._local = threading.local()
         # username -> id memo. Users are never renamed or deleted during a run,
         # so entries stay valid until the whole DB is replaced. Shipped apps
@@ -68,10 +76,15 @@ class SqliteSocialEngineBase:
         # thousands of fds over a long run.
         self._connections: dict[sqlite3.Connection, threading.Thread] = {}
         self._connections_lock = threading.Lock()
-        # Schema is created synchronously (DDL only) before the writer thread
-        # starts: a concurrent writer connection would contend with _init_db's
-        # `PRAGMA journal_mode=WAL` and risk a "database is locked" error.
-        self._init_db()
+        if read_only:
+            if not os.path.isfile(self.db_path):
+                raise FileNotFoundError(f"Platform database not found: {self.db_path}")
+            use_queue = False
+        else:
+            # Schema is created synchronously (DDL only) before the writer thread
+            # starts: a concurrent writer connection would contend with _init_db's
+            # `PRAGMA journal_mode=WAL` and risk a "database is locked" error.
+            self._init_db()
         self.use_queue = use_queue
 
         if self.use_queue:
@@ -82,15 +95,19 @@ class SqliteSocialEngineBase:
 
     def _init_db(self) -> None:
         """Create the full schema: PRAGMAs, platform tables, shared tables, recsys."""
-        with sqlite3.connect(self.db_path, timeout=5.0) as conn:
-            # Enable WAL mode for high concurrency
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-            self._init_platform_schema(conn)
-            self._init_shared_schema(conn)
-            self._init_recommendation_schema(conn)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        try:
+            with conn:
+                # Enable WAL mode for high concurrency
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA busy_timeout=5000;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                self._init_platform_schema(conn)
+                self._init_shared_schema(conn)
+                self._init_recommendation_schema(conn)
+        finally:
+            conn.close()
 
     def _init_platform_schema(self, conn: sqlite3.Connection) -> None:
         """Create the platform's own tables (users, posts, ...). Per subclass."""
@@ -166,6 +183,15 @@ class SqliteSocialEngineBase:
             yield ids[start : start + size]
 
     @staticmethod
+    def _limit(limit: Any, maximum: int = 100) -> int:
+        """Clamp an agent-supplied row limit to ``1..maximum``.
+
+        SQLite reads ``LIMIT -1`` (or NULL) as "no limit", so an unclamped value
+        could dump a whole table into an agent prompt.
+        """
+        return max(1, min(int(limit), maximum))
+
+    @staticmethod
     def _write_result(cursor: sqlite3.Cursor, sql: str) -> Any:
         """Choose the result for a main write statement.
 
@@ -186,9 +212,17 @@ class SqliteSocialEngineBase:
         if conn is None:
             # check_same_thread=False so shutdown() can close the connection from
             # whichever thread runs it, even though it is reused thread-locally.
-            conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+            if self.read_only:
+                conn = sqlite3.connect(
+                    f"{Path(self.db_path).resolve().as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=5.0,
+                    check_same_thread=False,
+                )
+            else:
+                conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL;")
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             self._local.conn = conn
@@ -197,8 +231,9 @@ class SqliteSocialEngineBase:
                 self._connections[conn] = threading.current_thread()
         try:
             yield conn
-        except Exception:
-            # On error, discard the connection so next call gets a fresh one.
+        except sqlite3.Error:
+            # On a database error, discard the connection so next call gets a fresh one.
+            # Ordinary rejections (ValueError) raised inside the block keep it.
             try:
                 conn.close()
             except Exception:
@@ -230,6 +265,7 @@ class SqliteSocialEngineBase:
         # does NOT close the connection, so the writer connection is owned explicitly
         # and closed in the finally below when the loop stops.
         conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
@@ -261,18 +297,11 @@ class SqliteSocialEngineBase:
                 results = []
                 try:
                     conn.execute("BEGIN TRANSACTION")
-                    for idx, item_data in enumerate(batch):
-                        queries, future = item_data
+                    for idx, (work, future) in enumerate(batch):
                         savepoint = f"item_{idx}"
                         try:
                             conn.execute(f"SAVEPOINT {savepoint}")
-                            # Main query
-                            main_sql, main_params = queries[0]
-                            cursor = conn.execute(main_sql, main_params)
-                            res = self._write_result(cursor, main_sql)
-                            # Subsidiary queries (updates)
-                            for sql, params in queries[1:]:
-                                conn.execute(sql, params)
+                            res = work(conn)
                             conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                             results.append((future, res, None))
                         except Exception as e:
@@ -301,26 +330,42 @@ class SqliteSocialEngineBase:
             conn.close()
 
     def _execute_write(self, queries: list[tuple[str, tuple[Any, ...]]], sync: bool = True) -> Any:
-        """Helper to either enqueue a write or execute it directly."""
+        """Run a list of ``(sql, params)`` statements as one write transaction.
+
+        Returns the first statement's new row id (INSERT) or row count (otherwise).
+        """
+
+        def work(conn: sqlite3.Connection) -> Any:
+            main_sql, main_params = queries[0]
+            res = self._write_result(conn.execute(main_sql, main_params), main_sql)
+            for sql, params in queries[1:]:
+                conn.execute(sql, params)
+            return res
+
+        return self._run_write(work, sync=sync)
+
+    def _run_write(self, work: Callable[[sqlite3.Connection], Any], sync: bool = True) -> Any:
+        """Run ``work(conn)`` atomically on the single write path; return its result.
+
+        Every write goes through here: queued to the writer thread when
+        ``use_queue`` (one SAVEPOINT per item), else run on this thread's
+        connection. ``work`` may read before it writes — the check and the write
+        commit together, so check-then-write operations cannot race.
+        """
         if not self.use_queue:
             with self.get_connection() as conn:
                 try:
-                    main_sql, main_params = queries[0]
-                    cursor = conn.execute(main_sql, main_params)
-                    res = self._write_result(cursor, main_sql)
-                    for sql, params in queries[1:]:
-                        conn.execute(sql, params)
+                    res = work(conn)
                     conn.commit()
                     return res
-                except Exception as e:
+                except Exception:
                     conn.rollback()
-                    raise e
-        else:
-            future: concurrent.futures.Future[Any] = concurrent.futures.Future()
-            self._write_queue.put((queries, future))
-            if sync:
-                return future.result()
-            return future
+                    raise
+        if self._stop_event.is_set():
+            raise RuntimeError(f"{type(self).__name__} is shut down; cannot write.")
+        future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        self._write_queue.put((work, future))
+        return future.result() if sync else future
 
     def shutdown(self):
         """Clean shutdown of the writer thread and all read/direct connections."""
@@ -355,11 +400,16 @@ class SqliteSocialEngineBase:
                 user_id INTEGER NOT NULL,
                 post_id INTEGER NOT NULL,
                 recsys_type TEXT NOT NULL,
+                rank INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, post_id, recsys_type),
                 FOREIGN KEY(user_id) REFERENCES users(id),
                 FOREIGN KEY(post_id) REFERENCES posts(id)
             )
         """)
+        # Databases written before recommendation ranks were stored lack the column.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(recommendations)")}
+        if "rank" not in columns:
+            conn.execute("ALTER TABLE recommendations ADD COLUMN rank INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_recommendations_user_type ON recommendations(user_id, recsys_type)"
         )
@@ -441,6 +491,13 @@ class SqliteSocialEngineBase:
                 return dict(row)
             return None
 
+    def update_profile(self, username: str, bio: str) -> Any:
+        """Replace a user's bio."""
+        user_id = self.get_user_id(username)
+        if not user_id:
+            raise ValueError(f"User {username} not found")
+        return self._execute_write([("UPDATE users SET bio = ? WHERE id = ?", (bio, user_id))])
+
     def send_dm(self, username: str, target_username: str, content: str, sync: bool = True) -> Any:
         # Prevent blocked DMs
         sender_id = self.get_user_id(username)
@@ -483,21 +540,25 @@ class SqliteSocialEngineBase:
                 JOIN users u2 ON dm.receiver_id = u2.id
                 WHERE (dm.sender_id = ? AND dm.receiver_id = ?)
                    OR (dm.sender_id = ? AND dm.receiver_id = ?)
-                ORDER BY dm.created_at ASC
+                ORDER BY dm.id DESC
                 LIMIT ?
                 """,
-                (user_id, target_id, target_id, user_id, limit),
+                (user_id, target_id, target_id, user_id, self._limit(limit)),
             ).fetchall()
-
-            unread_ids = [r["id"] for r in rows if r["receiver_id"] == user_id and not r["read"]]
-            if unread_ids:
-                placeholders = ",".join(["?"] * len(unread_ids))
-                conn.execute(
-                    f"UPDATE direct_messages SET read = 1 WHERE id IN ({placeholders})", unread_ids
-                )
-                conn.commit()
-
-            return [dict(r) for r in rows]
+        # The most recent ``limit`` messages, oldest first.
+        messages = [dict(r) for r in reversed(rows)]
+        unread_ids = [m["id"] for m in messages if m["receiver_id"] == user_id and not m["read"]]
+        if unread_ids:
+            placeholders = ",".join(["?"] * len(unread_ids))
+            self._execute_write(
+                [
+                    (
+                        f"UPDATE direct_messages SET read = 1 WHERE id IN ({placeholders})",
+                        tuple(unread_ids),
+                    )
+                ]
+            )
+        return messages
 
     def unblock(self, username: str, target_username: str, sync: bool = True):
         blocker_id = self.get_user_id(username)
@@ -512,80 +573,52 @@ class SqliteSocialEngineBase:
         return self._execute_write(queries, sync=sync)
 
     def mute_user(self, username: str, target_username: str) -> bool:
-        """Mute another user."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                target_id = self.get_user_id(target_username)
-                if not user_id or not target_id:
-                    return False
-
-                # Check if already muted
-                cursor = conn.execute(
-                    "SELECT 1 FROM mutes WHERE muter_id = ? AND mutee_id = ?",
-                    (user_id, target_id),
-                )
-                if cursor.fetchone():
-                    return False
-
-                # Add mute
-                now = time.time()
-                conn.execute(
-                    "INSERT INTO mutes (muter_id, mutee_id, created_at) VALUES (?, ?, ?)",
-                    (user_id, target_id, now),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error muting user {target_username}: {e}")
+        """Mute another user; False when already muted or muting oneself."""
+        user_id = self.get_user_id(username)
+        target_id = self.get_user_id(target_username)
+        if not user_id or not target_id:
+            raise ValueError("User not found")
+        if user_id == target_id:
             return False
+        return bool(
+            self._run_write(
+                lambda conn: (
+                    conn.execute(
+                        "INSERT OR IGNORE INTO mutes (muter_id, mutee_id, created_at) VALUES (?, ?, ?)",
+                        (user_id, target_id, time.time()),
+                    ).rowcount
+                )
+            )
+        )
 
     def unmute_user(self, username: str, target_username: str) -> bool:
-        """Unmute a user."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                target_id = self.get_user_id(target_username)
-                if not user_id or not target_id:
-                    return False
-
-                # Check if muted
-                cursor = conn.execute(
-                    "SELECT 1 FROM mutes WHERE muter_id = ? AND mutee_id = ?",
-                    (user_id, target_id),
-                )
-                if not cursor.fetchone():
-                    return False
-
-                # Remove mute
-                conn.execute(
-                    "DELETE FROM mutes WHERE muter_id = ? AND mutee_id = ?",
-                    (user_id, target_id),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error unmuting user {target_username}: {e}")
-            return False
+        """Unmute a user; False when they were not muted."""
+        user_id = self.get_user_id(username)
+        target_id = self.get_user_id(target_username)
+        if not user_id or not target_id:
+            raise ValueError("User not found")
+        return bool(
+            self._execute_write(
+                [("DELETE FROM mutes WHERE muter_id = ? AND mutee_id = ?", (user_id, target_id))]
+            )
+        )
 
     def report_post(self, username: str, post_id: int, reason: str = "") -> bool:
-        """Report a post."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                if not user_id:
-                    return False
+        """Report a post (several reports per user and post are allowed)."""
+        user_id = self.get_user_id(username)
+        if not user_id:
+            raise ValueError(f"User {username} not found")
 
-                now = time.time()
-                conn.execute(
-                    "INSERT INTO reports (user_id, post_id, reason, created_at) VALUES (?, ?, ?, ?)",
-                    (user_id, post_id, reason, now),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error reporting post {post_id}: {e}")
-            return False
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute("SELECT 1 FROM posts WHERE id = ?", (post_id,)).fetchone():
+                raise ValueError(f"Post {post_id} not found")
+            conn.execute(
+                "INSERT INTO reports (user_id, post_id, reason, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, post_id, reason, time.time()),
+            )
+            return True
+
+        return bool(self._run_write(work))
 
     # Trending hooks. ``_trending_engagement_sql`` is the platform's engagement
     # expression over ``posts p``; ``_trending_post_fields`` names the extra columns
@@ -596,35 +629,32 @@ class SqliteSocialEngineBase:
 
     def get_trending_posts(self, limit: int = 10, days: int = 7) -> list[dict]:
         """Get trending posts based on engagement."""
+        # The window is measured back from the newest post, not the wall clock, so
+        # a run resumed days later still sees the same trending set.
         query = f"""
             SELECT p.*, u.username,
                    {self._trending_engagement_sql} as engagement
             FROM posts p
             JOIN users u ON p.user_id = u.id
-            WHERE p.created_at > ?
+            WHERE p.created_at > (SELECT MAX(created_at) FROM posts) - ?
             ORDER BY engagement DESC, p.created_at DESC
             LIMIT ?
         """
-        try:
-            with self.get_connection() as conn:
-                cutoff = time.time() - (days * 86400)
-                rows = conn.execute(query, (cutoff, limit)).fetchall()
-                # Named access (sqlite3.Row) so a schema column reorder can't
-                # silently corrupt the projection.
-                return [
-                    {
-                        "id": row["id"],
-                        "user_id": row["user_id"],
-                        **{name: row[name] for name in self._trending_post_fields},
-                        "created_at": row["created_at"],
-                        "username": row["username"],
-                        "engagement_score": row["engagement"],
-                    }
-                    for row in rows
-                ]
-        except Exception as e:
-            logger.error(f"Error getting trending posts: {e}")
-            return []
+        with self.get_connection() as conn:
+            rows = conn.execute(query, (days * 86400, self._limit(limit))).fetchall()
+        # Named access (sqlite3.Row) so a schema column reorder can't
+        # silently corrupt the projection.
+        return [
+            {
+                "id": row["id"],
+                "user_id": row["user_id"],
+                **{name: row[name] for name in self._trending_post_fields},
+                "created_at": row["created_at"],
+                "username": row["username"],
+                "engagement_score": row["engagement"],
+            }
+            for row in rows
+        ]
 
     def _parse_posts(self, rows: Sequence[Any]) -> list[dict]:
         """Project post query rows into post dicts. Implemented by each subclass."""
@@ -652,40 +682,80 @@ class SqliteSocialEngineBase:
     def get_recommendations(
         self, username: str, limit: int = 10, recsys_type: str | None = None
     ) -> list[dict]:
-        """Get recommended posts for a user (shared across social backends)."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                if not user_id:
-                    return []
-                if recsys_type:
-                    cursor = conn.execute(
-                        """
-                        SELECT p.*, u.username
-                        FROM recommendations r
-                        JOIN posts p ON r.post_id = p.id
-                        JOIN users u ON p.user_id = u.id
-                        WHERE r.user_id = ? AND r.recsys_type = ?
-                        LIMIT ?
-                        """,
-                        (user_id, recsys_type, limit),
-                    )
-                else:
-                    cursor = conn.execute(
-                        """
-                        SELECT p.*, u.username
-                        FROM recommendations r
-                        JOIN posts p ON r.post_id = p.id
-                        JOIN users u ON p.user_id = u.id
-                        WHERE r.user_id = ?
-                        LIMIT ?
-                        """,
-                        (user_id, limit),
-                    )
-                return self._recommendation_posts(cursor.fetchall())
-        except Exception as e:
-            logger.error(f"Error getting recommendations: {e}")
+        """Return a user's stored recommendations in rank order (muted/blocked authors dropped)."""
+        user_id = self.get_user_id(username)
+        if not user_id:
             return []
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*, u.username
+                FROM recommendations r
+                JOIN posts p ON r.post_id = p.id
+                JOIN users u ON p.user_id = u.id
+                WHERE r.user_id = ? AND (? IS NULL OR r.recsys_type = ?)
+                AND p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = r.user_id)
+                AND p.user_id NOT IN (SELECT mutee_id FROM mutes WHERE muter_id = r.user_id)
+                ORDER BY r.rank, r.recsys_type
+                LIMIT ?
+                """,
+                (user_id, recsys_type, recsys_type, self._limit(limit)),
+            ).fetchall()
+        return self._recommendation_posts(rows)
+
+    def _recsys_users(
+        self, conn: sqlite3.Connection, active_user_ids: Sequence[int] | None
+    ) -> list[dict[str, Any]]:
+        """Fetch ``{id, username, bio}`` for the users a recommendation pass covers."""
+        rows: list[Any] = []
+        if active_user_ids:
+            for chunk in self._iter_in_chunks(active_user_ids):
+                placeholders = ",".join("?" * len(chunk))
+                rows.extend(
+                    conn.execute(
+                        f"SELECT id, username, bio FROM users WHERE id IN ({placeholders})", chunk
+                    ).fetchall()
+                )
+        else:
+            rows = conn.execute("SELECT id, username, bio FROM users").fetchall()
+        return [{"id": r[0], "username": r[1], "bio": r[2] or ""} for r in rows]
+
+    def _store_recommendations(
+        self,
+        rec_matrices: dict[str, dict[int, list[int]]],
+        active_user_ids: Sequence[int] | None,
+    ) -> int:
+        """Swap in freshly computed recommendations; return the number of rows written.
+
+        ``rec_matrices`` maps recsys type -> user id -> ranked post ids. Callers
+        compute everything first, so the delete + insert is one short write
+        transaction and a failed computation leaves the previous rows in place.
+        A scoped pass replaces only ``active_user_ids``' rows.
+        """
+        rows = [
+            (user_id, post_id, recsys_type, rank)
+            for recsys_type, matrix in rec_matrices.items()
+            for user_id, post_ids in matrix.items()
+            for rank, post_id in enumerate(post_ids)
+        ]
+
+        def work(conn: sqlite3.Connection) -> int:
+            if active_user_ids:
+                for chunk in self._iter_in_chunks(active_user_ids):
+                    placeholders = ",".join("?" * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM recommendations WHERE user_id IN ({placeholders})", chunk
+                    )
+            else:
+                conn.execute("DELETE FROM recommendations")
+            cursor = conn.executemany(
+                "INSERT OR IGNORE INTO recommendations (user_id, post_id, recsys_type, rank) "
+                "VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            return max(int(cursor.rowcount or 0), 0)
+
+        return int(self._run_write(work))
 
     # get_feed is provided by each subclass (signatures vary per backend); the shared
     # timeline dispatch below calls it as get_feed(strategy, username, limit=...).

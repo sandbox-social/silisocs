@@ -171,8 +171,8 @@ inherited.
 |-----------|---------|-------------|
 | `sim.llm.provider` | `openai` | Model provider: `openai`, `openai_compatible`, `scripted`, `disabled`, a built-in preset (see below), a registered name, or a class path |
 | `sim.llm.name` | `gpt-4o-mini` | LLM model name (passed to the model factory) |
-| `sim.llm.api_base` | `null` | Required base URL when `provider: openai_compatible`; also overrides the base URL of a built-in preset |
-| `sim.llm.api_key` | `null` | API key (or set via the provider's environment variable) |
+| `sim.llm.api_base` | `null` | Required base URL when `provider: openai_compatible`; also overrides the base URL of `provider: openai` (e.g. a proxy) and of a built-in preset |
+| `sim.llm.api_key` | `null` | API key (or set via the provider's environment variable). `openai_compatible` and keyless presets (`ollama`) send a placeholder when unset — never `OPENAI_API_KEY`, which would hand your OpenAI key to a third-party endpoint. Masked (with `authorization`/`x-api-key` headers and URL passwords) in every run artifact: `effective_config.yaml`, Hydra's config snapshot, and checkpoints |
 | `sim.llm.temperature` | `0.5` | Sampling temperature |
 | `sim.llm.disabled` | `false` | Use a no-op model (no API calls). **Incompatible with tool-call parsing** — see the note below; for an offline smoke run use `sim.llm.provider=scripted` instead |
 | `sim.llm.extra_kwargs` | `{}` | Provider request kwargs such as OpenAI-compatible `extra_body` settings |
@@ -271,12 +271,12 @@ live in `sim.llm`, and they have opposite rules:
 | `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated) |
 | `sim.tool_calling.mode` | `single` | Tool dispatch mode: `none`, `single`, or `multi` |
 | `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt |
-| `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set |
-| `sim.checkpoint.explicit_steps` | `[]` | Additional explicit checkpoint steps |
+| `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set (a positive integer; any other value fails at startup) |
+| `sim.checkpoint.explicit_steps` | `[]` | Additional explicit checkpoint steps (a list of integers) |
 | `sim.checkpoint.source_run` | `null` | Previous output directory to restore from (explicit resume) |
-| `sim.checkpoint.source_step` | `null` | Exact checkpoint step to restore from inside `source_run`; `null` selects the latest checkpoint |
-| `sim.checkpoint.auto_resume` | `true` | Resume from this run's own output directory if it already contains checkpoints; ignored when `source_run` is set |
-| `sim.checkpoint.branch.*` | `null` | Launcher-owned lineage metadata (`id`, `group_id`, `parent_run_id`, `checkpoint_step`, `mode`, `continuation_seed`). Studio writes it for checkpoint branches; ordinary resumes leave it unset |
+| `sim.checkpoint.source_step` | `null` | Exact checkpoint step to restore from inside `source_run` (requires `source_run`); `null` selects the latest checkpoint |
+| `sim.checkpoint.auto_resume` | `true` | Resume from this run's own output directory if it already contains checkpoints; ignored when `source_run` is set. Refused when the config changed since those checkpoints (see [Fresh start vs resume](#fresh-start-vs-resume)) |
+| `sim.checkpoint.branch.*` | `null` | Launcher-owned lineage metadata (`id`, `group_id`, `parent_run_id`, `checkpoint_step`, `mode`, `continuation_seed`, `override_keys` (default `[]`)). Studio writes it for checkpoint branches; ordinary resumes leave it unset. Any field set requires `id` and `sim.checkpoint.source_run` |
 | `sim.checkpoint.save.built_in` | `monolithic_json` | On-disk checkpoint layout: `monolithic_json` (one JSON per step, the long-standing format) or `sharded` (a `step_N_checkpoint.json` manifest + NDJSON object shards + raw SQLite sidecar `.db` files with sha256; `params.objects_per_shard`, default 500). Restore reads both layouts transparently; `class_path` accepts a custom `CheckpointSaveStrategy` |
 | `sim.checkpoint.restore.built_in` | `social_action_event_replay` | Checkpoint restore strategy when `source_run` is set |
 | `sim.telemetry.record_active_agent_names` | `false` | Retain each episode's active-agent *name list* in `sim_metrics.json` (kept in memory for the whole run — O(active × steps)). Counts (`active_agents`) are always recorded |
@@ -284,9 +284,9 @@ live in `sim.llm`, and they have opposite rules:
 | `sim.engine.step.params.gm_turn_policies` | `{}` | Per-GM turn policy overrides keyed by GM name, each value a turn-policy [slot](#slots); applies under any step mode and is resolved per batch by GM name |
 | `sim.engine.step.params.gm_concurrency_caps` | `{}` | Per-GM concurrency caps (`{gm_name: int}`); caps how many of that GM's agent turns run at once via a per-GM semaphore. Effective per-GM limit = `min(cap, sim.max_concurrent_actions)`; empty map = the global cap governs every GM. Applies under any step mode |
 | `sim.engine.turn_policy.built_in` | `single_action` | Global turn policy — how many actions an agent takes per step: `single_action`, `fixed_count`, or `open_ended` |
-| `sim.engine.executor` | `threads` | Turn executor: `threads` (one pool worker per in-flight turn) or `asyncio` (turns run as coroutines on one background event loop — thousands of LLM calls in flight on a handful of threads). Agents/models that provide `act_async` / `sample_*_async` (the shipped `NativeAgent`, `FixedAgent`, and OpenAI-compatible providers do) run loop-native; sync-only custom agents, models, and turn policies automatically run on helper threads, and both kinds mix freely in one step. `sim.max_concurrent_actions` keeps its meaning — max in-flight turns — under either executor; scheduling semantics (flow chains, barriers, per-GM caps and locks) are identical |
+| `sim.engine.executor` | `threads` | Turn executor: `threads` (one pool worker per in-flight turn) or `asyncio` (turns run as coroutines on one background event loop — thousands of LLM calls in flight on a handful of threads). Agents/models that provide `act_async` / `sample_*_async` (the shipped `NativeAgent`, `FixedAgent`, and OpenAI-compatible providers do) run loop-native; sync-only custom agents, models, and turn policies automatically run on helper threads, and both kinds mix freely in one step. `sim.max_concurrent_actions` keeps its meaning — max in-flight turns — under either executor (the loop's helper-thread pool is sized to it, so a sync-only roster is not capped below it); scheduling semantics (flow chains, barriers, per-GM caps and locks) are identical |
 | `sim.engine.participation.built_in` | `all` (base.yaml) | Sim-level roster filter applied before scheduling, every GM `next_acting`, **and per-step GM `update`s** (so per-step backend work like the recsys refresh is O(active), not O(population); update components that need the full population declare `requires_full_roster = True`): `all` (pass-through), `activity_probability`, `activity_markov`, or a `class_path`. Effective acting = participation ∩ `next_acting`. **Default is `all`** (everyone acts every step — deterministic, matches the pre-participation behavior, and keeps bare `env=` preset runs whose roles aren't `user` from silently dropping to random participation). Activity gating is **opt-in**: a social scenario sets `built_in: activity_probability` (plus per-role `activity_transition_rates`) in its own sim config. Both `sim/base.yaml` and the in-code `build_engine` fallback default to `all` |
-| `sim.engine.class_path` | `null` | Whole-engine swap seam: a fully-qualified path to a custom `RuntimeEngine` subclass. When set, the engine is that class, built with the standard kwargs (`config`, `loop_strategy`, `step_strategy`, `turn_policy`, `gm_turn_policies`, `gm_concurrency_caps`, `participation`, `seed`, `executor`); unset uses the built-in `RuntimeEngine`. Prefer the policy seams (loop/step/turn_policy/participation `class_path`) unless you must replace the engine lifecycle itself |
+| `sim.engine.class_path` | `null` | Whole-engine swap seam: a fully-qualified path to a custom `RuntimeEngine` subclass. When set, the engine is that class, built with the standard kwargs (`config`, `loop_strategy`, `step_strategy`, `turn_policy`, `gm_turn_policies`, `gm_concurrency_caps`, `participation`, `seed`, `executor`); unset uses the built-in `RuntimeEngine`. `sim.engine.params` are passed to that class as strict constructor arguments (an unknown key fails at build); the built-in engine takes none, so setting them without `class_path` fails. Prefer the policy seams (loop/step/turn_policy/participation `class_path`) unless you must replace the engine lifecycle itself |
 | `sim.engine.control.built_in` | `none` | Interactive run control — pause / step one episode / resume a running simulation. `none` (default) attaches no gate and the loop runs every episode uninterrupted (zero cost). `stdin` reads `n`/next `[k]`, `c`/continue, `p`/pause, `s`/stop from the terminal between episodes. `control_file` obeys a JSON file another process (Studio) writes: `{"target": <int\|null>, "stopped": <bool>}` — `target` is the first episode index to hold before (`null` = run freely). Control acts at episode boundaries; a paused loop still checkpoints per step, so it stays resume-stable if the process exits. See §"Interactive Stepping" below |
 | `sim.engine.control.start_paused` | `false` | Hold before episode 0 until the controller advances the run. Studio's interactive launch defaults this to `true` |
 | `sim.engine.control.control_file` | `null` | Path the `control_file` controller polls (default `<output>/run.control`). Studio passes an explicit path both it and the runner agree on. The file is a live command channel owned by the running process: any pre-existing file at that path is discarded at launch (a stale `stopped` from a prior run cannot end a fresh one) — pre-seed a held start with `start_paused` instead |
@@ -551,7 +551,8 @@ uv run silisocs --config-path scenarios/election/conf --cfg job
 
 **Option 1: Via Studio**
 
-1. Start Studio: `silisocs-studio --output-root outputs --port 8765`
+1. Start Studio: `silisocs-studio --output-root outputs --port 8765`, then open
+   the tokenized URL it prints ([Access control](studio.md#access-control))
 2. Open Scenarios and create or select a scenario
 3. Edit the declarative form or its bidirectional YAML mirror
 4. Run Preflight, then Save and Launch
@@ -781,7 +782,15 @@ accepts exactly the keys the builder reads:
 Anything else fails validation naming the class, the bad key, and the nearest
 valid key — so `flow_tags:` no longer silently leaves every agent in the default
 flow. Per-agent constructor arguments belong under `params` (which stays open:
-it is validated against the agent class's own constructor at build time). A custom
+it is validated against the agent class's own constructor at build time). The
+standard persona fields the builder fills in for every class (`context`, `bio`,
+`goal`, `style`, `seed_post`, `sim_role`, `flow_tag`, `world_context`, memories, …)
+reach a class only if its constructor declares them; any other key must be
+accepted, so a typo fails at build. A class-level `shared_memories` block is shared
+within that class only — it is added to the run-wide `shared_memories`, never to
+other classes' agents. A bare memory string that looks like a file name
+(`memories.txt`) must resolve to a file; it is never taken as literal memory text. A
+custom
 `agents.builder.class_path` defines its own class vocabulary, so the check is
 skipped when one is configured.
 
@@ -921,13 +930,20 @@ gm:
     params:
       perform_operations: false
       reset_server_on_setup: false
+      media_dir: null               # directory agents may attach media from (null = disabled)
 ```
 
 Dry-run is the packaged default. Live mutation requires `silisocs[mastodon]`,
 server URL/API credentials, and an explicit
 `env.gm.backend.params.perform_operations=true` override. Server clearing is
-separately gated by `env.gm.backend.params.reset_server_on_setup=true`.
-See [Installation](installation.md) for `.env` setup.
+separately gated by `env.gm.backend.params.reset_server_on_setup=true` and resets
+exactly the run's accounts. Media attachments (`post_toot.media_links`,
+`post_status.media_files`) are names of files inside `media_dir`; with the default
+`null` they are refused, so an agent can never make the process upload arbitrary
+local files. A rate-limited or slow (30 s timeout) server call fails the action
+instead of stalling the agent's turn. Saved login credentials go to
+`MASTODON_CREDENTIALS_DIR` (default `~/.config/silisocs/mastodon`, mode 0700),
+never the working directory. See [Installation](installation.md) for `.env` setup.
 
 **Messaging** (`env=messaging`) — the default agent-to-agent direct-message /
 broadcast channel. In-memory, no database; compose it with a game backend through
@@ -950,9 +966,11 @@ gm:
 ```
 
 Actions are `SEND_MESSAGE` (private, to one named participant) and `BROADCAST`
-(everyone sees it). Delivery is observational — a message appears in the
-recipient's next observation, so ordering stays deterministic under any executor —
-and privacy is a rendering rule: everything is stored once and the committed log
+(everyone sees it). Delivery is observational and happens at round boundaries —
+a message sent in round *t* appears in other participants' observations from
+round *t+1* (the sender sees it at once), so what anyone sees never depends on
+turn timing and stays deterministic under any executor — and privacy is a
+rendering rule: everything is stored once and the committed log
 records all traffic, but `observe` shows an agent only what they sent, what was
 sent to them, and broadcasts. The packaged preset pairs it with `app_initialize` /
 `all_agents` / `app_observation` / `tool_calling` / `app_update` components and
@@ -975,6 +993,10 @@ gm:
       app_description: |
         You are playing a repeated public-goods game. ...
 ```
+
+A contribution must be a whole number of tokens between 0 and `endowment`
+(`2.5` is rejected rather than rounded), and contributions after round
+`num_rounds` are refused.
 
 **Resource market** (`env=resource_market`)
 ```yaml
@@ -1012,7 +1034,10 @@ The packaged preset declares **four** roles — `farmer`, `woodworker`, `miner`,
 and `merchant` — in both `production_capabilities` and `role_needs`. Both maps are
 looked up by agent **name** first, then by sim **role**; `production_capabilities`
 also accepts a `default` key as a catch-all, and an agent matching no `role_needs`
-entry simply has no upkeep needs.
+entry simply has no upkeep needs. An agent with no matching capability may produce
+one unit of any listed `resources` entry per action. Quantities and prices must
+be positive whole numbers (`1.5` is rejected, not truncated), and bought or
+cancelled listings are dropped from the market state.
 
 **Virtual space** (`env=virtual_space`)
 ```yaml
@@ -1048,6 +1073,10 @@ gm:
       app_description: |
         You are operating in a virtual space. ...
 ```
+
+Room events are local: an agent's observation shows only what happened in its
+current room (moves into or out of it, notes, task work, conversations) plus
+space-wide announcements.
 
 `resource_market`, `virtual_space`, `messaging`, and `public_goods` are in-memory
 references with **no database** — `db_path` belongs to the SQLite social backends
@@ -1176,6 +1205,9 @@ legitimately be absent from the catalog); under `generic_action` or
 `tool_calling` — the catalog-bound resolvers — such a name can never match a
 real action, so it is a build-time `ValueError`. Per-flow filtering enforces; to also *hide* actions from a flow's prompt,
 give that flow its own `action_prompt` instance via `MultiFlowGameMaster`.
+Harness agents, which execute during `act` (before resolve), get the same
+filter: their Tool Bridge hides and refuses whatever the resolve component
+serving their flow forbids.
 
 | Backend | Common actions |
 |---------|----------------|
@@ -1205,6 +1237,11 @@ Initialize agent feeds with background posts before the simulation starts:
 | `json` | Pre-written posts from a JSON file (`{"agent_name": "post_text"}`) |
 | `none` | Disable seed posts (organic growth only) |
 | `fallback` | File values first, agent-generated posts for missing agents |
+
+The `agent` path sends a spec tagged `seed_post`: a `FixedAgent` answers with its
+configured `seed_post` (none if empty) without consuming a plan item, and a harness
+agent answers on its probe path (no harness turn). A `csv`/`json` file that has a seed
+post for none of the run's agents fails at startup.
 
 ```yaml
 sim:
@@ -1501,7 +1538,8 @@ per-post `source` (`follower` / `recsys:<type>`) shown each turn — to
 `exposure_events.jsonl` (mirroring `action_events.jsonl`, per-GM directories and
 all). Exposure→action is the unit of analysis for recommender/platform studies;
 `silisocs.evaluations.exposure.exposure_action_join(run_dir)` computes per-agent
-engagement of shown posts. On by default; disable with:
+engagement of shown posts (an action counts only at or after the step its post
+was first shown to that agent). On by default; disable with:
 
 ```yaml
 env: {gm: {components: {observe: {params: {log_exposures: false}}}}}
@@ -1608,7 +1646,9 @@ sentiment probe every step — impossible with a single shared schedule. Every
 block (global and per-probe) is validated for unknown keys, `every_n_steps >= 1`,
 mutually-exclusive `sample_k`/`sample_fraction`, and a valid `at`; a per-probe
 error names the probe. `hold_last_response` is read from the **global** block
-only. Probes that share a resolved target set on a given step are still batched
+only; the rows it carries forward are tagged `probe_mode: carry_forward_imputed`
+and counted by the probe evaluators as `responses_imputed`, apart from observed
+responses. Probes that share a resolved target set on a given step are still batched
 into **one** questionnaire LLM call per agent, so per-probe schedules don't cost
 extra calls.
 
@@ -1840,7 +1880,8 @@ wins: per-flow (`flow_turn_policies[flow]`) > per-GM
 (`gm_turn_policies[gm_name]`) > global (`sim.engine.turn_policy`). Unset (an
 empty map) means the global turn policy applies everywhere, unchanged. Unlike
 `flow_turn_policies` (which only takes effect under `flow`/`multi_gm`
-scheduling), `gm_turn_policies` applies under any step mode because it is
+scheduling, and fails at build under `base`/`sequential`, where it would be
+ignored), `gm_turn_policies` applies under any step mode because it is
 resolved per batch by GM name.
 
 A sibling key, `sim.engine.step.params.gm_concurrency_caps`
@@ -1895,36 +1936,85 @@ from the checkpoint. `sim.checkpoint.restore` is still required for source runs
 that need a restore strategy, such as older social runs that must rebuild backend
 state from `action_events.jsonl`.
 Checkpoint runtime metadata records artifact ownership for every Game Master
-rather than relying on one representative GM for the whole run.
+rather than relying on one representative GM for the whole run. A resumed game
+master restored from its own snapshot is not re-initialized (its setup would log
+phantom episode-0 rows); game masters rebuilt by a restore strategy are.
+Runs write checkpoint schema v8 and restore v7 and v8. A v7 checkpoint stored the
+Python RNG state as a pickle, which is never unpickled: its RNG restore is skipped
+with a warning, so `random`-module draws after the resume differ from the original
+run (seed-derived policies are unaffected).
+
+### Fresh start vs resume
+
+Every run makes one fresh-start-vs-resume decision before it writes anything:
+
+- **Fresh start** (no checkpoint to resume, `auto_resume: false`, or a branch
+  child): the output directory must not already hold a run (`effective_config.yaml`,
+  checkpoints, or action events). Otherwise the run fails with a clear error instead
+  of appending to the old run's event logs and database. Use a new `output_dir`,
+  or delete the old run.
+- **Auto-resume** (the output directory has checkpoints): the config must match the
+  one those checkpoints were written under (its `effective_config.yaml`), except for
+  `num_steps`, `output_dir`, and `sim.checkpoint.*` — so extending a run works, but
+  changing, say, the seed fails naming the changed keys. Continue deliberately under
+  a new config with `sim.checkpoint.source_run`.
+- **In-place resume from checkpoint N**: rows a crashed attempt logged for episodes
+  `>= N` are dropped from the event logs (`action`/`exposure`/`probe`/`harness`
+  events and `prompts_and_responses.jsonl`) before episode N re-runs.
 
 ### Independent branches
 
 A branch is a new run restored from an explicit parent checkpoint. It writes to
-its own output directory, leaves the parent immutable, and records its parent,
-checkpoint, branch group, mode, and continuation seed in `run_manifest.json`.
-`exact` restores the checkpoint RNG state; `resample` preserves simulation state
-but reseeds future policy and Python-random decisions.
+its own output directory, never writes into the parent's run directory, and
+records its parent, checkpoint, branch group, mode, continuation seed, and
+declared override keys in `run_manifest.json` (`lineage`). `exact` restores the
+checkpoint RNG state; `resample` preserves simulation state but reseeds future
+Python-random decisions and seed-derived policies (participation draws, routers,
+probes). Provider-side LLM sampling seeds are unchanged by `resample`.
 
 Branching is capability-based. A backend must opt in with
 `supports_checkpoint_branching = True`, meaning its authoritative checkpoint
 state creates an independent world and never reconnects to shared external
-state. Custom local backends can opt in without a core registration change.
+state. Custom local backends can opt in without a core registration change. The
+capability is checked both when a branch is planned and inside the child run,
+and the child additionally requires any backend `db_path` to resolve inside its
+own output directory (an absolute `params.db_path` would share one database
+between parent and siblings).
+
 Branch overrides are ordinary Hydra configuration changes; the planner does not
 maintain a feature-by-feature allowlist. Only launcher-owned fields (`output_dir`,
 the trajectory seed, checkpoint ancestry/lineage, Hydra output, and run control)
-are reserved. After composition, the child runtime is checked against the
-checkpoint's contracts: agent/GM identities and roster, backend type and
-implementation class, GM routing identity, and stateful component compatibility
-must still match. Parameters may change on an existing component, including a
-stateful one, because its checkpoint state is restored into the newly configured
-instance. A component class may be added, removed, or replaced only when the
-affected old and new components are
-stateless. Models, prompts, policies, interventions, evaluation, and custom
-configuration therefore need no branching-specific code.
+are reserved, including any ancestor of them (`sim.checkpoint={...}`, `sim=...`).
+The child must run at least one step (`num_steps` greater than the checkpoint
+step). After composition, the child is checked before any state is restored:
 
-Configuration that originally initialized checkpoint-owned state does not rewrite
-history: the saved state remains authoritative. Advanced roster changes, backend
-type changes, and state migrations still require explicit future contracts.
+- **Runtime contracts**: agent/GM roster, backend type and implementation class,
+  GM routing identity, and stateful component compatibility must still match
+  (object `class_path`/`compat` identity is enforced by restore itself).
+  Parameters may change on an existing component, including a stateful one,
+  because its checkpoint state is restored into the newly configured instance. A
+  component class may be added, removed, or replaced only when the affected old
+  and new components are stateless.
+- **Config drift**: the child's `effective_config.yaml` must equal the parent's
+  except for launcher-owned paths (`output_dir`, `sim.checkpoint.*`,
+  `sim.engine.control.*`, and `seed` for `resample`) and the keys listed in
+  `sim.checkpoint.branch.override_keys` (Studio fills it from the branch's
+  overrides). Values that are interpolations are derived and skipped. A scenario
+  file edited since the parent ran therefore fails the branch loudly instead of
+  silently changing an `exact` continuation.
+- **Intervention history**: interventions with `at_step` before the checkpoint
+  already fired in the parent, so they must be unchanged; new interventions must
+  be scheduled at or after the checkpoint step. Persistent ones are then replayed
+  on resume exactly as for an ordinary resume.
+
+Models, prompts, policies, future interventions, evaluation, and custom
+configuration need no branching-specific code. Configuration that originally
+initialized checkpoint-owned state does not rewrite history: the saved state
+remains authoritative. Advanced roster changes, backend type changes, and state
+migrations still require explicit future contracts.
+
+A branch restores from `source_run` on every launch, so re-running a failed
+child must use a fresh output directory.
 
 ### Backend checkpoint capability
 
@@ -2107,7 +2197,7 @@ state) or *one-shot* (a single event):
 | `inject_action` | one-shot | invoke any backend catalog action as `agent` (a typed tool call — `action` name + `args` — resolved through the GM's resolve component, which validates against the catalog and injects the runtime actor) |
 | `inject_post` | one-shot | sugar for `inject_action`: post `text` as `author` via the backend's canonical post action (the same per-backend mapping the seed-post initializer uses; `action_mapping` extends it for custom backends, `subreddit` targets reddit-likes) |
 | `broadcast_observation` | one-shot | deliver `text` to targeted agents' memory (`agents: []` = all) |
-| `custom` | declared by the class | `class_path` to an `InterventionHandler` subclass, built with `params` |
+| `custom` | declared by the class | `class_path` to an `InterventionHandler` subclass, built with `params` (it may list agent-name action keys in an optional `agent_keys` to get the same roster check as the built-ins) |
 
 **Component tunables.** `set_component_params` is the extension seam for
 mid-run retuning: a component opts a parameter in by listing it in its
@@ -2131,12 +2221,16 @@ chain (needs a `multi_gm*` strategy with a branch node in that flow's chain).
 declared in config (class `flow_tag`s, `flow_order`, `agent_to_flow`,
 `flow_to_gms`), so a typo'd flow fails at config validation rather than mid-run;
 when no flows are declared (e.g. a custom step strategy) the check defers to
-fire time, mirroring the `gm` target rule.
+fire time, mirroring the `gm` target rule. Agent names (`agents` on
+`ban_agents` / `unban_agents` / `broadcast_observation`, `agent` on
+`inject_action`, `author` on `inject_post`) are checked against the live roster
+before the first step, so a misspelled name fails the run instead of silently
+doing nothing; an `at_step` at or past `num_steps` is warned about (it never
+fires in that run).
 `swap_component` replaces a whole GM component (`observe` /
 `next_acting` / `update`) from its `slot`, but ONLY when both the outgoing and
 the freshly built incoming component are stateless (empty `get_state()`) — a
-stateful component (e.g. the recsys updater, or a `fixed_order` next-acting
-cursor) is retuned with `set_component_params`, never replaced. The GM's
+stateful component (e.g. the recsys updater) is retuned with `set_component_params`, never replaced. The GM's
 `rebuild_component` seam reuses the same per-role factory and live wiring as
 first construction, and a checkpoint records each stateful component's class so a
 resume after a swap skips (rather than blindly applies) state saved for a

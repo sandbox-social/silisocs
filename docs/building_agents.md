@@ -246,6 +246,12 @@ class JournalAgent(Agent):
         return self._call_model(context, action_spec)
 ```
 
+Declare only the constructor params your agent uses. The persona pipeline offers
+every class its standard persona fields (`context`, `bio`, `goal`, `style`,
+`sim_role`, memories, …) and passes a class only the ones it declares; any other
+configured key (such as `persona` above, set under the class's `params`) must be
+accepted, so a typo fails at build.
+
 `_call_model()` handles text, choices, floats, tool calls, structured outputs,
 and skip actions. It fails loudly when a spec is missing required typed data,
 such as `extra_args["tools"]` for tool calls or `extra_args["schema"]` for
@@ -391,7 +397,9 @@ most relevant older memories), or `summarizing` (rolling summaries + retrieved
 older memories + a recent window). This is
 distinct from *seeding* memories at step 0 (`sim.initialization.agents`). A
 custom policy is a `MemoryPolicy` subclass (`record` / `render` / `all_memories`
-/ `get_state` / `set_state`) referenced via `sim.memory.class_path`; the engine
+/ `set_state` are required, so a policy that could not resume fails at build;
+`get_state` defaults to `{"memories": all_memories()}`) referenced via
+`sim.memory.class_path`; the engine
 injects it only into agents whose constructor accepts a `memory_policy` param, so
 non-NativeAgent agents are unaffected. See
 [Configuration → Agent Memory](configuration.md#agent-memory-simmemory).
@@ -421,13 +429,14 @@ class MyHarnessAdapter:
     # bind_model_proxy(base_url, api_key) to route model calls through the Model Proxy.
 
 class MyHarnessAgent(HarnessAgent):
-    def __init__(self, model, *, name, persona="", probe_mode="model", **persona_fields):
-        from silisocs.agents.harness.base import compose_persona
-        super().__init__(
-            model, name=name, adapter=MyHarnessAdapter(),
-            persona=compose_persona(persona, **persona_fields), probe_mode=probe_mode,
-        )
+    def __init__(self, model, *, name, context=""):
+        super().__init__(model, name=name, adapter=MyHarnessAdapter(), persona=context)
 ```
+
+A harness turn always carries a Tool Bridge (`request.surface`); probes, seed-post
+requests, and routing questions never reach `run_turn` — `HarnessAgent` answers them on
+its probe path (`probe_mode`). A tool call counts as successful only when the backend
+committed it.
 
 Reference it via `persona_pipeline.classes.<class>.class_path` — no game-master config is
 needed (the default GM binds the Tool Bridge and records the self-describing harness

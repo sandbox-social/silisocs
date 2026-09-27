@@ -356,8 +356,8 @@ def test_method_name_denylist_blocks_synonymous_verb() -> None:
         flow_action_filters={"x": {"excluded_actions": ["like_tweet"]}},
         agent_flow_tags={"Bob": "x"},
     )
-    assert component._action_allowed("Bob", "like") is False
-    assert component._action_allowed("Bob", "post") is True
+    assert component.action_allowed("Bob", "like") is False
+    assert component.action_allowed("Bob", "post") is True
 
 
 def test_method_name_allowlist_admits_synonymous_verb() -> None:
@@ -368,8 +368,8 @@ def test_method_name_allowlist_admits_synonymous_verb() -> None:
         flow_action_filters={"x": {"enabled_actions": ["create_tweet"]}},
         agent_flow_tags={"Bob": "x"},
     )
-    assert component._action_allowed("Bob", "post") is True
-    assert component._action_allowed("Bob", "like") is False
+    assert component.action_allowed("Bob", "post") is True
+    assert component.action_allowed("Bob", "like") is False
 
 
 def test_verb_filter_admits_synonymous_method_name() -> None:
@@ -380,9 +380,9 @@ def test_verb_filter_admits_synonymous_method_name() -> None:
         flow_action_filters={"x": {"enabled_actions": ["post", "repost"]}},
         agent_flow_tags={"Bob": "x"},
     )
-    assert component._action_allowed("Bob", "create_tweet") is True
-    assert component._action_allowed("Bob", "boost") is True  # repost synonym
-    assert component._action_allowed("Bob", "like_tweet") is False
+    assert component.action_allowed("Bob", "create_tweet") is True
+    assert component.action_allowed("Bob", "boost") is True  # repost synonym
+    assert component.action_allowed("Bob", "like_tweet") is False
 
 
 # --------------------------------------------------------------------------- #

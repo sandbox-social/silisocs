@@ -48,6 +48,9 @@ class StudioState:
     warmup: StudioWarmup
     assets: dict[str, CachedAsset]
     viewers: ViewerDispatch
+    # The control-plane secret (never rendered): browsers present it once as
+    # ?token= and then carry it in the session cookie.
+    auth_token: str
 
 
 def studio_state(request: Request) -> StudioState:

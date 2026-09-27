@@ -85,7 +85,8 @@ uv sync --extra studio
 uv run silisocs-studio --output-root outputs
 ```
 
-Open `http://127.0.0.1:8765` and follow the tour:
+Open the tokenized URL it prints (`http://127.0.0.1:8765/?token=…`; see
+[Access control](../studio.md#access-control)) and follow the tour:
 
 1. **Scenarios → misinformation.** The form and the YAML mirror edit the same
    files under `scenarios/misinformation/conf/` — Studio never invents a

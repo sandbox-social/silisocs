@@ -92,7 +92,8 @@ def test_study_explore_lens_nav_is_wired_not_decorative() -> None:
     for template in (study, run):
         assert 'class="active"' not in template  # active state must be conditional
         assert "data-scene" in template
-        assert 'src="/assets/explore.js"' in template
+        # Loaded through the content-versioned asset helper (/assets/explore.js?v=…).
+        assert "src=\"{{ asset('explore.js') }}\"" in template
     assert "aria-pressed" in study
     # Both scopes now dispatch from the one exploration module: the study lens
     # strip is wired by initStudyExplore, the run one by initExplore.

@@ -17,31 +17,36 @@ from typing import Any
 
 from silisocs.agents.harness.base import HarnessAgent
 from silisocs.agents.harness.proxy import HarnessModelProxy
+from silisocs.runtime.language_models import NoLanguageModel
 
-# The placeholder key OpenAICompatibleLanguageModel synthesizes for keyless endpoints.
-_PLACEHOLDER_API_KEY = "openai-compatible-api-key"
 _DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 def _upstream_from_model(model: Any) -> dict[str, Any]:
     """Derive proxy upstream kwargs (kind/base_url/api_key/model_label) from a model.
 
-    A model with an HTTP endpoint (OpenAI or OpenAI-compatible) forwards there; a
-    scripted/disabled/no-model has no endpoint and gets a deterministic scripted
-    upstream (used by no-key integration tests).
+    An OpenAI / OpenAI-compatible model forwards to its endpoint; a scripted or disabled
+    model gets a deterministic scripted upstream (no-key runs and tests). Any other
+    provider raises: harnesses speak OpenAI-compatible HTTP, and silently scripting a
+    real run's harness replies would corrupt it.
     """
+    from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
+
     model_label = str(getattr(model, "_model_name", "") or "") or type(model).__name__
-    api_base = str(getattr(model, "_api_base", "") or "")
-    api_key = str(getattr(model, "_api_key", "") or "")
-    real_key = api_key and api_key != _PLACEHOLDER_API_KEY
-    if not api_base and not real_key:
+    if isinstance(model, (ScriptedLanguageModel, NoLanguageModel)):
         return {"kind": "scripted", "model_label": model_label}
-    return {
-        "kind": "http",
-        "base_url": api_base or _DEFAULT_OPENAI_BASE_URL,
-        "api_key": api_key,
-        "model_label": model_label,
-    }
+    if isinstance(model, OpenAILanguageModel):
+        return {
+            "kind": "http",
+            "base_url": model._api_base or _DEFAULT_OPENAI_BASE_URL,
+            "api_key": model._api_key,
+            "model_label": model_label,
+        }
+    raise TypeError(
+        f"Harness agents need an OpenAI-compatible model to route through the Model "
+        f"Proxy; {type(model).__name__} exposes no chat-completions endpoint. Use "
+        "provider openai / openai_compatible (or scripted / disabled for dry runs)."
+    )
 
 
 def setup_harness_proxy(
@@ -55,10 +60,13 @@ def setup_harness_proxy(
         return None
     proxy = HarnessModelProxy(prompt_logger=prompt_logger)
     proxy.start()
-    for agent in harness_agents:
-        upstream = _upstream_from_model(agent.model)
-        token = proxy.register_agent(agent.name, phase="action", **upstream)
-        agent.bind_model_proxy(proxy.base_url, token)
+    try:
+        for agent in harness_agents:
+            token = proxy.register_agent(agent.name, **_upstream_from_model(agent.model))
+            agent.bind_model_proxy(proxy, token)
+    except BaseException:
+        proxy.stop()  # the caller never receives the proxy, so it could not stop it
+        raise
     return proxy
 
 

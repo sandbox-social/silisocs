@@ -330,8 +330,6 @@ def write_study(spec: StudySpec, root: Path | str) -> None:
     root.mkdir(parents=True, exist_ok=True)
 
     study_id = spec.study_id
-    summary_path = f"experiments/studies/{study_id}/SUMMARY.md"
-    summary_log_path = f"experiments/studies/{study_id}/generated/summary_log.jsonl"
 
     hypotheses: dict[str, Any] = {}
     for h in spec.hypotheses:
@@ -342,8 +340,8 @@ def write_study(spec: StudySpec, root: Path | str) -> None:
                 cond["sub_experiment"] = c.sub_experiment
             if c.execution_mode == "reuse_existing":
                 cond["execution"] = {"mode": "reuse_existing"}
-                if c.reuse_source is not None:
-                    cond["reuse"] = {"source": c.reuse_source}
+                # The study schema takes a list of run references under reuse.runs.
+                cond["reuse"] = {"runs": [{"source": c.reuse_source}]}
             else:
                 cond["execution"] = {"mode": "run"}
             conditions[c.id] = cond
@@ -371,10 +369,13 @@ def write_study(spec: StudySpec, root: Path | str) -> None:
     run_defaults: dict[str, Any] = {
         "config_path": spec.run_defaults.config_path,
         "run_name_template": spec.run_defaults.run_name_template,
-        "output_root_override": spec.run_defaults.output_root_override,
         "seed_start": spec.run_defaults.seed_start,
         "seed_repeats": spec.run_defaults.seed_repeats,
     }
+    # Only a real redirect is written: the default run layout needs no override
+    # (and progress tracking treats an override as "path unknown").
+    if spec.run_defaults.output_root_override:
+        run_defaults["output_root_override"] = spec.run_defaults.output_root_override
     if spec.run_defaults.overrides:
         run_defaults["overrides"] = spec.run_defaults.overrides
 
@@ -388,8 +389,6 @@ def write_study(spec: StudySpec, root: Path | str) -> None:
             "scenarios": spec.scenarios,
             "parent_studies": [],
             "derived_from_runs": [],
-            "study_summary_path": summary_path,
-            "summary_log_path": summary_log_path,
             "run_defaults": run_defaults,
             "notes": {
                 "objective": spec.notes.objective,

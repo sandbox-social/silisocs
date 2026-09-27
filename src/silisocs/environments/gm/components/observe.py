@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import Any
 
@@ -31,7 +32,8 @@ class ObservationComponent(ObservationComponentBase):
 class AppObservationComponent(ObservationComponent):
     """Generic observation component that delegates to ``BackendApp.observe``."""
 
-    # Backend reads + thread-safe event logging only; safe without the GM lock.
+    # Safe without the GM lock: ``observe()`` runs under the backend's own state
+    # lock, which also serializes every action on that backend.
     read_only = True
 
     def __init__(
@@ -61,9 +63,9 @@ class AppObservationComponent(ObservationComponent):
         current_episode = getattr(getattr(self._backend, "action_logger", None), "episode_idx", 0)
         observe = getattr(self._backend, "observe", None)
         if not callable(observe):
-            result = ""
-        else:
-            result = str(
+            return ""
+        with getattr(self._backend, "state_lock", None) or contextlib.nullcontext():
+            return str(
                 observe(
                     active_agent_name,
                     step=current_episode,
@@ -71,8 +73,6 @@ class AppObservationComponent(ObservationComponent):
                     **self._observation_params,
                 )
             )
-
-        return result
 
 
 class EpisodeObservation(ObservationComponent):

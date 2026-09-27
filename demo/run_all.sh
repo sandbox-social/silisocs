@@ -21,6 +21,10 @@ if [ -d "$REPO/.venv/bin" ]; then
   export PATH="$REPO/.venv/bin:$PATH"
 fi
 
+# Studio requires a token on every request; the recorders read it as STUDIO_TOKEN.
+STUDIO_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export STUDIO_TOKEN
+
 stop_studio() {
   if [ -n "$STUDIO_PID" ]; then
     kill "$STUDIO_PID" 2>/dev/null || true
@@ -34,7 +38,8 @@ wait_for_studio() {
   local port="$1"
   local ready=0
   for _ in $(seq 1 120); do
-    if curl -sf "http://127.0.0.1:${port}/api/ready" 2>/dev/null \
+    if curl -sf -H "Authorization: Bearer ${STUDIO_TOKEN}" \
+      "http://127.0.0.1:${port}/api/ready" 2>/dev/null \
       | grep -q '"ready": *true'; then
       ready=1
       break
@@ -57,7 +62,7 @@ start_studio() {
     set -a
     . ./.env
     set +a
-    exec silisocs-studio \
+    STUDIO_AUTH_TOKEN="$STUDIO_TOKEN" exec silisocs-studio \
       --repo-root "$repo_root" \
       --output-root "$output_root" \
       --port "$port" \

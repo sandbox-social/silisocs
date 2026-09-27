@@ -222,7 +222,8 @@ Subcomponent interfaces in `components/base.py`:
 
 - `BaseComponent.get_state()` and `BaseComponent.set_state(...)`
 - `InitializeComponent.initialize(...)`
-- `NextActingComponent.acting_agent_names()`
+- `NextActingComponent.select_acting(candidates, *, step)` (default delegates to
+  the legacy `acting_agent_names()`)
 - `ActionPromptComponent.action_prompt(agent_name)`
 - `ObservationComponent.make_observation(agent_name)`
 - `ResolveComponent.resolve_action(agent_name, action)`

@@ -15,9 +15,11 @@ through :mod:`silisocs.studies.study_artifacts`, JSONL lines through
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -27,10 +29,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from silisocs.evaluations.study_matrix import matrix_cell
 from silisocs.runtime.checkpointing import resolve_checkpoint_source
 from silisocs.runtime.io import append_jsonl_line
 from silisocs.runtime.provenance import hash_file as _hash_file
-from silisocs.studies.plan import build_run_command, planned_run_dir
+from silisocs.studies.plan import build_run_command, planned_run_dir, run_cwd
 from silisocs.studies.study_artifacts import write_json
 from silisocs.studies.study_types import (
     SCHEMA_VERSION,
@@ -44,6 +47,7 @@ from silisocs.studies.study_types import (
 
 PROCESS_TIMEOUT_RC = 124
 RUN_COMPLETE_MARKER = "RUN_COMPLETE.json"
+OUTPUT_DIR_PREFIX = "Output directory:"
 
 # The execution surface the CLI drives. Everything else — subprocess plumbing,
 # per-spec record building, evaluator invocation — is internal to this module.
@@ -58,14 +62,21 @@ __all__ = [
     "write_study_index",
 ]
 
+# Every live study subprocess leads its own process group; an interrupted study
+# kills these groups so no run (or anything a run spawned) outlives it.
+_LIVE_PROCESSES: set[subprocess.Popen[str]] = set()
+_LIVE_LOCK = threading.Lock()
+
 
 def _extract_output_dir_from_line(line: str) -> str | None:
+    """Return the path from the runner's ``Output directory: <path>`` line.
+
+    The path runs to the end of the line, so it survives spaces; ``key=value``
+    summary lines (``output_dir=...``) are never parsed.
+    """
     line = line.strip()
-    if line.startswith("Output directory:"):
-        return line.split("Output directory:", 1)[1].strip()
-    marker = "output_dir="
-    if marker in line:
-        return line.split(marker, 1)[1].strip().split()[0]
+    if line.startswith(OUTPUT_DIR_PREFIX):
+        return line[len(OUTPUT_DIR_PREFIX) :].strip() or None
     return None
 
 
@@ -78,6 +89,19 @@ def _find_latest_checkpoint(run_dir: Path) -> Path | None:
         return resolve_checkpoint_source(run_dir)
     except (FileNotFoundError, ValueError):
         return None
+
+
+def _kill_process_group(proc: subprocess.Popen[str], sig: int = signal.SIGKILL) -> None:
+    """Signal ``proc`` and every process it spawned (it leads its own session)."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, sig)
+
+
+def _terminate_live_processes() -> None:
+    with _LIVE_LOCK:
+        live = list(_LIVE_PROCESSES)
+    for proc in live:
+        _kill_process_group(proc)
 
 
 def _run_subprocess(
@@ -100,7 +124,10 @@ def _run_subprocess(
             text=True,
             bufsize=1,
             env=(dict(os.environ) | dict(extra_env)) if extra_env else None,
+            start_new_session=True,
         )
+        with _LIVE_LOCK:
+            _LIVE_PROCESSES.add(proc)
 
         assert proc.stdout is not None
 
@@ -115,21 +142,24 @@ def _run_subprocess(
             for line in proc.stdout:
                 log_file.write(line)
                 output_tail.append(line.rstrip("\n"))
-                out_dir = _extract_output_dir_from_line(line)
-                if out_dir:
-                    parsed_output_dir = out_dir
+                if parsed_output_dir is None:
+                    parsed_output_dir = _extract_output_dir_from_line(line)
 
         reader = threading.Thread(target=_drain_stdout, daemon=True)
         reader.start()
         try:
             return_code = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_process_group(proc)
             proc.wait()
             output_tail.append(f"TIMEOUT after {timeout_seconds}s")
             return_code = PROCESS_TIMEOUT_RC
-        # Let the drain thread observe EOF (the pipe closes once the process
-        # exits / is killed) and flush remaining output before the log closes.
+        finally:
+            with _LIVE_LOCK:
+                _LIVE_PROCESSES.discard(proc)
+        # Reap anything the run left behind: a grandchild still holding stdout
+        # open would keep the drain thread writing after the log closes.
+        _kill_process_group(proc)
         reader.join(timeout=5)
 
     return return_code, list(output_tail), parsed_output_dir
@@ -167,6 +197,33 @@ def write_study_index(
         "records": records,
     }
     write_json(path, payload)
+
+
+def _eval_output_path(generated_dir: Path, spec: RunSpec, eval_spec: EvalSpec) -> Path:
+    """The deterministic output path of one evaluator for one run."""
+    cell = matrix_cell(spec.hypothesis_id, spec.condition_id, spec.scenario, spec.seed)
+    return generated_dir / "eval" / cell / eval_spec.eval_id / eval_spec.output_subpath
+
+
+def _eval_record(
+    eval_id: str,
+    status: str,
+    path: Path,
+    *,
+    command: list[str] | None = None,
+    log_path: Path | None = None,
+    return_code: int | None = None,
+    tail: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": eval_id,
+        "status": status,
+        "path": str(path),
+        "command": command or [],
+        "log_path": str(log_path) if log_path else None,
+        "return_code": return_code,
+        "tail": tail or [],
+    }
 
 
 def _resolve_eval_command(
@@ -209,21 +266,25 @@ def _run_evaluations(
     generated_dir: Path,
     timeout_seconds: int | None,
     extra_env: dict[str, str] | None = None,
+    only: set[str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Run the spec's evaluators (or just the ``only`` ids) against ``run_dir``.
+
+    An evaluator succeeds only when it exits 0 AND wrote its output file.
+    """
     records: list[dict[str, Any]] = []
 
     for eval_spec in spec.eval_specs:
-        eval_output = (
-            generated_dir
-            / "eval"
-            / spec.hypothesis_id
-            / spec.condition_id
-            / spec.scenario
-            / f"seed_{spec.seed}"
-            / eval_spec.eval_id
-            / eval_spec.output_subpath
-        )
+        if only is not None and eval_spec.eval_id not in only:
+            continue
+        eval_output = _eval_output_path(generated_dir, spec, eval_spec)
         eval_log = eval_output.with_suffix(eval_output.suffix + ".log")
+        if not eval_spec.enabled:
+            records.append(
+                _eval_record(eval_spec.eval_id, "disabled", eval_output, log_path=eval_log)
+            )
+            continue
+
         eval_context = {
             "run_id": spec.run_id,
             "study_name": spec.study_name,
@@ -235,39 +296,21 @@ def _run_evaluations(
             "run_dir": str(run_dir),
             "output_path": str(eval_output),
         }
-
-        if not eval_spec.enabled:
-            records.append(
-                {
-                    "id": eval_spec.eval_id,
-                    "status": "disabled",
-                    "path": str(eval_output),
-                    "command": [],
-                    "log_path": str(eval_log),
-                    "return_code": None,
-                    "tail": [],
-                }
-            )
-            continue
-
         cmd = _resolve_eval_command(eval_spec, run_dir, eval_output, eval_context)
-        rc, tail, _ = _run_subprocess(
-            cmd,
-            repo_root,
-            eval_log,
-            timeout_seconds,
-            extra_env=extra_env,
-        )
+        rc, tail, _ = _run_subprocess(cmd, repo_root, eval_log, timeout_seconds, extra_env)
+        if rc == 0 and not eval_output.is_file():
+            tail.append(f"evaluator exited 0 but wrote no output at {eval_output}")
+        status = "success" if rc == 0 and eval_output.is_file() else "failed"
         records.append(
-            {
-                "id": eval_spec.eval_id,
-                "status": "success" if rc == 0 else "failed",
-                "path": str(eval_output),
-                "command": cmd,
-                "log_path": str(eval_log),
-                "return_code": rc,
-                "tail": tail,
-            }
+            _eval_record(
+                eval_spec.eval_id,
+                status,
+                eval_output,
+                command=cmd,
+                log_path=eval_log,
+                return_code=rc,
+                tail=tail,
+            )
         )
 
     return records
@@ -275,11 +318,39 @@ def _run_evaluations(
 
 def _build_eval_paths(evaluations: list[dict[str, Any]]) -> dict[str, str]:
     """Map evaluation id -> output path for evaluations that produced one."""
-    return {str(item.get("id")): str(item.get("path")) for item in evaluations if item.get("path")}
+    return {
+        str(item["id"]): str(item["path"])
+        for item in evaluations
+        if item.get("status") in {"success", "reused"}
+    }
 
 
-def _initialize_run_record(spec: RunSpec, assigned_gpu: str | None, started: str) -> dict[str, Any]:
-    """Build the base run record shared by the reuse and new-run paths."""
+def _write_complete_marker(run_dir: Path, record: dict[str, Any]) -> None:
+    """Write the idempotent-resume marker, recording each evaluator's outcome.
+
+    A later ``run`` skips the simulation but re-runs any evaluator not recorded as
+    successful (see :func:`_resume_complete_spec`).
+    """
+    write_json(
+        run_dir / RUN_COMPLETE_MARKER,
+        {
+            "run_id": record["run_id"],
+            "finished_at": now_iso(),
+            "effective_config_sha256": record["lock"]["effective_config_sha256"],
+            "return_code": 0,
+            "evaluations": {
+                item["id"]: "success" if item["status"] in {"success", "reused"} else item["status"]
+                for item in record["evaluations"]
+                if item["status"] != "disabled"
+            },
+        },
+    )
+
+
+def _initialize_run_record(
+    spec: RunSpec, assigned_gpu: str | None, started: str, status: str = "pending"
+) -> dict[str, Any]:
+    """Build the base run record shared by every execution path."""
     return {
         "schema_version": SCHEMA_VERSION,
         "run_id": spec.run_id,
@@ -291,7 +362,7 @@ def _initialize_run_record(spec: RunSpec, assigned_gpu: str | None, started: str
         "seed": spec.seed,
         "execution_mode": spec.execution_mode,
         "started_at": started,
-        "status": "pending",
+        "status": status,
         "resolved_overrides": spec.overrides,
         "study_id": spec.study_id,
         "run_name": spec.run_name,
@@ -314,6 +385,16 @@ def _initialize_run_record(spec: RunSpec, assigned_gpu: str | None, started: str
     }
 
 
+def _set_run_dir(record: dict[str, Any], run_dir: Path) -> None:
+    effective_cfg = run_dir / "effective_config.yaml"
+    record["run_dir"] = str(run_dir)
+    record["simulation_output_path"] = str(run_dir)
+    record["lock"] = {
+        "effective_config_sha256": _hash_file(effective_cfg),
+        "effective_config_path": str(effective_cfg),
+    }
+
+
 def _run_reused_spec(
     spec: RunSpec,
     record: dict[str, Any],
@@ -323,38 +404,19 @@ def _run_reused_spec(
     exec_env: dict[str, str] | None,
 ) -> dict[str, Any]:
     """Resolve (and optionally re-evaluate) an existing run referenced by the spec."""
-    reused_source = Path(spec.reused_source or "")
-    if not reused_source.is_absolute():
-        reused_source = (repo_root / reused_source).resolve()
+    reused_source = (repo_root / (spec.reused_source or "")).resolve()
     record["run_dir"] = str(reused_source)
     record["simulation_output_path"] = str(reused_source)
     record["status"] = "reused"
 
     if spec.reused_eval:
-        eval_path = Path(spec.reused_eval)
-        if not eval_path.is_absolute():
-            eval_path = (repo_root / eval_path).resolve()
-        record["evaluations"].append(
-            {
-                "id": "reused_eval",
-                "status": "reused",
-                "path": str(eval_path),
-                "command": [],
-                "log_path": None,
-                "return_code": None,
-                "tail": [],
-            }
-        )
+        eval_path = (repo_root / spec.reused_eval).resolve()
+        record["evaluations"].append(_eval_record("reused_eval", "reused", eval_path))
         record["eval_paths"]["reused_eval"] = str(eval_path)
 
     if spec.eval_specs and spec.re_evaluate:
         record["evaluations"] = _run_evaluations(
-            spec,
-            reused_source,
-            repo_root,
-            generated_dir,
-            timeout_seconds,
-            extra_env=exec_env,
+            spec, reused_source, repo_root, generated_dir, timeout_seconds, exec_env
         )
         record["eval_paths"] = _build_eval_paths(record["evaluations"])
 
@@ -376,66 +438,26 @@ def _run_new_spec(
     record["command"] = cmd
     record["log_path"] = str(run_log)
 
-    run_cwd = Path(spec.working_directory).expanduser() if spec.working_directory else repo_root
-    if not run_cwd.is_absolute():
-        run_cwd = repo_root / run_cwd
-    rc, tail, run_dir = _run_subprocess(
-        cmd,
-        run_cwd.resolve(),
-        run_log,
-        timeout_seconds,
-        extra_env=exec_env,
-    )
+    cwd = run_cwd(spec, repo_root)
+    rc, tail, parsed_dir = _run_subprocess(cmd, cwd, run_log, timeout_seconds, exec_env)
     record["return_code"] = rc
     record["tail"] = tail
 
-    run_dir_path: Path | None = None
-    if run_dir:
-        run_dir_path = Path(run_dir)
-        if not run_dir_path.is_absolute():
-            run_dir_path = (repo_root / run_dir_path).resolve()
-    elif spec.output_dir:
-        fallback = Path(spec.output_dir)
-        if not fallback.is_absolute():
-            fallback = (repo_root / fallback).resolve()
-        if fallback.exists():
-            run_dir_path = fallback
-
-    if rc == 0 and run_dir_path is not None:
+    # The runner resolves a relative output_dir against ITS cwd, so both the
+    # printed and the planned path are anchored there, never at the repo root.
+    run_dir = (cwd / parsed_dir).resolve() if parsed_dir else planned_run_dir(spec, repo_root)
+    if rc == 0 and run_dir is not None and run_dir.is_dir():
         record["status"] = "success"
-        record["run_dir"] = str(run_dir_path)
-        record["simulation_output_path"] = str(run_dir_path)
-
-        effective_cfg = run_dir_path / "effective_config.yaml"
-        record["lock"]["effective_config_path"] = str(effective_cfg)
-        record["lock"]["effective_config_sha256"] = _hash_file(effective_cfg)
-
-        if spec.eval_specs:
-            record["evaluations"] = _run_evaluations(
-                spec,
-                run_dir_path,
-                repo_root,
-                generated_dir,
-                timeout_seconds,
-                extra_env=exec_env,
-            )
-            record["eval_paths"] = _build_eval_paths(record["evaluations"])
-        else:
-            record["evaluations"] = []
-
-        # Idempotent-resume marker: a later `run` invocation skips this run
-        # unless --force is given.
-        write_json(
-            run_dir_path / RUN_COMPLETE_MARKER,
-            {
-                "run_id": spec.run_id,
-                "finished_at": now_iso(),
-                "effective_config_sha256": record["lock"]["effective_config_sha256"],
-                "return_code": rc,
-            },
+        _set_run_dir(record, run_dir)
+        record["evaluations"] = _run_evaluations(
+            spec, run_dir, repo_root, generated_dir, timeout_seconds, exec_env
         )
+        record["eval_paths"] = _build_eval_paths(record["evaluations"])
+        _write_complete_marker(run_dir, record)
     else:
-        record["status"] = "failed" if rc != PROCESS_TIMEOUT_RC else "timeout"
+        record["status"] = "timeout" if rc == PROCESS_TIMEOUT_RC else "failed"
+        if rc == 0:
+            record["error"] = f"runner exited 0 but its output directory {run_dir} does not exist"
 
     record["finished_at"] = now_iso()
     return record
@@ -467,85 +489,57 @@ def _load_complete_marker(run_dir: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _skipped_complete_record(spec: RunSpec, run_dir: Path, generated_dir: Path) -> dict[str, Any]:
-    """Build a repro record for a run skipped because RUN_COMPLETE.json exists."""
-    now = now_iso()
-    effective_cfg = run_dir / "effective_config.yaml"
-    record: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "run_id": spec.run_id,
-        "study": spec.study_name,
-        "hypothesis": spec.hypothesis_id,
-        "condition": spec.condition_id,
-        "sub_experiment": spec.sub_experiment,
-        "scenario": spec.scenario,
-        "seed": spec.seed,
-        "execution_mode": spec.execution_mode,
-        "started_at": now,
-        "finished_at": now,
-        "status": "skipped_complete",
-        "resolved_overrides": spec.overrides,
-        "study_id": spec.study_id,
-        "run_name": spec.run_name,
-        "planned_output_dir": spec.output_dir,
-        "command": None,
-        "log_path": None,
-        "run_dir": str(run_dir),
-        "simulation_output_path": str(run_dir),
-        "evaluations": [],
-        "eval_paths": {},
-        "reused": {"source": None, "eval": None},
-        "lock": {
-            "effective_config_sha256": _hash_file(effective_cfg),
-            "effective_config_path": str(effective_cfg),
-        },
-        "gpu_binding": None,
-        "complete_marker": _load_complete_marker(run_dir),
-    }
+def _resume_complete_spec(
+    spec: RunSpec,
+    run_dir: Path,
+    repo_root: Path,
+    generated_dir: Path,
+    timeout_seconds: int | None,
+) -> dict[str, Any]:
+    """Record a run skipped because RUN_COMPLETE.json exists, finishing its evaluators.
 
-    # Relink prior evaluator outputs (deterministic paths) so the organized
-    # tree keeps eval data for skipped runs.
+    Evaluator outputs the marker records as successful are relinked (deterministic
+    paths); a missing output, or one the marker records as failed, is re-run, so an
+    evaluator failure never sticks until ``--force`` re-runs the whole simulation.
+    Markers written before evaluator outcomes were recorded trust existing outputs.
+    """
+    record = _initialize_run_record(spec, None, now_iso(), status="skipped_complete")
+    _set_run_dir(record, run_dir)
+    marker = _load_complete_marker(run_dir) or {}
+    record["complete_marker"] = marker
+    outcomes = marker.get("evaluations") or {}
+
+    rerun: set[str] = set()
     for eval_spec in spec.eval_specs:
-        eval_output = (
-            generated_dir
-            / "eval"
-            / spec.hypothesis_id
-            / spec.condition_id
-            / spec.scenario
-            / f"seed_{spec.seed}"
-            / eval_spec.eval_id
-            / eval_spec.output_subpath
-        )
-        if not eval_output.is_file():
+        if not eval_spec.enabled:
             continue
-        record["evaluations"].append(
-            {
-                "id": eval_spec.eval_id,
-                "status": "reused",
-                "path": str(eval_output),
-                "command": [],
-                "log_path": None,
-                "return_code": None,
-                "tail": [],
-            }
+        output = _eval_output_path(generated_dir, spec, eval_spec)
+        if output.is_file() and outcomes.get(eval_spec.eval_id, "success") == "success":
+            record["evaluations"].append(_eval_record(eval_spec.eval_id, "reused", output))
+        else:
+            rerun.add(eval_spec.eval_id)
+    if rerun:
+        record["evaluations"] += _run_evaluations(
+            spec, run_dir, repo_root, generated_dir, timeout_seconds, only=rerun
         )
-        record["eval_paths"][eval_spec.eval_id] = str(eval_output)
+        _write_complete_marker(run_dir, record)
 
+    record["eval_paths"] = _build_eval_paths(record["evaluations"])
+    record["finished_at"] = now_iso()
     return record
 
 
 def partition_completed_runs(
     run_specs: list[RunSpec],
     repo_root: Path,
-    generated_dir: Path,
     force: bool,
-) -> tuple[list[RunSpec], list[dict[str, Any]]]:
-    """Split specs into pending runs and records for already-complete runs."""
+) -> tuple[list[RunSpec], list[tuple[RunSpec, Path]]]:
+    """Split specs into pending runs and ``(spec, run_dir)`` pairs already complete."""
     if force:
         return list(run_specs), []
 
     pending: list[RunSpec] = []
-    skipped: list[dict[str, Any]] = []
+    complete: list[tuple[RunSpec, Path]] = []
     for spec in run_specs:
         run_dir = planned_run_dir(spec, repo_root)
         if (
@@ -553,38 +547,69 @@ def partition_completed_runs(
             and run_dir is not None
             and (run_dir / RUN_COMPLETE_MARKER).is_file()
         ):
-            skipped.append(_skipped_complete_record(spec, run_dir, generated_dir))
+            complete.append((spec, run_dir))
         else:
             pending.append(spec)
-    return pending, skipped
+    return pending, complete
+
+
+def _set_aside_stale_run_dir(spec: RunSpec, repo_root: Path, force: bool) -> Path | None:
+    """Move a planned run directory the runtime would refuse to start into.
+
+    The runtime refuses a fresh start into a non-empty output directory, so a run
+    that died before its first checkpoint could never be retried there. Such a
+    directory (or, under ``--force``, any non-empty one) is renamed to
+    ``<dir>.stale-<timestamp>`` — kept, never deleted. A directory holding a
+    checkpoint is left alone: the runtime auto-resumes from it.
+    """
+    run_dir = planned_run_dir(spec, repo_root)
+    if spec.execution_mode != "run" or run_dir is None or not run_dir.is_dir():
+        return None
+    if not any(run_dir.iterdir()) or (not force and _find_latest_checkpoint(run_dir)):
+        return None
+    stale = run_dir.with_name(f"{run_dir.name}.stale-{now_iso()}")
+    run_dir.rename(stale)
+    return stale
 
 
 def execute_pending_runs(
     pending_specs: list[RunSpec],
-    skipped_records: list[dict[str, Any]],
+    complete_runs: list[tuple[RunSpec, Path]],
     repo_root: Path,
     generated_dir: Path,
     timeout_seconds: int | None,
     max_concurrent: int,
     gpu_bindings: dict[str, str],
     lock_jsonl: Path,
+    *,
+    force: bool = False,
 ) -> list[dict[str, Any]]:
     """Run the pending specs concurrently, streaming each record to the lock JSONL.
 
-    Already-complete (skipped) records are emitted first, then each pending spec is
-    run via ``_run_one_spec`` in a bounded thread pool; a worker exception is turned
-    into a failed record rather than aborting the study.
+    Already-complete runs are recorded (finishing any missing evaluators) and each
+    pending spec is run via ``_run_one_spec`` in the same bounded pool; a worker
+    exception becomes a failed record rather than aborting the study. An interrupt
+    kills every live run's process group before propagating. A pending run's
+    unresumable leftover directory is set aside first
+    (:func:`_set_aside_stale_run_dir`); the record notes where it went.
     """
     records: list[dict[str, Any]] = []
     write_lock = threading.Lock()
-
-    for record in skipped_records:
-        records.append(record)
-        append_jsonl_line(lock_jsonl, record, lock=write_lock)
-        print(f"[{record.get('status', 'unknown'):>7}] {record.get('run_id')}")
+    set_aside: dict[str, str] = {}
+    for spec in pending_specs:
+        stale = _set_aside_stale_run_dir(spec, repo_root, force)
+        if stale is not None:
+            set_aside[spec.run_id] = str(stale)
+            print(f"[  moved] {spec.run_id}: unresumable run dir set aside as {stale}")
 
     with ThreadPoolExecutor(max_workers=max_concurrent) as pool:
         future_map = {
+            pool.submit(
+                _resume_complete_spec, spec, run_dir, repo_root, generated_dir, timeout_seconds
+            ): spec
+            for spec, run_dir in complete_runs
+        }
+        future_map |= {
             pool.submit(
                 _run_one_spec,
                 spec,
@@ -595,27 +620,24 @@ def execute_pending_runs(
             ): spec
             for spec in pending_specs
         }
-        for future in as_completed(future_map):
-            spec = future_map[future]
-            try:
-                record = future.result()
-            except Exception as e:  # pragma: no cover
-                record = {
-                    "schema_version": SCHEMA_VERSION,
-                    "run_id": spec.run_id,
-                    "study": spec.study_name,
-                    "hypothesis": spec.hypothesis_id,
-                    "condition": spec.condition_id,
-                    "scenario": spec.scenario,
-                    "seed": spec.seed,
-                    "execution_mode": spec.execution_mode,
-                    "status": "failed",
-                    "error": str(e),
-                    "finished_at": now_iso(),
-                }
-            records.append(record)
-            append_jsonl_line(lock_jsonl, record, lock=write_lock)
-            print(f"[{record.get('status', 'unknown'):>7}] {record.get('run_id')}")
+        try:
+            for future in as_completed(future_map):
+                spec = future_map[future]
+                try:
+                    record = future.result()
+                except Exception as e:  # pragma: no cover
+                    record = _initialize_run_record(spec, None, now_iso(), status="failed")
+                    record["error"] = str(e)
+                    record["finished_at"] = now_iso()
+                if spec.run_id in set_aside:
+                    record["set_aside_dir"] = set_aside[spec.run_id]
+                records.append(record)
+                append_jsonl_line(lock_jsonl, record, lock=write_lock)
+                print(f"[{record.get('status', 'unknown'):>7}] {record.get('run_id')}")
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            _terminate_live_processes()
+            raise
 
     return records
 
@@ -633,10 +655,12 @@ def resolve_gpu_ids_for_run() -> list[str]:
     return []
 
 
-def _wait_for_ready_url(url: str, timeout_seconds: int) -> None:
+def _wait_for_ready_url(url: str, timeout_seconds: int, server: subprocess.Popen[str]) -> None:
     deadline = time.monotonic() + timeout_seconds
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"Server hook exited with code {server.returncode} before {url}")
         try:
             with urllib.request.urlopen(url, timeout=5) as response:
                 if 200 <= int(response.status) < 500:
@@ -648,6 +672,17 @@ def _wait_for_ready_url(url: str, timeout_seconds: int) -> None:
     raise RuntimeError(f"Server hook did not become ready at {url}{detail}")
 
 
+def with_setup(command: list[str], setup_command: str | None) -> list[str]:
+    """Run ``command`` in the SAME login shell as ``setup_command``.
+
+    A setup run in its own shell loses everything it sets up (``module load``,
+    ``source .venv/bin/activate``) before the command starts.
+    """
+    if not setup_command:
+        return command
+    return ["bash", "-lc", f'{{ {setup_command}\n}} && exec "$@"', "bash", *command]
+
+
 def run_command_with_optional_hooks(
     command: list[str],
     cwd: str,
@@ -656,29 +691,32 @@ def run_command_with_optional_hooks(
     server_ready_url: str | None,
     server_timeout_seconds: int,
 ) -> int:
-    """Run one submitted study command with user-owned setup/server hooks."""
+    """Run one submitted study command with user-owned setup/server hooks.
+
+    The setup command prefixes both the server and the study command in their own
+    shells, so its environment applies to each. The server leads its own process
+    group, killed as a whole on teardown so nothing it spawned is orphaned.
+    """
     server_proc: subprocess.Popen[str] | None = None
     try:
-        if setup_command:
-            subprocess.run(setup_command, cwd=cwd, shell=True, check=True, text=True)
         if server_command:
             server_proc = subprocess.Popen(
-                server_command,
+                with_setup(["bash", "-lc", server_command], setup_command),
                 cwd=cwd,
-                shell=True,
                 text=True,
                 start_new_session=True,
             )
             if server_ready_url:
-                _wait_for_ready_url(server_ready_url, server_timeout_seconds)
-        result = subprocess.run(command, cwd=cwd, check=False, text=True)
+                _wait_for_ready_url(server_ready_url, server_timeout_seconds, server_proc)
+        result = subprocess.run(with_setup(command, setup_command), cwd=cwd, check=False)
         if result.returncode != 0:
             raise subprocess.CalledProcessError(result.returncode, command)
         return int(result.returncode)
     finally:
-        if server_proc is not None and server_proc.poll() is None:
-            server_proc.terminate()
+        if server_proc is not None:
+            _kill_process_group(server_proc, signal.SIGTERM)
             try:
                 server_proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                server_proc.kill()
+                _kill_process_group(server_proc)
+                server_proc.wait()

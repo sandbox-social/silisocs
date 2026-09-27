@@ -9,7 +9,11 @@ from typing import Any, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class
+from silisocs.runtime.class_loading import (
+    instantiate_with_supported_kwargs,
+    load_class,
+    slot_parts,
+)
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.interventions import InterventionSchedule
 from silisocs.simulation_engines.policies.factory import (
@@ -34,28 +38,20 @@ from silisocs.simulation_engines.policies.steps import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _slot_to_mapping(slot: Any, *, default: Mapping[str, Any]) -> dict[str, Any]:
+def _engine_slot(engine_cfg: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    """``sim.engine.<name>`` as a slot mapping (``{}`` when unset: the built-in default)."""
+    slot = engine_cfg.get(name)
     if slot is None:
-        return dict(default)
-    if isinstance(slot, DictConfig):
-        slot = OmegaConf.to_container(slot, resolve=True)
+        return {}
     if not isinstance(slot, Mapping):
-        raise ValueError("Engine slot config must be a mapping.")
-    cfg = dict(slot)
-    cfg.setdefault("class_path", None)
-    cfg.setdefault("params", {})
-    return cfg
+        raise ValueError(f"sim.engine.{name} must be a mapping.")
+    return slot
 
 
 def _build_loop_strategy(loop_cfg: Mapping[str, Any]) -> Any:
-    class_path = str(loop_cfg.get("class_path") or "").strip()
-    params = dict(loop_cfg.get("params") or {})
-    if class_path:
-        return instantiate_with_supported_kwargs(
-            load_class(class_path), params, config_path="sim.engine.loop.params"
-        )
-    built_in = str(loop_cfg.get("built_in") or "fixed_steps").strip()
-    strategy_cls = _LOOP_STRATEGIES.get(built_in)
+    built_in, class_path, params = slot_parts(loop_cfg)
+    built_in = built_in or "fixed_steps"
+    strategy_cls = load_class(class_path) if class_path else _LOOP_STRATEGIES.get(built_in)
     if strategy_cls is None:
         raise ValueError(f"Unknown sim.engine.loop.built_in='{built_in}'.")
     return instantiate_with_supported_kwargs(
@@ -148,8 +144,7 @@ def _build_step_strategy(
     flow_chains: Mapping[str, Any] | None = None,
     seed: int = 0,
 ) -> Any:
-    class_path = str(step_cfg.get("class_path") or "").strip()
-    params = dict(step_cfg.get("params") or {})
+    built_in, class_path, params = slot_parts(step_cfg)
     chains = dict(flow_chains or {})
     if class_path:
         strategy = instantiate_with_supported_kwargs(
@@ -169,7 +164,7 @@ def _build_step_strategy(
             strategy.seed = seed
         return strategy
     _reject_retired_chain_execution(params)
-    built_in = str(step_cfg.get("built_in") or "base").strip()
+    built_in = built_in or "base"
     flow_order = _resolve_flow_order(params)
     flow_turn_policies = build_flow_turn_policies(params.get("flow_turn_policies"))
     strategy_cls = _STEP_STRATEGIES.get(built_in)
@@ -248,14 +243,6 @@ def _reject_retired_chain_execution(params: Mapping[str, Any]) -> None:
         )
 
 
-def _build_turn_policy(engine_cfg: Mapping[str, Any]) -> Any:
-    turn_policy_cfg = _slot_to_mapping(
-        engine_cfg.get("turn_policy"),
-        default={"built_in": "single_action", "class_path": None, "params": {}},
-    )
-    return build_turn_policy(turn_policy_cfg)
-
-
 def build_engine(
     cfg: DictConfig,
     flow_chains: Mapping[str, Any] | None = None,
@@ -285,61 +272,58 @@ def build_engine(
         raise ValueError("`sim.engine` must be a mapping.")
 
     class_path = str(engine_cfg.get("class_path") or "").strip()
-    loop_cfg = _slot_to_mapping(
-        engine_cfg.get("loop"),
-        default={"built_in": "fixed_steps", "class_path": None, "params": {}},
-    )
-    step_cfg = _slot_to_mapping(
-        engine_cfg.get("step"),
-        default={"built_in": "base", "class_path": None, "params": {}},
-    )
-    turn_policy = _build_turn_policy(engine_cfg)
+    loop_cfg = _engine_slot(engine_cfg, "loop")
+    step_cfg = _engine_slot(engine_cfg, "step")
+    step_built_in, _, step_params = slot_parts(step_cfg)
+    turn_policy = build_turn_policy(_engine_slot(engine_cfg, "turn_policy"))
     # Turn executor: threads (default) or asyncio; value validated by the engine.
     executor = str(engine_cfg.get("executor") or "threads")
     # Branch routers and participation policies derive replay-stable per-agent
     # decisions from the run seed.
     seed = int(OmegaConf.select(cfg, "seed", default=0) or 0)
     participation = build_participation_policy(
-        _slot_to_mapping(
-            engine_cfg.get("participation"),
-            default={"built_in": "all", "class_path": None, "params": {}},
-        ),
-        sim_roles=sim_roles,
+        _engine_slot(engine_cfg, "participation"), sim_roles=sim_roles
     )
     # Optional top-level ``interventions`` schedule (empty/absent = no-op).
     interventions = InterventionSchedule.parse(cfg, sim_roles=sim_roles)
 
+    engine_params = dict(engine_cfg.get("params") or {})
     if class_path:
         cls = load_class(class_path)
+        # User params are strict (an unknown key fails at build); the standard
+        # kwargs are injected only where the custom engine declares them.
         return instantiate_with_supported_kwargs(
             cls,
             {
+                **engine_params,
                 "config": cfg,
                 "loop_strategy": _build_loop_strategy(loop_cfg),
                 "step_strategy": _build_step_strategy(step_cfg, flow_chains, seed),
                 "turn_policy": turn_policy,
-                "gm_turn_policies": build_gm_turn_policies(
-                    dict(step_cfg.get("params") or {}).get("gm_turn_policies")
-                ),
+                "gm_turn_policies": build_gm_turn_policies(step_params.get("gm_turn_policies")),
                 "gm_concurrency_caps": build_gm_concurrency_caps(
-                    dict(step_cfg.get("params") or {}).get("gm_concurrency_caps")
+                    step_params.get("gm_concurrency_caps")
                 ),
                 "participation": participation,
                 "interventions": interventions,
                 "seed": seed,
                 "executor": executor,
             },
-            config_path="sim.engine",
+            strict_keys=engine_params.keys(),
+            config_path="sim.engine.params",
+        )
+    if engine_params:
+        raise ValueError(
+            f"sim.engine.params {sorted(engine_params)} is only for a custom engine "
+            "(sim.engine.class_path); the built-in engine takes no params."
         )
 
-    step_built_in = str(step_cfg.get("built_in") or "base").strip()
-    step_params = dict(step_cfg.get("params") or {})
+    step_built_in = step_built_in or "base"
     if step_built_in in {"base", "sequential"} and step_params.get("flow_turn_policies"):
-        _LOGGER.warning(
-            "sim.engine.step.params.flow_turn_policies is set but step.built_in=%r does not group "
-            "agents by flow; per-flow turn policies are ignored. Use built_in 'flow' or a "
-            "'multi_gm' strategy.",
-            step_built_in,
+        raise ValueError(
+            "sim.engine.step.params.flow_turn_policies is set but step.built_in="
+            f"{step_built_in!r} does not group agents by flow, so it would be ignored. Use "
+            "built_in 'flow' or a 'multi_gm' strategy."
         )
     # One engine; the traversal is chosen entirely by the step strategy.
     # ``_build_step_strategy`` resolves base/sequential/flow/multi_gm* (and any custom

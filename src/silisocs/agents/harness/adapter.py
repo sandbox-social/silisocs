@@ -24,16 +24,14 @@ from silisocs.agents.harness.types import HarnessTurnResult
 
 @dataclass(frozen=True)
 class HarnessTurnRequest:
-    """Everything an adapter needs to run one turn.
-
-    ``surface`` is ``None`` only for tool-free one-shot text turns (e.g. seed-post
-    initialization) — a normal turn always carries the acting agent's Tool Bridge.
+    """Everything an adapter needs to run one turn, including the acting agent's Tool
+    Bridge (one-shot questions -- probes, seed posts -- take the probe path instead).
     """
 
     agent_name: str
     prompt: str
+    surface: ToolSurface
     observations: str = ""
-    surface: ToolSurface | None = None
 
 
 @dataclass(frozen=True)

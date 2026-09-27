@@ -10,8 +10,6 @@ from typing import Any
 
 from silisocs.environments.backends.social.sqlite_engine import SqliteSocialEngineBase
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("TwitterLikePlatform")
 
 
@@ -97,6 +95,8 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         # Home-feed fan-out reads are `user_id IN (...) ORDER BY id DESC LIMIT k`;
         # this composite serves both the membership filter and the id ordering.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_user_id_desc ON posts(user_id, id DESC)")
+        # Reply-tree walks (viewer thread/replies routes) filter on reply_to_id.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_reply_to ON posts(reply_to_id)")
         # FTS-friendly index could be added, but simple glob/like is often fine on local DBs
 
         # Follows table (Many-to-Many)
@@ -165,7 +165,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             search_term = f"%{query}%"
             rows = conn.execute(
                 "SELECT * FROM users WHERE username LIKE ? OR bio LIKE ? LIMIT ?",
-                (search_term, search_term, limit),
+                (search_term, search_term, self._limit(limit)),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -182,191 +182,207 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 ORDER BY p.id DESC
                 LIMIT ?
                 """,
-                (search_term, limit),
+                (search_term, self._limit(limit)),
             ).fetchall()
             return self._parse_posts(rows)
 
     # --- Actions ---
+    #
+    # Each write runs as ONE atomic unit on the single write path (``_run_write``):
+    # its existence checks and its writes commit together, so a concurrent
+    # duplicate cannot slip between check and write. A ``ValueError`` is a
+    # rejection the acting agent sees; ``False`` is an idempotent no-op.
+
+    def _require_user(self, username: str) -> int:
+        user_id = self.get_user_id(username)
+        if not user_id:
+            raise ValueError(f"User {username} not found")
+        return user_id
+
+    @staticmethod
+    def _original_post(conn: sqlite3.Connection, post_id: int) -> sqlite3.Row:
+        """Return the post a reaction targets: a plain repost resolves to its original."""
+        query = "SELECT id, user_id, type, quote_of_id FROM posts WHERE id = ?"
+        row = conn.execute(query, (post_id,)).fetchone()
+        if row is not None and row["type"] == "repost" and row["quote_of_id"]:
+            row = conn.execute(query, (row["quote_of_id"],)).fetchone()
+        if row is None:
+            raise ValueError(f"Post {post_id} not found")
+        return row
+
+    @staticmethod
+    def _notify(
+        conn: sqlite3.Connection,
+        target_user_id: int,
+        source_user_id: int,
+        action: str,
+        post_id: Any,
+    ) -> None:
+        """Record a notification for ``target_user_id`` (none for acting on oneself)."""
+        if target_user_id != source_user_id:
+            conn.execute(
+                "INSERT INTO activities (target_user_id, source_user_id, action_type, post_id, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (target_user_id, source_user_id, action, post_id, time.time()),
+            )
 
     def create_post(
         self, username: str, content: str, reply_to_id: int | None = None, sync: bool = True
     ) -> Any:
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError(f"User {username} not found")
+        user_id = self._require_user(username)
 
-        queries = [
-            (
-                "INSERT INTO posts (user_id, content, created_at, type, reply_to_id) VALUES (?, ?, ?, 'post', ?)",
-                (user_id, content, time.time(), reply_to_id),
-            ),
-            ("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?", (user_id,)),
-        ]
-        if reply_to_id:
-            # Validate the parent BEFORE inserting, like the sibling
-            # repost/quote_repost paths. Without this a hallucinated id reached
-            # the INSERT and (with PRAGMA foreign_keys=ON) raised
-            # sqlite3.IntegrityError, which the invoke layer counts as a backend
-            # bug and which discards the agent's whole turn. A bad id is an agent
-            # mistake: reject it as an ordinary uncommitted ValueError.
-            with self.get_connection() as conn:
-                target_user = conn.execute(
+        def work(conn: sqlite3.Connection) -> int:
+            parent = None
+            if reply_to_id is not None:
+                parent = conn.execute(
                     "SELECT user_id FROM posts WHERE id = ?", (reply_to_id,)
                 ).fetchone()
-            if not target_user:
-                raise ValueError(f"Post {reply_to_id} not found")
-
-            queries.append(
-                ("UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?", (reply_to_id,))
-            )
-            # Notification for reply
-            if target_user["user_id"] != user_id:
-                queries.append(
-                    (
-                        "INSERT INTO activities (target_user_id, source_user_id, action_type, post_id, created_at) VALUES (?, ?, 'reply', ?, ?)",
-                        (target_user["user_id"], user_id, reply_to_id, time.time()),
-                    )
+                if not parent:
+                    raise ValueError(f"Post {reply_to_id} not found")
+            post_id = conn.execute(
+                "INSERT INTO posts (user_id, content, created_at, type, reply_to_id) "
+                "VALUES (?, ?, ?, 'post', ?)",
+                (user_id, content, time.time(), reply_to_id),
+            ).lastrowid
+            conn.execute("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?", (user_id,))
+            if parent is not None:
+                conn.execute(
+                    "UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?", (reply_to_id,)
                 )
+                self._notify(conn, parent["user_id"], user_id, "reply", reply_to_id)
+            return int(post_id or 0)
 
-        return self._execute_write(queries, sync=sync)
+        return self._run_write(work, sync=sync)
+
+    def _share(self, username: str, post_id: int, content: str, kind: str, sync: bool) -> Any:
+        """Create a repost (``kind='repost'``) or quote (``'quote'``) of a post's original."""
+        user_id = self._require_user(username)
+
+        def work(conn: sqlite3.Connection) -> int:
+            original = self._original_post(conn, post_id)
+            if (
+                kind == "repost"
+                and conn.execute(
+                    "SELECT 1 FROM posts WHERE user_id = ? AND type = 'repost' AND quote_of_id = ?",
+                    (user_id, original["id"]),
+                ).fetchone()
+            ):
+                raise ValueError(f"Post {original['id']} is already reposted")
+            new_id = conn.execute(
+                "INSERT INTO posts (user_id, content, created_at, type, quote_of_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, content, time.time(), kind, original["id"]),
+            ).lastrowid
+            conn.execute(
+                "UPDATE posts SET reposts_count = reposts_count + 1 WHERE id = ?", (original["id"],)
+            )
+            conn.execute("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?", (user_id,))
+            self._notify(conn, original["user_id"], user_id, kind, original["id"])
+            return int(new_id or 0)
+
+        return self._run_write(work, sync=sync)
 
     def repost(self, username: str, post_id: int, sync: bool = True) -> Any:
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError(f"User {username} not found")
-
-        with self.get_connection() as conn:
-            orig = conn.execute("SELECT user_id FROM posts WHERE id = ?", (post_id,)).fetchone()
-            if not orig:
-                raise ValueError(f"Post {post_id} not found")
-
-        queries = [
-            (
-                "INSERT INTO posts (user_id, content, created_at, type, quote_of_id) VALUES (?, ?, ?, 'repost', ?)",
-                (user_id, "", time.time(), post_id),
-            ),
-            ("UPDATE posts SET reposts_count = reposts_count + 1 WHERE id = ?", (post_id,)),
-            ("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?", (user_id,)),
-        ]
-
-        # Notification for repost
-        if orig["user_id"] != user_id:
-            queries.append(
-                (
-                    "INSERT INTO activities (target_user_id, source_user_id, action_type, post_id, created_at) VALUES (?, ?, 'repost', ?, ?)",
-                    (orig["user_id"], user_id, post_id, time.time()),
-                )
-            )
-
-        return self._execute_write(queries, sync=sync)
+        return self._share(username, post_id, "", "repost", sync)
 
     def quote_repost(self, username: str, post_id: int, content: str, sync: bool = True) -> Any:
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError(f"User {username} not found")
+        return self._share(username, post_id, content, "quote", sync)
 
-        with self.get_connection() as conn:
-            orig = conn.execute("SELECT user_id FROM posts WHERE id = ?", (post_id,)).fetchone()
-            if not orig:
-                raise ValueError(f"Post {post_id} not found")
+    def _react(self, username: str, post_id: int, table: str, opposite: str) -> bool:
+        """Add a like (``table='likes'``) or dislike, clearing the opposite reaction.
 
-        queries = [
-            (
-                "INSERT INTO posts (user_id, content, created_at, type, quote_of_id) VALUES (?, ?, ?, 'quote', ?)",
-                (user_id, content, time.time(), post_id),
-            ),
-            ("UPDATE posts SET reposts_count = reposts_count + 1 WHERE id = ?", (post_id,)),
-            ("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?", (user_id,)),
-        ]
+        Returns False when the reaction already exists.
+        """
+        user_id = self._require_user(username)
 
-        if orig["user_id"] != user_id:
-            queries.append(
-                (
-                    "INSERT INTO activities (target_user_id, source_user_id, action_type, post_id, created_at) VALUES (?, ?, 'quote', ?, ?)",
-                    (orig["user_id"], user_id, post_id, time.time()),
+        def work(conn: sqlite3.Connection) -> bool:
+            original = self._original_post(conn, post_id)
+            target = original["id"]
+            if not conn.execute(
+                f"INSERT OR IGNORE INTO {table} (user_id, post_id, created_at) VALUES (?, ?, ?)",
+                (user_id, target, time.time()),
+            ).rowcount:
+                return False
+            conn.execute(
+                f"UPDATE posts SET {table}_count = {table}_count + 1 WHERE id = ?", (target,)
+            )
+            if conn.execute(
+                f"DELETE FROM {opposite} WHERE user_id = ? AND post_id = ?", (user_id, target)
+            ).rowcount:
+                conn.execute(
+                    f"UPDATE posts SET {opposite}_count = MAX(0, {opposite}_count - 1) WHERE id = ?",
+                    (target,),
                 )
+            if table == "likes":
+                self._notify(conn, original["user_id"], user_id, "like", target)
+            return True
+
+        return bool(self._run_write(work))
+
+    def _unreact(self, username: str, post_id: int, table: str) -> bool:
+        """Remove a like or dislike; False when there was none to remove."""
+        user_id = self._require_user(username)
+
+        def work(conn: sqlite3.Connection) -> bool:
+            target = self._original_post(conn, post_id)["id"]
+            if not conn.execute(
+                f"DELETE FROM {table} WHERE user_id = ? AND post_id = ?", (user_id, target)
+            ).rowcount:
+                return False
+            conn.execute(
+                f"UPDATE posts SET {table}_count = MAX(0, {table}_count - 1) WHERE id = ?",
+                (target,),
+            )
+            return True
+
+        return bool(self._run_write(work))
+
+    def like(self, username: str, post_id: int) -> bool:
+        return self._react(username, post_id, "likes", "dislikes")
+
+    def unlike(self, username: str, post_id: int) -> bool:
+        return self._unreact(username, post_id, "likes")
+
+    # ``unlike_post`` is the extended-action spelling of ``unlike``.
+    unlike_post = unlike
+
+    def dislike_post(self, username: str, post_id: int) -> bool:
+        """Add a dislike (negative reaction) to a post, replacing a like."""
+        return self._react(username, post_id, "dislikes", "likes")
+
+    def undo_dislike_post(self, username: str, post_id: int) -> bool:
+        """Remove a dislike from a post."""
+        return self._unreact(username, post_id, "dislikes")
+
+    @staticmethod
+    def _recount_follows(conn: sqlite3.Connection, *user_ids: int) -> None:
+        for user_id in user_ids:
+            conn.execute(
+                "UPDATE users SET "
+                "following_count = (SELECT COUNT(*) FROM follows WHERE follower_id = ?), "
+                "followers_count = (SELECT COUNT(*) FROM follows WHERE followee_id = ?) "
+                "WHERE id = ?",
+                (user_id, user_id, user_id),
             )
 
-        return self._execute_write(queries, sync=sync)
-
-    def like(self, username: str, post_id: int, sync: bool = True):
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError(f"User {username} not found")
-
-        with self.get_connection() as conn:
-            orig = conn.execute("SELECT user_id FROM posts WHERE id = ?", (post_id,)).fetchone()
-            if not orig:
-                raise ValueError(f"Post {post_id} not found")
-
-        queries = [
-            (
-                "INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)",
-                (user_id, post_id, time.time()),
-            ),
-            ("UPDATE posts SET likes_count = likes_count + 1 WHERE id = ?", (post_id,)),
-        ]
-
-        if orig["user_id"] != user_id:
-            queries.append(
-                (
-                    "INSERT INTO activities (target_user_id, source_user_id, action_type, post_id, created_at) VALUES (?, ?, 'like', ?, ?)",
-                    (orig["user_id"], user_id, post_id, time.time()),
-                )
-            )
-
-        try:
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
-            return False  # Already liked
-
-    def unlike(self, username: str, post_id: int, sync: bool = True):
-        user_id = self.get_user_id(username)
-        if not user_id:
-            raise ValueError(f"User {username} not found")
-
-        # Only decrement when a like actually exists, and clamp at zero, so an
-        # unlike on a never-liked post (or a double-unlike) cannot drive
-        # likes_count negative. Mirrors unlike_post().
-        with self.get_connection() as conn:
-            existing = conn.execute(
-                "SELECT 1 FROM likes WHERE user_id = ? AND post_id = ?",
-                (user_id, post_id),
-            ).fetchone()
-        if not existing:
-            return False
-
-        queries = [
-            ("DELETE FROM likes WHERE user_id = ? AND post_id = ?", (user_id, post_id)),
-            ("UPDATE posts SET likes_count = MAX(0, likes_count - 1) WHERE id = ?", (post_id,)),
-        ]
-        return self._execute_write(queries, sync=sync)
-
-    def follow(self, username: str, target_username: str, sync: bool = True):
-        follower_id = self.get_user_id(username)
-        followee_id = self.get_user_id(target_username)
-        if not follower_id or not followee_id:
-            raise ValueError("User not found")
+    def follow(self, username: str, target_username: str, sync: bool = True) -> Any:
+        """Follow a user; False for a self-follow or an existing follow."""
+        follower_id = self._require_user(username)
+        followee_id = self._require_user(target_username)
         if follower_id == followee_id:
             return False
 
-        queries = [
-            (
-                "INSERT INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)",
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute(
+                "INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)",
                 (follower_id, followee_id, time.time()),
-            ),
-            ("UPDATE users SET following_count = following_count + 1 WHERE id = ?", (follower_id,)),
-            ("UPDATE users SET followers_count = followers_count + 1 WHERE id = ?", (followee_id,)),
-            (
-                "INSERT INTO activities (target_user_id, source_user_id, action_type, created_at) VALUES (?, ?, 'follow', ?)",
-                (followee_id, follower_id, time.time()),
-            ),
-        ]
+            ).rowcount:
+                return False
+            self._recount_follows(conn, follower_id, followee_id)
+            self._notify(conn, followee_id, follower_id, "follow", None)
+            return True
 
-        try:
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
-            return False
+        return self._run_write(work, sync=sync)
 
     def add_follows(self, edges: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
         """Bulk-apply follow edges in ONE queued transaction (init fast path).
@@ -424,53 +440,65 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         self._execute_write(queries, sync=True)
         return applied
 
-    def unfollow(self, username: str, target_username: str, sync: bool = True):
-        follower_id = self.get_user_id(username)
-        followee_id = self.get_user_id(target_username)
-        if not follower_id or not followee_id:
-            raise ValueError("User not found")
+    def unfollow(self, username: str, target_username: str, sync: bool = True) -> Any:
+        """Unfollow a user; False when not following them."""
+        follower_id = self._require_user(username)
+        followee_id = self._require_user(target_username)
 
-        queries = [
-            (
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute(
                 "DELETE FROM follows WHERE follower_id = ? AND followee_id = ?",
                 (follower_id, followee_id),
-            ),
-            ("UPDATE users SET following_count = following_count - 1 WHERE id = ?", (follower_id,)),
-            ("UPDATE users SET followers_count = followers_count - 1 WHERE id = ?", (followee_id,)),
-        ]
-        return self._execute_write(queries, sync=sync)
+            ).rowcount:
+                return False
+            self._recount_follows(conn, follower_id, followee_id)
+            return True
 
-    def block(self, username: str, target_username: str, sync: bool = True):
-        blocker_id = self.get_user_id(username)
-        blocked_id = self.get_user_id(target_username)
-        if not blocker_id or not blocked_id:
-            raise ValueError("User not found")
+        return self._run_write(work, sync=sync)
 
-        queries = [
-            (
-                "INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
-                (blocker_id, blocked_id, time.time()),
-            ),
-            # Delete follows
-            (
-                "DELETE FROM follows WHERE follower_id = ? AND followee_id = ?",
-                (blocker_id, blocked_id),
-            ),
-            (
-                "DELETE FROM follows WHERE follower_id = ? AND followee_id = ?",
-                (blocked_id, blocker_id),
-            ),
-        ]
-
-        try:
-            return self._execute_write(queries, sync=sync)
-        except sqlite3.IntegrityError:
+    def block(self, username: str, target_username: str, sync: bool = True) -> Any:
+        """Block a user (dropping follows both ways); False for self or an existing block."""
+        blocker_id = self._require_user(username)
+        blocked_id = self._require_user(target_username)
+        if blocker_id == blocked_id:
             return False
+
+        def work(conn: sqlite3.Connection) -> bool:
+            if not conn.execute(
+                "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+                (blocker_id, blocked_id, time.time()),
+            ).rowcount:
+                return False
+            conn.execute(
+                "DELETE FROM follows WHERE (follower_id = ? AND followee_id = ?) "
+                "OR (follower_id = ? AND followee_id = ?)",
+                (blocker_id, blocked_id, blocked_id, blocker_id),
+            )
+            self._recount_follows(conn, blocker_id, blocked_id)
+            return True
+
+        return self._run_write(work, sync=sync)
 
     # --- Timelines and Feeds ---
 
     def _parse_posts(self, rows) -> list[dict]:
         posts = []
+        # A repost row stores no text of its own: attach the shared post's author
+        # and content (quotes too) so a timeline shows what was shared.
+        quoted_ids = sorted({row["quote_of_id"] for row in rows if row["quote_of_id"]})
+        quoted: dict[int, sqlite3.Row] = {}
+        if quoted_ids:
+            with self.get_connection() as conn:
+                for chunk in self._iter_in_chunks(quoted_ids):
+                    placeholders = ",".join("?" * len(chunk))
+                    quoted.update(
+                        (r["id"], r)
+                        for r in conn.execute(
+                            "SELECT p.id, p.content, u.username FROM posts p "
+                            f"JOIN users u ON p.user_id = u.id WHERE p.id IN ({placeholders})",
+                            chunk,
+                        )
+                    )
         for row in rows:
             post = Post(
                 id=row["id"],
@@ -488,7 +516,12 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                     "%Y-%m-%d %H:%M:%S", time.localtime(row["created_at"])
                 ),
             )
-            posts.append(post.to_dict())
+            post_dict = post.to_dict()
+            original = quoted.get(row["quote_of_id"])
+            if original is not None:
+                post_dict["quoted_username"] = original["username"]
+                post_dict["quoted_content"] = original["content"]
+            posts.append(post_dict)
         return posts
 
     # Separation of Feeds using a router pattern!
@@ -496,6 +529,8 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         self, feed_type: str, username: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
         """Generic feed router. Returns dict with 'posts' and 'next_cursor'"""
+        if "limit" in kwargs:
+            kwargs["limit"] = self._limit(kwargs["limit"])
         if feed_type == "chronological_home":
             assert username is not None, "username required for chronological_home feed"
             return self._feed_chronological_home(username, **kwargs)
@@ -634,107 +669,6 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         )
 
     # ================================================================ #
-    # Extended social methods
-    # ================================================================ #
-
-    def dislike_post(self, username: str, post_id: int) -> bool:
-        """Add a dislike (negative reaction) to a post."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                if not user_id:
-                    return False
-
-                # Check if already disliked
-                cursor = conn.execute(
-                    "SELECT 1 FROM dislikes WHERE user_id = ? AND post_id = ?",
-                    (user_id, post_id),
-                )
-                if cursor.fetchone():
-                    return False
-
-                # Add dislike
-                now = time.time()
-                conn.execute(
-                    "INSERT INTO dislikes (user_id, post_id, created_at) VALUES (?, ?, ?)",
-                    (user_id, post_id, now),
-                )
-                # Update post dislike count
-                conn.execute(
-                    "UPDATE posts SET dislikes_count = dislikes_count + 1 WHERE id = ?",
-                    (post_id,),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error disliking post {post_id}: {e}")
-            return False
-
-    def unlike_post(self, username: str, post_id: int) -> bool:
-        """Remove a like from a post."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                if not user_id:
-                    return False
-
-                # Check if like exists
-                cursor = conn.execute(
-                    "SELECT 1 FROM likes WHERE user_id = ? AND post_id = ?",
-                    (user_id, post_id),
-                )
-                if not cursor.fetchone():
-                    return False
-
-                # Remove like
-                conn.execute(
-                    "DELETE FROM likes WHERE user_id = ? AND post_id = ?",
-                    (user_id, post_id),
-                )
-                # Decrement like count
-                conn.execute(
-                    "UPDATE posts SET likes_count = MAX(0, likes_count - 1) WHERE id = ?",
-                    (post_id,),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error unliking post {post_id}: {e}")
-            return False
-
-    def undo_dislike_post(self, username: str, post_id: int) -> bool:
-        """Remove a dislike from a post."""
-        try:
-            with self.get_connection() as conn:
-                user_id = self.get_user_id(username)
-                if not user_id:
-                    return False
-
-                # Check if dislike exists
-                cursor = conn.execute(
-                    "SELECT 1 FROM dislikes WHERE user_id = ? AND post_id = ?",
-                    (user_id, post_id),
-                )
-                if not cursor.fetchone():
-                    return False
-
-                # Remove dislike
-                conn.execute(
-                    "DELETE FROM dislikes WHERE user_id = ? AND post_id = ?",
-                    (user_id, post_id),
-                )
-                # Decrement dislike count
-                conn.execute(
-                    "UPDATE posts SET dislikes_count = MAX(0, dislikes_count - 1) WHERE id = ?",
-                    (post_id,),
-                )
-                conn.commit()
-                return True
-        except Exception as e:
-            logger.error(f"Error undoing dislike for post {post_id}: {e}")
-            return False
-
-    # ================================================================ #
     # Recommendation system
     # ================================================================ #
 
@@ -830,34 +764,13 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         limit_per_user: int,
     ) -> dict[int, list[str]]:
         """Fetch recent authored post contents for each user."""
-        if not user_ids or limit_per_user <= 0:
-            return {}
-
-        rows: list[Any] = []
-        for chunk in self._iter_in_chunks(user_ids):
-            placeholders = ",".join("?" for _ in chunk)
-            rows.extend(
-                conn.execute(
-                    f"""
-                    SELECT user_id, content
-                    FROM posts
-                    WHERE user_id IN ({placeholders}) AND type != 'repost'
-                    ORDER BY user_id ASC, created_at DESC, id DESC
-                    """,
-                    tuple(chunk),
-                ).fetchall()
-            )
-
-        result: dict[int, list[str]] = {}
-        for row in rows:
-            uid = int(row[0])
-            content = str(row[1] or "").strip()
-            if not content:
-                continue
-            bucket = result.setdefault(uid, [])
-            if len(bucket) < limit_per_user:
-                bucket.append(content)
-        return result
+        return self._latest_texts_by_user(
+            conn,
+            user_ids,
+            limit_per_user,
+            "SELECT user_id, content, created_at, id AS tiebreak FROM posts "
+            "WHERE user_id IN ({ids}) AND type != 'repost'",
+        )
 
     def _fetch_liked_posts_by_user(
         self,
@@ -866,34 +779,45 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         limit_per_user: int,
     ) -> dict[int, list[str]]:
         """Fetch recently liked post contents for each user."""
+        return self._latest_texts_by_user(
+            conn,
+            user_ids,
+            limit_per_user,
+            "SELECT l.user_id, p.content, l.created_at, l.post_id AS tiebreak FROM likes l "
+            "JOIN posts p ON p.id = l.post_id WHERE l.user_id IN ({ids})",
+        )
+
+    def _latest_texts_by_user(
+        self,
+        conn: sqlite3.Connection,
+        user_ids: list[int],
+        limit_per_user: int,
+        source_sql: str,
+    ) -> dict[int, list[str]]:
+        """Return each user's newest ``limit_per_user`` non-empty texts from ``source_sql``.
+
+        ``source_sql`` selects ``user_id, content, created_at, tiebreak`` with an
+        ``{ids}`` placeholder list; the per-user cut happens in SQL so only the
+        needed rows are read.
+        """
         if not user_ids or limit_per_user <= 0:
             return {}
-
-        rows: list[Any] = []
-        for chunk in self._iter_in_chunks(user_ids):
-            placeholders = ",".join("?" for _ in chunk)
-            rows.extend(
-                conn.execute(
-                    f"""
-                    SELECT l.user_id, p.content
-                    FROM likes l
-                    JOIN posts p ON p.id = l.post_id
-                    WHERE l.user_id IN ({placeholders})
-                    ORDER BY l.user_id ASC, l.created_at DESC, l.post_id DESC
-                    """,
-                    tuple(chunk),
-                ).fetchall()
-            )
-
         result: dict[int, list[str]] = {}
-        for row in rows:
-            uid = int(row[0])
-            content = str(row[1] or "").strip()
-            if not content:
-                continue
-            bucket = result.setdefault(uid, [])
-            if len(bucket) < limit_per_user:
-                bucket.append(content)
+        for chunk in self._iter_in_chunks(user_ids):
+            source = source_sql.format(ids=",".join("?" * len(chunk)))
+            rows = conn.execute(
+                f"""
+                SELECT user_id, content FROM (
+                    SELECT user_id, content, ROW_NUMBER() OVER (
+                        PARTITION BY user_id ORDER BY created_at DESC, tiebreak DESC
+                    ) AS position
+                    FROM ({source}) WHERE TRIM(COALESCE(content, '')) != ''
+                ) WHERE position <= ? ORDER BY user_id, position
+                """,
+                (*chunk, limit_per_user),
+            ).fetchall()
+            for row in rows:
+                result.setdefault(int(row[0]), []).append(str(row[1]).strip())
         return result
 
     def _generate_user_context(
@@ -1162,21 +1086,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             return 0
 
         with self.get_connection() as conn:
-            # Get users
-            user_rows: list[Any] = []
-            if active_user_ids:
-                for chunk in self._iter_in_chunks(active_user_ids):
-                    placeholders = ",".join("?" * len(chunk))
-                    user_rows.extend(
-                        conn.execute(
-                            f"SELECT id, username, bio FROM users WHERE id IN ({placeholders})",
-                            chunk,
-                        ).fetchall()
-                    )
-            else:
-                user_rows = conn.execute("SELECT id, username, bio FROM users").fetchall()
-
-            users = [{"id": r[0], "username": r[1], "bio": r[2]} for r in user_rows]
+            users = self._recsys_users(conn, active_user_ids)
             user_ids = [int(user["id"]) for user in users]
 
             # Get recent posts
@@ -1221,67 +1131,26 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 user_ids,
                 max_like_window,
             )
-            for user in users:
-                uid = int(user["id"])
-                user["recent_posts"] = recent_posts_by_user.get(uid, [])
-                user["liked_posts"] = liked_posts_by_user.get(uid, [])
+        for user in users:
+            uid = int(user["id"])
+            user["recent_posts"] = recent_posts_by_user.get(uid, [])
+            user["liked_posts"] = liked_posts_by_user.get(uid, [])
 
-            # Replace only the scoped users' rows (every live recsys type is
-            # recomputed for them below); a full update clears the table.
-            if active_user_ids:
-                for chunk in self._iter_in_chunks(active_user_ids):
-                    delete_placeholders = ",".join("?" * len(chunk))
-                    conn.execute(
-                        f"DELETE FROM recommendations WHERE user_id IN ({delete_placeholders})",
-                        chunk,
-                    )
-            else:
-                conn.execute("DELETE FROM recommendations")
-            rows_written = 0
-
-            # Generate recommendations for each algorithm type
-            for recsys_type, state in self._recsys_types.items():
-                logger.debug(f"Computing {recsys_type} recommendations for {len(users)} users")
-
-                if recsys_type in ("twitter", "twhin", "twitter_tfidf"):
-                    rec_matrix = self._rec_embedding(
-                        users,
-                        posts,
-                        max_posts,
-                        state,
-                        # A scoped pass sees only the active users; cache
-                        # eviction must stay scoped to them or every inactive
-                        # user's cached context would be dropped each step.
-                        scoped_user_ids=set(user_ids) if active_user_ids else None,
-                    )
-                else:
-                    logger.warning(f"Unknown recsys_type '{recsys_type}'; skipping")
-                    continue
-
-                # Store recommendations with algorithm type (one executemany,
-                # not N*max_posts single-row round-trips)
-                cursor = conn.executemany(
-                    "INSERT OR IGNORE INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-                    [
-                        (user_id, post_id, recsys_type)
-                        for user_id, post_ids in rec_matrix.items()
-                        for post_id in post_ids
-                    ],
-                )
-                rows_written += max(int(cursor.rowcount or 0), 0)
-
-                logger.info(f"Updated {recsys_type} recommendations for {len(rec_matrix)} users")
-
-            # Inside the ``with``: get_connection's error path discards the
-            # thread-local connection and reraises, so a commit failure out here
-            # would leave an open write transaction on a connection the pool
-            # keeps handing back. Matches the reddit twin.
-            conn.commit()
-
-        logger.info(
-            f"Recommendations update complete for {len(self._recsys_types)} algorithm types"
-        )
-        return rows_written
+        # Compute every type first, then swap the rows in one short write: a failed
+        # computation propagates and leaves the previous recommendations in place.
+        rec_matrices = {
+            recsys_type: self._rec_embedding(
+                users,
+                posts,
+                max_posts,
+                state,
+                # A scoped pass sees only the active users; cache eviction must stay
+                # scoped to them or every inactive user's cached context is dropped.
+                scoped_user_ids=set(user_ids) if active_user_ids else None,
+            )
+            for recsys_type, state in self._recsys_types.items()
+        }
+        return self._store_recommendations(rec_matrices, active_user_ids)
 
     def _rec_embedding(
         self,
@@ -1347,90 +1216,92 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 scoped_user_ids=scoped_user_ids,
             )
 
-        try:
-            import torch
+        import torch
 
-            rec_matrix = {}
+        rec_matrix = {}
+        post_embeddings = self._cached_post_embeddings(
+            posts,
+            embeddings_cache,
+            lambda texts: model.encode(texts, batch_size=32, convert_to_tensor=True),
+        )
 
-            # Posts are append-only, so batch-encode only ids not already in the
-            # persistent embeddings_cache and reassemble in post order, avoiding
-            # re-encoding the same posts on every scheduled recsys update.
-            post_ids = [int(p["id"]) for p in posts]
-            missing = [
-                (i, p["content"])
-                for i, (pid, p) in enumerate(zip(post_ids, posts, strict=False))
-                if ("post_emb", pid) not in embeddings_cache
-            ]
-            if missing:
-                new_embeddings = model.encode(
-                    [text for _, text in missing], batch_size=32, convert_to_tensor=True
-                )
-                for row, (idx, _) in enumerate(missing):
-                    embeddings_cache[("post_emb", post_ids[idx])] = new_embeddings[row]
-            post_embeddings = torch.stack([embeddings_cache[("post_emb", pid)] for pid in post_ids])
+        # Track user-context keys used this pass so stale per-step keys can
+        # be evicted afterwards (see _prune_user_context_cache).
+        live_user_keys: set[tuple[Any, ...]] = set()
 
-            # Track user-context keys used this pass so stale per-step keys can
-            # be evicted afterwards (see _prune_user_context_cache).
-            live_user_keys: set[tuple[Any, ...]] = set()
+        for user in users:
+            user_id = int(user["id"])
+            context_bundle = user_context_index[user_id]
+            user_context = str(context_bundle["context"])
+            liked_posts = list(context_bundle["liked_posts"])
 
-            # For each user
-            for user in users:
-                user_id = int(user["id"])
-                context_bundle = user_context_index[user_id]
-                user_context = str(context_bundle["context"])
-                liked_posts = list(context_bundle["liked_posts"])
-
-                # Get or compute user embedding
-                cache_key = self._context_cache_key(
-                    user_id,
-                    user_context,
-                    context_recent_posts=context_recent_posts,
-                    include_like_trace=include_like_trace,
-                    like_trace_window=like_trace_window,
-                    include_like_trace_in_context=include_like_trace_in_context,
-                )
-                live_user_keys.add(cache_key)
-                if cache_key not in embeddings_cache:
-                    user_emb = model.encode(user_context, convert_to_tensor=True)
-                    embeddings_cache[cache_key] = user_emb
-                else:
-                    user_emb = embeddings_cache[cache_key]
-
-                # Compute similarities
-                sims = torch.nn.functional.cosine_similarity(user_emb.unsqueeze(0), post_embeddings)
-                sims = self._blend_with_like_trace(
-                    base_sims=sims,
-                    liked_posts=liked_posts,
-                    like_trace_weight=like_trace_weight,
-                    include_like_trace=include_like_trace,
-                    encode_texts=lambda texts, batch_size: model.encode(
-                        texts,
-                        batch_size=batch_size,
-                        convert_to_tensor=True,
-                    ),
-                    score_profile=lambda like_profile: torch.nn.functional.cosine_similarity(
-                        like_profile.unsqueeze(0),
-                        post_embeddings,
-                    ),
-                )
-
-                rec_matrix[user_id] = self._top_post_ids_for_user(
-                    user_id=user_id,
-                    posts=posts,
-                    scores=sims,
-                    max_posts=max_posts,
-                )
-
-            self._prune_user_context_cache(
-                embeddings_cache,
-                live_user_keys,
-                live_post_ids=set(post_ids),
-                scoped_user_ids=scoped_user_ids,
+            # Get or compute user embedding
+            cache_key = self._context_cache_key(
+                user_id,
+                user_context,
+                context_recent_posts=context_recent_posts,
+                include_like_trace=include_like_trace,
+                like_trace_window=like_trace_window,
+                include_like_trace_in_context=include_like_trace_in_context,
             )
-            return rec_matrix
-        except Exception as e:
-            logger.error(f"Error in embedding recsys: {e}", exc_info=True)
-            return {}
+            live_user_keys.add(cache_key)
+            if cache_key not in embeddings_cache:
+                embeddings_cache[cache_key] = model.encode(user_context, convert_to_tensor=True)
+            user_emb = embeddings_cache[cache_key]
+
+            sims = torch.nn.functional.cosine_similarity(user_emb.unsqueeze(0), post_embeddings)
+            sims = self._blend_with_like_trace(
+                base_sims=sims,
+                liked_posts=liked_posts,
+                like_trace_weight=like_trace_weight,
+                include_like_trace=include_like_trace,
+                encode_texts=lambda texts, batch_size: model.encode(
+                    texts,
+                    batch_size=batch_size,
+                    convert_to_tensor=True,
+                ),
+                score_profile=lambda like_profile: torch.nn.functional.cosine_similarity(
+                    like_profile.unsqueeze(0),
+                    post_embeddings,
+                ),
+            )
+
+            rec_matrix[user_id] = self._top_post_ids_for_user(
+                user_id=user_id,
+                posts=posts,
+                scores=sims,
+                max_posts=max_posts,
+            )
+
+        self._prune_user_context_cache(
+            embeddings_cache,
+            live_user_keys,
+            live_post_ids={int(p["id"]) for p in posts},
+            scoped_user_ids=scoped_user_ids,
+        )
+        return rec_matrix
+
+    @staticmethod
+    def _cached_post_embeddings(posts: list, embeddings_cache: dict, encode: Any) -> Any:
+        """Stack post embeddings in ``posts`` order, encoding only uncached posts.
+
+        Posts are append-only, so each post is encoded once per recsys type and
+        reused on every later update (the prune step evicts posts that leave the
+        candidate window).
+        """
+        import torch
+
+        post_ids = [int(p["id"]) for p in posts]
+        missing = [
+            (pid, str(p.get("content") or ""))
+            for pid, p in zip(post_ids, posts, strict=True)
+            if ("post_emb", pid) not in embeddings_cache
+        ]
+        if missing:
+            encoded = encode([text for _, text in missing])
+            for row, (pid, _) in enumerate(missing):
+                embeddings_cache[("post_emb", pid)] = encoded[row]
+        return torch.stack([embeddings_cache[("post_emb", pid)] for pid in post_ids])
 
     def _rec_tfidf(
         self,
@@ -1479,9 +1350,6 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                     int(post["id"]) for post in posts if int(post["user_id"]) != user_id
                 ][:max_posts]
             return rec_matrix
-        except Exception as e:
-            logger.error("Error in TF-IDF recsys: %s", e, exc_info=True)
-            return {}
 
     def _rec_twhin(
         self,
@@ -1500,90 +1368,85 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         scoped_user_ids: set[int] | None = None,
     ) -> dict:
         """TWHIN-BERT recommendations via transformers tokenizer/model."""
-        try:
-            import torch
+        import torch
 
-            rec_matrix: dict[int, list[int]] = {}
+        rec_matrix: dict[int, list[int]] = {}
+        device = next(model.parameters()).device
 
-            device = next(model.parameters()).device
+        def _encode_texts(texts: list[str], batch_size: int = 32) -> torch.Tensor:
+            batches: list[torch.Tensor] = []
+            for start in range(0, len(texts), batch_size):
+                batch_texts = texts[start : start + batch_size]
+                tokens = tokenizer(
+                    batch_texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=256,
+                    return_tensors="pt",
+                ).to(device)
+                with torch.no_grad():
+                    outputs = model(**tokens)
+                    hidden = outputs.last_hidden_state
+                    mask = tokens["attention_mask"].unsqueeze(-1).float()
+                    pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                    pooled = torch.nn.functional.normalize(pooled, p=2, dim=1)
+                batches.append(pooled.cpu())
+            return torch.cat(batches, dim=0)
 
-            def _encode_texts(texts: list[str], batch_size: int = 32) -> torch.Tensor:
-                batches: list[torch.Tensor] = []
-                for start in range(0, len(texts), batch_size):
-                    batch_texts = texts[start : start + batch_size]
-                    tokens = tokenizer(
-                        batch_texts,
-                        padding=True,
-                        truncation=True,
-                        max_length=256,
-                        return_tensors="pt",
-                    ).to(device)
-                    with torch.no_grad():
-                        outputs = model(**tokens)
-                        hidden = outputs.last_hidden_state
-                        mask = tokens["attention_mask"].unsqueeze(-1).float()
-                        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
-                        pooled = torch.nn.functional.normalize(pooled, p=2, dim=1)
-                    batches.append(pooled.cpu())
-                return torch.cat(batches, dim=0)
+        post_embeddings = self._cached_post_embeddings(posts, embeddings_cache, _encode_texts)
 
-            post_texts = [str(post.get("content") or "") for post in posts]
-            post_embeddings = _encode_texts(post_texts, batch_size=32)
+        # Track user-context keys used this pass so stale per-step keys can
+        # be evicted afterwards (see _prune_user_context_cache).
+        live_user_keys: set[tuple[Any, ...]] = set()
 
-            # Track user-context keys used this pass so stale per-step keys can
-            # be evicted afterwards (see _prune_user_context_cache).
-            live_user_keys: set[tuple[Any, ...]] = set()
-
-            for user in users:
-                user_id = int(user["id"])
-                context_bundle = user_context_index[user_id]
-                user_context = str(context_bundle["context"])
-                liked_posts = list(context_bundle["liked_posts"])
-                cache_key = self._context_cache_key(
-                    user_id,
-                    user_context,
-                    context_recent_posts=context_recent_posts,
-                    include_like_trace=include_like_trace,
-                    like_trace_window=like_trace_window,
-                    include_like_trace_in_context=include_like_trace_in_context,
-                )
-                live_user_keys.add(cache_key)
-                if cache_key not in embeddings_cache:
-                    user_embedding = _encode_texts([user_context], batch_size=1)[0]
-                    embeddings_cache[cache_key] = user_embedding
-                else:
-                    user_embedding = embeddings_cache[cache_key]
-
-                sims = torch.matmul(post_embeddings, user_embedding)
-                sims = self._blend_with_like_trace(
-                    base_sims=sims,
-                    liked_posts=liked_posts,
-                    like_trace_weight=like_trace_weight,
-                    include_like_trace=include_like_trace,
-                    encode_texts=lambda texts, batch_size: _encode_texts(
-                        texts,
-                        batch_size=batch_size,
-                    ),
-                    score_profile=lambda like_profile: torch.matmul(
-                        post_embeddings,
-                        torch.nn.functional.normalize(like_profile, p=2, dim=0),
-                    ),
-                )
-
-                rec_matrix[user_id] = self._top_post_ids_for_user(
-                    user_id=user_id,
-                    posts=posts,
-                    scores=sims,
-                    max_posts=max_posts,
-                )
-
-            self._prune_user_context_cache(
-                embeddings_cache, live_user_keys, scoped_user_ids=scoped_user_ids
+        for user in users:
+            user_id = int(user["id"])
+            context_bundle = user_context_index[user_id]
+            user_context = str(context_bundle["context"])
+            liked_posts = list(context_bundle["liked_posts"])
+            cache_key = self._context_cache_key(
+                user_id,
+                user_context,
+                context_recent_posts=context_recent_posts,
+                include_like_trace=include_like_trace,
+                like_trace_window=like_trace_window,
+                include_like_trace_in_context=include_like_trace_in_context,
             )
-            return rec_matrix
-        except Exception as e:
-            logger.error("Error in TWHIN recsys: %s", e, exc_info=True)
-            return {}
+            live_user_keys.add(cache_key)
+            if cache_key not in embeddings_cache:
+                embeddings_cache[cache_key] = _encode_texts([user_context], batch_size=1)[0]
+            user_embedding = embeddings_cache[cache_key]
+
+            sims = torch.matmul(post_embeddings, user_embedding)
+            sims = self._blend_with_like_trace(
+                base_sims=sims,
+                liked_posts=liked_posts,
+                like_trace_weight=like_trace_weight,
+                include_like_trace=include_like_trace,
+                encode_texts=lambda texts, batch_size: _encode_texts(
+                    texts,
+                    batch_size=batch_size,
+                ),
+                score_profile=lambda like_profile: torch.matmul(
+                    post_embeddings,
+                    torch.nn.functional.normalize(like_profile, p=2, dim=0),
+                ),
+            )
+
+            rec_matrix[user_id] = self._top_post_ids_for_user(
+                user_id=user_id,
+                posts=posts,
+                scores=sims,
+                max_posts=max_posts,
+            )
+
+        self._prune_user_context_cache(
+            embeddings_cache,
+            live_user_keys,
+            live_post_ids={int(p["id"]) for p in posts},
+            scoped_user_ids=scoped_user_ids,
+        )
+        return rec_matrix
 
     def _recommendation_posts(self, rows) -> list[dict]:
         """Twitter enriches recommendation rows via _parse_posts (base uses dict())."""

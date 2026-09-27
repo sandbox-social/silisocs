@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -47,6 +48,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEMO_DIR = REPO_ROOT / "demo"
 SMOKE_SCRIPT = DEMO_DIR / "smoke_studio.mjs"
 SCENARIO = "misinformation"
+TOKEN = secrets.token_urlsafe(16)
 
 pytestmark = [pytest.mark.browser, pytest.mark.subprocess]
 
@@ -119,11 +121,14 @@ def _offline_workspace(root: Path) -> Path:
 def _wait_until_ready(base_url: str, process: subprocess.Popen, timeout: float) -> None:
     deadline = time.time() + timeout
     last: Exception | str = "no response"
+    request = urllib.request.Request(
+        f"{base_url}/api/ready", headers={"Authorization": f"Bearer {TOKEN}"}
+    )
     while time.time() < deadline:
         if process.poll() is not None:
             raise AssertionError(f"studio exited early with code {process.returncode}")
         try:
-            with urllib.request.urlopen(f"{base_url}/api/ready", timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=5) as response:
                 if json.load(response).get("ready"):
                     return
                 last = "warming"
@@ -171,7 +176,13 @@ def studio(tmp_path_factory):
         str(tmp_path / "state"),
     ]
     with log_path.open("w", encoding="utf-8") as handle:
-        process = subprocess.Popen(command, cwd=workspace, stdout=handle, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(
+            command,
+            cwd=workspace,
+            env={**os.environ, "STUDIO_AUTH_TOKEN": TOKEN},
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
     base_url = f"http://127.0.0.1:{port}"
     try:
         _wait_until_ready(base_url, process, timeout=90)
@@ -193,6 +204,7 @@ def test_studio_pages_boot_and_a_launched_run_renders(chrome, studio, capfd):
         env={
             **os.environ,
             "STUDIO_URL": studio,
+            "STUDIO_TOKEN": TOKEN,
             "CHROME": chrome,
             "SMOKE_SCENARIO": SCENARIO,
         },

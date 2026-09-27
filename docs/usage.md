@@ -120,6 +120,9 @@ For a visual interface:
 uv run silisocs-studio --output-root outputs --port 8765
 ```
 
+Open the tokenized URL it prints; every request needs that token (see
+[Studio → Access control](studio.md#access-control)).
+
 Install the `silisocs[studio]` extra when using a lean package install. Studio
 provides scenario and study composers, launch/watch controls, platform viewers,
 artifact analysis, and report export in one product.
@@ -550,8 +553,11 @@ print(artifact.status, sum(1 for _ in artifact.iter_actions()))
 ```
 
 Outside a Hydra invocation, pass the `output_dir=` argument explicitly (or set
-the config key of the same name, `output_dir`, in your `world` group).
-`load_run`/`load_study` return the same typed artifacts Studio and the analysis
+the config key of the same name, `output_dir`, in your `world` group). A relative
+`output_dir=` resolves against your working directory; the run changes directory and
+redirects stdout while it executes and restores both when it ends. Each run needs
+its own output directory unless it resumes one (see configuration.md →
+"Fresh start vs resume"). `load_run`/`load_study` return the same typed artifacts Studio and the analysis
 panels consume.
 
 ---
@@ -618,8 +624,8 @@ layout:
 | Field | Description |
 |-------|-------------|
 | `schema_version` | Manifest schema version (currently `1`) |
-| `status` | `"success"`, `"failed"`, or `"running"` while the run is in flight. **Not** a quality signal — see [Run Health](#run-health) |
-| `error` | Failure message when `status` is `"failed"`, else `null` |
+| `status` | `"success"`, `"failed"`, `"interrupted"` (Ctrl-C, or SIGTERM such as Studio's Stop — the run still flushes its event logs and writes this record), or `"running"` while the run is in flight. **Not** a quality signal — see [Run Health](#run-health) |
+| `error` | Failure message when `status` is `"failed"` (`"interrupted"` when interrupted), else `null` |
 | `scenario`, `seed`, `num_agents`, `num_steps` | The resolved run parameters |
 | `llm_name` | The configured `sim.llm.name` — what the scenario *declared* |
 | `llm_provider` | The provider the run actually **used**. `sim.llm.disabled=true` reports `"disabled"`; `sim.llm.provider=scripted` reports `"scripted"` |
@@ -628,6 +634,7 @@ layout:
 | `health` | The run-health block — see [Run Health](#run-health) |
 | `artifacts` | Relative paths to every artifact this run wrote, including per-GM event logs and checkpoints |
 | `provenance` | Git commit/branch/dirty flag, Python version, platform, package version, and `uv.lock` hash |
+| `lineage` | Checkpoint-branch ancestry (`id`, `group_id`, `parent_run_id`, `checkpoint_step`, `mode`, `continuation_seed`, `override_keys`); `null` for a root run. See [Independent branches](configuration.md#independent-branches) |
 
 Read `llm_provider` before trusting `llm_name` for provenance: an offline
 `sim.llm.provider=scripted` run keeps whatever `sim.llm.name` the scenario
@@ -652,10 +659,11 @@ raises and fails the run instead of being counted.
 | `backend_action_errors` | Backend actions that raised unexpectedly |
 | `exposure_log_failures` | Exposure rows that could not be written to `exposure_events.jsonl` |
 | `harness_tool_failures` | Harness tool calls that failed inside a harness turn |
+| `probe_failures` | Probe questions that raised; the row is logged with `probe_error` and no answer (the run continued) |
 | `recsys_update_failures` | Scheduled recommendation refreshes that failed (the run continued on the previous rows) |
 | `routing_fallbacks` | Branch routing calls that fell back to a default choice |
 
-Those nine are the whole registry
+These rows are the whole registry
 (`silisocs.evaluations.vocabulary.HEALTH_COUNTERS`), so a new counter reaches the
 warning, the manifest, and the artifact loader together. Zero on every counter is
 the only clean run; a non-zero count means results are partial in a specific,
@@ -879,7 +887,10 @@ top-level keys — `system`, `meta`, `counters`, `total_sim_duration_s`,
 `counters` holds the run-health counters ([Run Health](#run-health)) and is
 empty on a clean run. `resource_snapshots` is one row per labelled sample
 (`sim_start`, `episode_<n>_end`, ...), and `episode_metrics` is one row per
-step per game master.
+step per game master. In an episode row, `requested_workers` is the step's peak
+number of turns that can run at once (the widest batch under serial scheduling,
+the prefix vs. the sum of each flow's widest stage under `multi_gm*`), and
+`worker_limit` is what the engine actually allowed after caps.
 
 ### Visualizing Output
 
@@ -907,6 +918,7 @@ from silisocs.evaluations.run_artifact import load_run, load_study
 run = load_run("outputs/my_world/run_dir")
 run.status, run.scenario, run.seed        # from run_manifest.json, which the
 run.health, run.llm_usage, run.provenance # loader requires (see Run Health)
+run.lineage                               # branch ancestry; {} for a root run
 for event in run.iter_actions():          # streams flat or per-GM event logs
     ...
 
@@ -1028,6 +1040,7 @@ class MyScenarioAgentBuilder(AgentBuilder):
 uv run silisocs-studio --output-root outputs --port 8765
 ```
 
+Open the tokenized URL it prints ([Access control](studio.md#access-control)).
 Create the world visually, preflight it, launch, watch artifacts grow, and inspect
 the completed run without changing tools.
 

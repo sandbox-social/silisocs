@@ -104,11 +104,11 @@ What matters for the schema is which files each stage writes:
 | Stage | Writes |
 |---|---|
 | `plan` | nothing by default (prints the plan; `--output` writes it as JSON). Also composes every unique condition config and exits 1 if any fails — see [Plan-time config check](experiments.md#plan-time-config-check) |
-| `run` (start) | `generated/plan.json`, `generated/run_study.sh` — written at the start of **every** `run` invocation, not only `--dry-run`, so a study directory always records what the last invocation was about to launch |
+| `run` (start) | `generated/plan.json`, `generated/run_study.sh` — written at the start of **every** `run` invocation, not only `--dry-run`, and always for the whole unfiltered plan (so parallel or filtered invocations write identical files) |
 | `run` | run directories (plus a `RUN_COMPLETE.json` marker per finished run), `generated/logs/` |
 | evaluate | `generated/eval/{hypothesis_id}/{condition_id}/{scenario}/seed_{seed}/{eval_id}/` |
 | record | `generated/repro_lock.jsonl`, `repro_lock.json`, `study_index.json`, `study_enriched.yaml` |
-| `organize` | `generated/organized/` (idempotent — rebuildable from `repro_lock.json` alone) |
+| `organize` | `generated/organized/` (idempotent — rebuildable from `repro_lock.jsonl` alone: the latest record of every run across all `run` invocations) |
 
 Before a study can run: `study.yaml` declares `study.run_defaults`,
 `hypotheses`, and condition `overrides`; `eval.py` exists if any evaluation uses
@@ -283,7 +283,6 @@ hypothesis and is the primary data source for per-hypothesis notebook sections.
     "aggregated": {
       "self_bleu": 0.45, "lexical_diversity": 0.23, "inter_agent_distinctiveness": 0.56
     },
-    "aggregated_stats": { },
     "summary": { "total_posts": 96, "agents": 9, "steps": 9 }
   },
   {
@@ -301,35 +300,43 @@ hypothesis and is the primary data source for per-hypothesis notebook sections.
 | `status` | `success`, `reused`, `skipped_complete`, `failed`, or `timeout` |
 | `run_dir` | Absolute path to the simulation output directory (`null` if the run never produced one) |
 | `eval_paths` | `{eval_id: output path}` for every evaluator that produced an output |
-| `agents` / `aggregated` / `aggregated_stats` / `summary` | The run's merged evaluator payloads (see below) |
+| `agents` / `aggregated` / `summary` | The run's merged evaluator payloads (see below) |
 
 One entry per run: replicate seeds of one condition appear as separate entries,
 distinguishable by `seed` and `run_id`. When a run has several evaluators, their
-payloads are **merged** into one entry — `aggregated` and `agents` metrics are
-averaged across the payloads and numeric `summary` keys are summed. There is no
-`checkpoint` key in a `runs.json` entry; use `run_dir` and read the run's
-`checkpoints/` directory if you need one.
+payloads are **merged** into one entry without combining values — different
+evaluators measure different things. A metric name only one evaluator emits
+keeps its name; a name several evaluators emit appears once per evaluator as
+`<eval_id>/<name>`. There is no `checkpoint` key in a `runs.json` entry; use
+`run_dir` and read the run's `checkpoints/` directory if you need one.
 
-Each entry also carries an `aggregated_stats` map (empty when a run has fewer than two evaluator payloads). For every numeric metric that was averaged it reports replicate statistics:
+Statistics are only computed **across replicates**, in `summary.json`'s
+`metrics_stats_by_condition`. Each metric's entry:
 
 ```json
-"aggregated_stats": {
-  "self_bleu": {
-    "n": 3,
-    "mean": 0.45,
-    "stdev": 0.04,
-    "ci95_low": 0.35,
-    "ci95_high": 0.55
-  }
+"self_bleu": {
+  "n": 3,
+  "n_missing": 0,
+  "mean": 0.45,
+  "stdev": 0.04,
+  "ci95_low": 0.35,
+  "ci95_high": 0.55
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `n` | Number of values aggregated |
-| `mean` | Sample mean (same value as the metric in `aggregated`) |
+| `n` | Number of runs that reported the metric |
+| `n_missing` | Runs of the condition that did not report it (an evaluator failed or skipped it) — the mean is over `n`, never silently over fewer replicates than planned |
+| `mean` | Sample mean (same value as the metric in `metrics_by_condition`) |
 | `stdev` | Sample standard deviation (`null` when `n < 2`) |
-| `ci95_low` / `ci95_high` | 95% confidence interval using the t-distribution (`mean ± t(0.975, n-1) · stdev / √n`); `null` when `n < 2`. For `n - 1 > 30` the normal approximation (1.96) is used. |
+| `ci95_low` / `ci95_high` | 95% confidence interval using the t-distribution (`mean ± t(0.975, n-1) · stdev / √n`); `null` when `n < 2`. |
+
+Only numeric `aggregated` values are averaged; any other value stays in the
+run's entry and is skipped by the statistics. The built-in evaluators emit a
+count for every action label the run's backends declare and a share for every
+answer of a binary (`Yes`/`No`) or choice (its declared `choices`) probe, so a
+label or answer nobody used reads `0` in that replicate rather than missing.
 
 ### config.yaml
 
@@ -345,12 +352,9 @@ max_steps: 10
 seed: 42
 condition: gpt4o
 hypothesis: h1_model_capacity
-cli_overrides:
-  - sim.llm.name=gpt-4o
-  - num_steps=10
 run_command: >-
-  uv run python -m silisocs.runtime.runner --config-path scenarios/ai_conference/conf
-  sim.llm.name=gpt-4o num_steps=10
+  /path/to/python -m silisocs.runtime.runner --config-path scenarios/ai_conference/conf
+  seed=42 run_name=... ++output_dir=... experiment_name=... sim.llm.name=gpt-4o
 ```
 
 **Required fields:**
@@ -365,8 +369,7 @@ run_command: >-
 | `seed` | int | Random seed |
 | `condition` | string | IV condition value |
 | `hypothesis` | string | Hypothesis this run belongs to |
-| `cli_overrides` | list[string] | The exact Hydra task overrides passed on the CLI, read from the current run config snapshot when available |
-| `run_command` | string | Full command to reproduce this run (generated by the organizer from the source config path and CLI overrides) |
+| `run_command` | string | The exact command the study launched this run with (its repro record's `command`, shell-quoted); absent for `reuse_existing` runs, which the study did not launch |
 
 ### eval.json
 
@@ -468,7 +471,7 @@ is why a study running only `builtin.activity_summary` / `builtin.probe_summary`
 produces empty `metrics_by_condition` — see
 [Which presets produce comparable metrics](experiments.md#which-presets-produce-comparable-metrics).
 
-A parallel `metrics_stats_by_condition` section reports cross-replicate statistics for each averaged metric: `n`, `mean`, `stdev`, `ci95_low`, `ci95_high` (same field semantics as `aggregated_stats` in `runs.json`). `metrics_by_condition` keeps its plain-mean shape for backward compatibility; use `metrics_stats_by_condition` when you need error bars or confidence intervals across seed replicates.
+A parallel `metrics_stats_by_condition` section reports cross-replicate statistics for each averaged metric: `n`, `n_missing`, `mean`, `stdev`, `ci95_low`, `ci95_high` (field semantics under [runs.json](#runsjson)). `metrics_by_condition` keeps its plain-mean shape for backward compatibility; use `metrics_stats_by_condition` when you need error bars or confidence intervals across seed replicates.
 
 ## The eval.py Contract
 
@@ -612,7 +615,7 @@ Each line is one committed action. The fields:
 | `label` | The action label, e.g. `post`, `reply`, `repost`, `like` |
 | `data` | Action-specific payload (content, ids, derived logged fields) |
 | `gm_name` / `backend_type` | Which game master and backend committed it |
-| `episode` | The simulation step, 1-based for agent actions |
+| `episode` | The simulation step, 0-based (initialization rows are stamped 0 too) |
 | `event_type` | `action` for these rows |
 | `event_index` | Monotonic index within the log |
 

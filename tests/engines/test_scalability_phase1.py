@@ -1,4 +1,4 @@
-"""Phase-1 scalability (SCALABILITY_PLAN.md): O(active) per-step behavior tests.
+"""O(active) per-step scalability: behavior tests.
 
 Covers: participation-first ``run_step`` (GM updates and scheduling receive the
 active roster; ``requires_full_roster`` components still get the population),

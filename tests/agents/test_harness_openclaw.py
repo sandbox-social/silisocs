@@ -165,10 +165,15 @@ def test_adapter_run_turn_sync_floor(twitter: Any) -> None:
     assert surface.executed[0].ok
 
 
-def test_adapter_without_transport_raises() -> None:
+def test_adapter_without_transport_raises(twitter: Any) -> None:
     adapter = OpenClawAdapter(name="Alice")
+    surface = ToolSurface(backend=twitter, agent_name="Alice")
     with pytest.raises(RuntimeError, match="no transport"):
-        asyncio.run(adapter.run_turn_async(HarnessTurnRequest(agent_name="Alice", prompt="go")))
+        asyncio.run(
+            adapter.run_turn_async(
+                HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface)
+            )
+        )
 
 
 def test_adapter_snapshot_restore_workspace(tmp_path: Any) -> None:
@@ -185,22 +190,16 @@ def test_adapter_snapshot_restore_workspace(tmp_path: Any) -> None:
     assert "learned something" in (other / "MEMORY.md").read_text(encoding="utf-8")
 
 
-def test_openclaw_agent_is_harness_agent_and_seeds_workspace(tmp_path: Any) -> None:
-    class _Model:
-        _model_name = "gpt-4o-mini"
-
-    agent = OpenClawAgent(
-        _Model(),
-        name="Alice",
-        workspace_dir=str(tmp_path / "ws"),
-        context="Alice is a teacher.",
-    )
-    assert isinstance(agent, HarnessAgent)
-    assert (tmp_path / "ws" / "SOUL.md").is_file()
-    assert "Alice is a teacher." in (tmp_path / "ws" / "SOUL.md").read_text(encoding="utf-8")
+def test_openclaw_agent_refuses_to_build_until_the_gateway_exists(tmp_path: Any) -> None:
+    # The live gateway/transport is not implemented, so a run fails at construction
+    # (with a pointer to the docs) instead of at its first turn.
+    assert issubclass(OpenClawAgent, HarnessAgent)
+    with pytest.raises(NotImplementedError, match="gateway"):
+        OpenClawAgent(object(), name="Alice", workspace_dir=str(tmp_path / "ws"))
+    assert not (tmp_path / "ws").exists()
 
 
-def test_openclaw_probe_without_transport_returns_empty() -> None:
+def test_openclaw_probe_without_transport_raises() -> None:
     adapter = OpenClawAdapter(name="Alice")
-    result = adapter.run_probe(HarnessProbeRequest(agent_name="Alice", prompt="?"))
-    assert result == ""
+    with pytest.raises(RuntimeError, match="no transport"):
+        adapter.run_probe(HarnessProbeRequest(agent_name="Alice", prompt="?"))

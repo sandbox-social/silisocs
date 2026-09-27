@@ -18,6 +18,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
+from silisocs.evaluations.normalize import match_choice, normalize_binary
 from silisocs.runtime.types import ActionSpec, OutputType
 
 
@@ -200,12 +201,7 @@ class BinaryProbe(ProbeBase):
         return " ".join(parts)
 
     def parse_answer(self, raw: str) -> str | None:
-        lower = raw.lower()
-        if "yes" in lower:
-            return "Yes"
-        if "no" in lower:
-            return "No"
-        return None
+        return normalize_binary(raw)
 
 
 class ChoiceProbe(ProbeBase):
@@ -246,14 +242,7 @@ class ChoiceProbe(ProbeBase):
         return " ".join(parts)
 
     def parse_answer(self, raw: str) -> str | None:
-        lower = raw.lower()
-        for choice in self._choices:
-            if choice.lower() in lower:
-                return choice
-            for token in choice.split():
-                if token.lower() in lower:
-                    return choice
-        return None
+        return match_choice(raw, self._choices)
 
 
 class FreeTextProbe(ProbeBase):

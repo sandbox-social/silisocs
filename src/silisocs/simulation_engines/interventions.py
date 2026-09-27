@@ -34,8 +34,10 @@ from typing import Any, ClassVar, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from silisocs.environments.gm.components.base import HOT_SWAPPABLE_ROLES
 from silisocs.initialization.simulation.seed_posts import build_seed_post_action
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class
+from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.runtime.types import ActionOutput, OutputType, ToolCall
 from silisocs.simulation_engines.policies.factory import (
     build_participation_policy,
@@ -126,6 +128,9 @@ class InterventionHandler(ABC):
 
     kind: ClassVar[str]
     persistent: ClassVar[bool]
+    # Action keys naming agents (a name or a list of names); checked against the
+    # live roster before the run's first step, so a misspelled name fails loudly.
+    agent_keys: ClassVar[tuple[str, ...]] = ()
 
     def validate(
         self,
@@ -260,6 +265,7 @@ class _SetParticipation(InterventionHandler):
 class _BanAgents(InterventionHandler):
     kind = "ban_agents"
     persistent = True
+    agent_keys = ("agents",)
 
     def validate(
         self,
@@ -277,6 +283,7 @@ class _BanAgents(InterventionHandler):
 class _UnbanAgents(InterventionHandler):
     kind = "unban_agents"
     persistent = True
+    agent_keys = ("agents",)
 
     def validate(
         self,
@@ -457,14 +464,6 @@ class _SetRouter(InterventionHandler):
         chain[branch_index] = replace(chain[branch_index], router=router)
 
 
-# Roles this intervention may hot-swap. The GM's ``rebuild_component`` seam is the
-# single source of truth (``_HOT_SWAP_ROLES`` in environments/gm/game_master.py) and
-# re-validates the role at apply time; this list is only for the pre-fire config check
-# here. Not imported from game_master to keep this module free of a GM import cycle —
-# keep the two in sync if the swappable set changes.
-_SWAPPABLE_COMPONENT_ROLES = ("observe", "next_acting", "update")
-
-
 class _SwapComponent(InterventionHandler):
     """Hot-swap a STATELESS GM component (``observe`` | ``next_acting`` | ``update``).
 
@@ -488,9 +487,9 @@ class _SwapComponent(InterventionHandler):
         flow_names: Collection[str] = (),
     ) -> None:
         role = str(action.get("role") or "").strip()
-        if role not in _SWAPPABLE_COMPONENT_ROLES:
+        if role not in HOT_SWAPPABLE_ROLES:
             raise ValueError(
-                f"swap_component 'role' must be one of {list(_SWAPPABLE_COMPONENT_ROLES)} "
+                f"swap_component 'role' must be one of {list(HOT_SWAPPABLE_ROLES)} "
                 f"(got {role!r}); resolve/action_prompt/initialize are not hot-swappable."
             )
         slot = action.get("slot")
@@ -526,6 +525,7 @@ class _InjectAction(InterventionHandler):
 
     kind = "inject_action"
     persistent = False
+    agent_keys = ("agent",)
 
     def validate(
         self,
@@ -561,6 +561,7 @@ class _InjectPost(InterventionHandler):
 
     kind = "inject_post"
     persistent = False
+    agent_keys = ("author",)
 
     def validate(
         self,
@@ -604,6 +605,7 @@ class _InjectPost(InterventionHandler):
 class _BroadcastObservation(InterventionHandler):
     kind = "broadcast_observation"
     persistent = False
+    agent_keys = ("agents",)
 
     def validate(
         self,
@@ -748,6 +750,33 @@ class InterventionSchedule:
             raw = cfg.get("interventions")
         return cls(_parse_interventions(raw), sim_roles)
 
+    def validate_targets(self, *, agent_names: Collection[str], max_steps: int) -> None:
+        """Check the schedule against the live run before its first step.
+
+        An agent name no agent has raises (a misspelled ban would otherwise do
+        nothing); an ``at_step`` past the run's horizon is warned about, since it
+        legitimately never fires in a shorter (e.g. branched) run.
+        """
+        roster = {str(name) for name in agent_names}
+        for intervention in self._interventions:
+            if intervention.at_step >= max_steps:
+                logger.warning(
+                    "intervention at step %s never fires: the run ends after step %s.",
+                    intervention.at_step,
+                    max_steps - 1,
+                )
+            for action in intervention.actions:
+                for key in action.handler.agent_keys:
+                    value = action.config.get(key)
+                    names = [value] if isinstance(value, str) else list(value or [])
+                    unknown = sorted({str(name).strip() for name in names} - roster)
+                    if unknown:
+                        raise ValueError(
+                            f"intervention {action.handler.kind!r} at step "
+                            f"{intervention.at_step} names unknown agent(s) {unknown} in "
+                            f"'{key}'."
+                        )
+
     def apply_due(
         self, *, step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
     ) -> None:
@@ -812,14 +841,9 @@ class InterventionSchedule:
     def _record(self, *, step: int, kind: str, replayed: bool) -> None:
         self._log.append({"step": step, "kind": kind, "replayed": replayed})
         logger.info("intervention fired: step=%s kind=%s replayed=%s", step, kind, replayed)
-        try:
-            from silisocs.runtime.telemetry import SimMetricsCollector
-
-            collector = SimMetricsCollector.get()
-            collector.increment_counter("interventions_fired")
-            collector.set_meta("interventions", list(self._log))
-        except Exception:  # pragma: no cover - telemetry must never break a run
-            logger.debug("failed to record intervention telemetry", exc_info=True)
+        collector = SimMetricsCollector.get()
+        collector.increment_counter("interventions_fired")
+        collector.set_meta("interventions", list(self._log))
 
 
 def validate_interventions(

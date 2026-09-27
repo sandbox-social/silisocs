@@ -88,10 +88,12 @@ def merge_external_group_overrides(
     # override must fail the run here, not be silently dropped.
     external_group_overrides = {"world", "agents", "env", "eval", "sim"}
     value_overrides = []
+    deletions = []
     for text in task_overrides:
         if text.startswith("~"):
-            # Hydra deletions were applied at compose time and have no dotlist
-            # equivalent to re-apply.
+            # A Hydra deletion (applied at compose time) must survive a flat group
+            # file that re-declares the key: re-apply it after the merge.
+            deletions.append(text[1:].split("=", 1)[0].strip())
             continue
         # `+key=value` additions merge exactly like plain assignments here.
         text = text.lstrip("+")
@@ -108,6 +110,11 @@ def merge_external_group_overrides(
     if value_overrides:
         override_cfg = OmegaConf.from_dotlist(value_overrides)
         merged_cfg = cast(DictConfig, OmegaConf.merge(merged_cfg, override_cfg))
+    for key in deletions:
+        parent_key, _, leaf = key.rpartition(".")
+        parent = OmegaConf.select(merged_cfg, parent_key) if parent_key else merged_cfg
+        if isinstance(parent, DictConfig) and leaf in parent:
+            del parent[leaf]
 
     return merged_cfg
 

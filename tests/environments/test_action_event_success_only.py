@@ -82,9 +82,12 @@ def test_twitter_failed_actions_log_no_event(twitter: Any) -> None:
     assert "Error" in _rejected(app.like_tweet("Alice", 999))
     assert "Error" in _rejected(app.repost_tweet("Alice", 999))
     assert "Error" in _rejected(app.quote_repost_tweet("Alice", 999, "hot take"))
-    # Unliking a never-liked post is an idempotent no-op (the platform clamps it),
-    # not an error -> a friendly message but still NO committed row.
-    assert "had not liked" in _rejected(app.unlike_tweet("Alice", 999))
+    assert "Error" in _rejected(app.unlike_tweet("Alice", 999))
+    # Unliking a real but never-liked post is an idempotent no-op, not an error ->
+    # a friendly message but still NO committed row.
+    app.create_tweet("Bob", "hello")
+    logger.rows.clear()
+    assert "had not liked" in _rejected(app.unlike_tweet("Alice", 1))
     assert logger.rows == []
 
 
@@ -316,10 +319,13 @@ def test_reddit_feed_read_failure_logs_no_committed_row(reddit: Any) -> None:
 
 
 def test_twitter_update_profile_reports_an_unmatched_user_as_uncommitted(twitter: Any) -> None:
-    """``rowcount`` was never checked, so a no-op UPDATE reported success."""
+    """A no-op UPDATE must not report success (a raised ValueError is a rejection)."""
     app, logger = twitter
     app._user_mapping["Ghost"] = "ghost"  # mapped, but no such row in the DB
-    assert "not updated" in _rejected(app.update_profile("Ghost", "spooky"))
+    committed, message = app.invoke_action_detailed(
+        "update_profile", {"agent_name": "Ghost", "bio": "spooky"}
+    )
+    assert committed is False and "not found" in message
     assert logger.rows == []
 
     app.update_profile("Alice", "real bio")

@@ -17,6 +17,6 @@
 </div>
 {% if run_ids|length >= 2 %}
 <script type="application/json" id="studio-page-data">{{ {'page': 'explore_compare', 'runs': run_ids}|tojson }}</script>
-<script src="/assets/explore.js"></script>
+<script src="{{ asset('explore.js') }}"></script>
 {% endif %}
 {% endblock %}

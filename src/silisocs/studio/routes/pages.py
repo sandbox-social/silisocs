@@ -60,9 +60,7 @@ def home(request: Request):
             "plugin_pages": state.plugin_pages,
             "scenario_count": len(state.workspace.scenarios()),
             "study_count": state.studies.count(),
-            "live_count": len(
-                [job for job in state.jobs.store.list() if job.status in {"queued", "running"}]
-            ),
+            "live_count": len(state.jobs.store.list("queued", "running")),
         },
     )
 

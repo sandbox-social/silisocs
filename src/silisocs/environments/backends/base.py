@@ -4,11 +4,14 @@ Provides the shared backend action infrastructure for environment backends.
 """
 
 import abc
+import contextlib
 import dataclasses
 import datetime
+import functools
 import inspect
 import logging
 import re
+import threading
 import types
 import typing
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -26,6 +29,10 @@ from silisocs.runtime.types import RUNTIME_AGENT_PARAM, RUNTIME_OWNED_ACTION_PAR
 _LOGGER = logging.getLogger(__name__)
 _ACTION_LOG_SCOPES: ContextVar[tuple[list[bool], ...]] = ContextVar(
     "silisocs_action_log_scopes", default=()
+)
+# While replaying logged actions (checkpoint restore): ``(original_episode,)``.
+_REPLAY_EPISODE: ContextVar[tuple[int | None] | None] = ContextVar(
+    "silisocs_replay_episode", default=None
 )
 
 
@@ -127,11 +134,26 @@ def parse_literal(literal_type: type) -> ParserFunc:
     return _parse
 
 
-_ARGUMENT_PARSERS: dict[str, ParserFunc | type] = {
-    "datetime.datetime": lambda date: datetime.datetime.strptime(date, _DATE_FORMAT),  # noqa: DTZ007
-    "str": str,
-    "int": int,
+def _parse_bool(text: str) -> bool:
+    lowered = text.strip().lower()
+    if lowered in {"true", "yes", "1"}:
+        return True
+    if lowered in {"false", "no", "0"}:
+        return False
+    raise ValueError(f"'{text}' is not a boolean")
+
+
+_ARGUMENT_PARSERS: dict[Any, ParserFunc] = {
+    datetime.datetime: lambda date: datetime.datetime.strptime(date, _DATE_FORMAT),  # noqa: DTZ007
+    bool: _parse_bool,
 }
+
+
+def _parse_scalar(kind: Any, text: str) -> Any:
+    """Parse ``text`` as one non-container type (``Literal`` included)."""
+    if typing.get_origin(kind) is Literal:
+        return parse_literal(kind)(text)
+    return _ARGUMENT_PARSERS.get(kind, kind)(text)
 
 
 # --------------------------------------------------------------------------- #
@@ -288,45 +310,28 @@ class Parameter:
         if text == "" and not self.required:
             return None
         origin = typing.get_origin(self.kind)
-        if origin is None:
-            return self._parse_single_argument(text)
+        if origin is None or origin is Literal:
+            return _parse_scalar(self.kind, text)
         if origin in (typing.Union, types.UnionType):
-            args = typing.get_args(self.kind)
-            if set(args) == {str, type(None)}:
-                return text if text != "" else None
-            return self.parse_union_type(text, args)
+            return self.parse_union_type(text, typing.get_args(self.kind))
         if origin is list:
-            return self._parse_list_argument(text)
+            (item_kind,) = typing.get_args(self.kind) or (str,)
+            return [_parse_scalar(item_kind, item.strip()) for item in text.split(",")]
         raise ValueError(
             f"Unsupported parameter type {self.kind!r} for {self.name!r} "
-            "(supported: str, int, float, bool, list, and Optional/Union of these)"
+            "(supported: str, int, float, bool, Literal, list, and Optional/Union of these)"
         )
 
     def parse_union_type(self, value: str, types: tuple[type, ...]) -> Any:
-        """Parse a value from a string, trying each type in the union."""
+        """Parse a value from a string, trying each non-None type in the union."""
         for t in types:
-            if t is type(None) and value == "":
-                return None
+            if t is type(None):
+                continue
             try:
-                if typing.get_origin(t) is Literal:
-                    return parse_literal(t)(value)
-                parser = _ARGUMENT_PARSERS.get(t.__name__, t)
-                return parser(value)
-            except ValueError:
+                return _parse_scalar(t, value)
+            except (TypeError, ValueError):
                 continue
         raise ValueError(f"Cannot parse '{value}' as any of {types}")
-
-    def _parse_single_argument(self, text: str, kind: Any = None):
-        kind = kind or self.kind
-        if kind is type(None):
-            return None
-        parser = _ARGUMENT_PARSERS.get(kind, kind)  # type: ignore
-        return parser(text)
-
-    def _parse_list_argument(self, text: str):
-        arg = typing.get_args(self.kind)
-        parser = _ARGUMENT_PARSERS.get(arg, arg)  # type: ignore
-        return [parser(e) for e in text.split(",")]
 
 
 # --------------------------------------------------------------------------- #
@@ -386,6 +391,16 @@ class ActionDescriptor:
             tags=tuple(getattr(method, "__action_tags__", ())),
             fields=dict(getattr(method, "__action_fields__", {})),
         )
+
+
+@functools.cache
+def _class_action_descriptors(cls: type) -> tuple[ActionDescriptor, ...]:
+    """Build a backend class's action descriptors once (docstring + type-hint parsing)."""
+    return tuple(
+        ActionDescriptor.from_method(method)
+        for _, method in inspect.getmembers(cls, predicate=inspect.isfunction)
+        if hasattr(method, _ACTION_PROPERTY)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -484,6 +499,21 @@ class BackendApp(metaclass=abc.ABCMeta):
         del actor_name, kwargs
         return ""
 
+    def shutdown(self) -> None:
+        """Release held resources (threads, connections) at run end; safe to call twice."""
+
+    @property
+    def state_lock(self) -> threading.RLock:
+        """Reentrant lock the framework holds around every action and generic ``observe()``.
+
+        Created lazily so no subclass constructor has to change; backend authors
+        never need to take it themselves.
+        """
+        lock = self.__dict__.get("_state_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_state_lock", threading.RLock())
+        return lock
+
     def current_episode(self) -> int:
         """The engine's current episode index, as stamped on the action logger.
 
@@ -531,16 +561,34 @@ class BackendApp(metaclass=abc.ABCMeta):
         """
         for scope in _ACTION_LOG_SCOPES.get():
             scope[0] = True
+        replay = _REPLAY_EPISODE.get()
         self._committed_event_log().append(
             {
                 "label": label,
                 "source_user": source_user,
-                "episode": getattr(self.action_logger, "episode_idx", None),
+                "episode": replay[0]
+                if replay
+                else getattr(self.action_logger, "episode_idx", None),
                 "data": dict(data),
             }
         )
-        if self.action_logger:
+        # A replayed action is already in action_events.jsonl: writing it again
+        # would duplicate the row on every resume.
+        if self.action_logger and replay is None:
             self.action_logger.log({"source_user": source_user, "label": label, "data": data})
+
+    @contextlib.contextmanager
+    def replaying(self, episode: int | None) -> Iterator[None]:
+        """Re-execute already-logged actions (checkpoint replay) without re-logging them.
+
+        Inside the block, committed actions update the in-memory mirror, stamped
+        with their original ``episode``, but write nothing to the action log.
+        """
+        token = _REPLAY_EPISODE.set((episode,))
+        try:
+            yield
+        finally:
+            _REPLAY_EPISODE.reset(token)
 
     def _committed_event_log(self) -> list[dict[str, Any]]:
         """Return the in-memory committed-events mirror, created lazily on first use.
@@ -700,12 +748,6 @@ class BackendApp(metaclass=abc.ABCMeta):
         documentation generators. Runtime filters and instance-specific aliases
         are intentionally absent because no configured instance exists yet.
         """
-        methods = inspect.getmembers(cls, predicate=inspect.isfunction)
-        descriptors = [
-            ActionDescriptor.from_method(method)
-            for _, method in methods
-            if hasattr(method, _ACTION_PROPERTY)
-        ]
         return [
             {
                 "name": action.name,
@@ -725,13 +767,12 @@ class BackendApp(metaclass=abc.ABCMeta):
                 "tags": list(action.tags),
                 "fields": {name: list(paths) for name, paths in action.fields.items()},
             }
-            for action in descriptors
+            for action in _class_action_descriptors(cls)
         ]
 
     def _raw_actions(self) -> list[ActionDescriptor]:
         """Return all declared backend actions with their built-in names."""
-        methods = inspect.getmembers(self, predicate=inspect.ismethod)
-        return [ActionDescriptor.from_method(m) for _, m in methods if hasattr(m, _ACTION_PROPERTY)]
+        return list(_class_action_descriptors(type(self)))
 
     def _all_actions(self) -> list[ActionDescriptor]:
         """Return declared actions with config aliases applied (before filtering).
@@ -947,38 +988,46 @@ class BackendApp(metaclass=abc.ABCMeta):
         """Invoke the given action with the given arguments."""
         args = _parse_argument_text(args_text)
         self._print(f"Invoking action {action.name} with arguments {args}", color="yellow")
-        expected_params = {p.name: p for p in action.parameters}
+        problem = _argument_problem(action, args)
+        if problem:
+            raise ActionArgumentError(problem)
+        return self._invoke(action, self._coerce_arguments(action, args))[1]
 
-        # Check for missing required arguments
-        missing_args = [
-            name for name, param in expected_params.items() if param.required and name not in args
-        ]
-        if missing_args:
-            raise ActionArgumentError(f"Missing required argument(s): {', '.join(missing_args)}")
+    def _coerce_arguments(
+        self, action: ActionDescriptor, supplied: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Parse text values to their declared types; omitted optionals keep their defaults.
 
-        # Check for unexpected arguments
-        unexpected_args = set(args) - set(expected_params)
-        if unexpected_args:
-            raise ActionArgumentError(f"Unexpected argument(s): {', '.join(unexpected_args)}")
+        An omitted, null, or empty optional argument is simply not passed, so the
+        action method's own default applies. A text value that does not parse as
+        its declared type is passed through raw and counted (the action still runs).
+        """
+        processed: dict[str, Any] = {}
+        for param in action.parameters:
+            value = supplied.get(param.name)
+            if value is None or (value == "" and not param.required):
+                continue
+            if isinstance(value, str):
+                try:
+                    value = param.value_from_text(value)
+                except Exception as exc:
+                    _record_argument_parse_failure(action.name, param.name, value, exc)
+            processed[param.name] = value
+        return processed
 
-        # Process values
-        processed_args: dict[str, str | None] = {}
-        for name, param in expected_params.items():
-            if name in args:
-                value = args[name]
-                if value == "" and not param.required:
-                    processed_args[name] = None
-                else:
-                    processed_args[name] = param.value_from_text(value)
-            elif not param.required:
-                processed_args[name] = None
-
+    def _invoke(self, action: ActionDescriptor, processed: Mapping[str, Any]) -> tuple[bool, str]:
+        """Dispatch a validated call; a raised ``ValueError`` is an uncommitted rejection."""
         try:
-            return self._dispatch_action(action, processed_args)[1]
-        except ActionError as e:
-            return self._handle_action_invocation_error(action.name, e, record_unexpected=False)
-        except Exception as e:
-            return self._handle_action_invocation_error(action.name, e, record_unexpected=True)
+            committed, message = self._dispatch_action(action, processed)
+            return committed, message or ""
+        except (ActionError, ValueError) as exc:
+            return False, self._handle_action_invocation_error(
+                action.name, exc, record_unexpected=False
+            )
+        except Exception as exc:
+            return False, self._handle_action_invocation_error(
+                action.name, exc, record_unexpected=True
+            )
 
     def _action_lookup(self) -> dict[str, ActionDescriptor]:
         lookup: dict[str, ActionDescriptor] = {}
@@ -1027,76 +1076,38 @@ class BackendApp(metaclass=abc.ABCMeta):
         """Invoke an action, returning ``(committed, result_string)``.
 
         ``ActionResult(committed=False)`` lets a backend report a rejected or
-        idempotent call without raising. Plain return values are committed
-        successes. Validation failures and raised exceptions return
-        ``(False, message)``. ``invoke_action_with_kwargs`` is the string-only view.
+        idempotent call without raising; so does raising ``ValueError``. Plain
+        return values are committed successes. Validation failures and raised
+        exceptions return ``(False, message)``; only unexpected exception types
+        count as ``backend_action_errors``. ``invoke_action_with_kwargs`` is the
+        string-only view.
         """
         action_map = self._action_lookup()
         if action_name not in action_map:
             available = ", ".join(sorted(action_map.keys()))
             return False, f"Unknown action '{action_name}'. Available actions: {available}"
-
         action = action_map[action_name]
-        expected = {param.name: param for param in action.parameters}
         payload = dict(args or {})
-
-        missing_required = [
-            name for name, param in expected.items() if param.required and name not in payload
-        ]
-        if missing_required:
-            return False, f"Missing required argument(s): {', '.join(missing_required)}"
-
-        unexpected = sorted(set(payload.keys()) - set(expected.keys()))
-        if unexpected:
-            return False, f"Unexpected argument(s): {', '.join(unexpected)}"
-
-        processed: dict[str, Any] = {}
-        for name, param in expected.items():
-            if name not in payload:
-                if not param.required:
-                    processed[name] = None
-                continue
-
-            value = payload[name]
-            if value is None and not param.required:
-                processed[name] = None
-                continue
-
-            if isinstance(value, str):
-                try:
-                    processed[name] = param.value_from_text(value)
-                except Exception as exc:
-                    # The raw string still goes through (an action may accept it),
-                    # so this is NOT a dropped action: it is counted under
-                    # ``action_argument_coercion_failures``, never silent and
-                    # never conflated with ``action_parse_failures``.
-                    _record_argument_parse_failure(action.name, name, value, exc)
-                    processed[name] = value
-            else:
-                processed[name] = value
-
-        try:
-            committed, message = self._dispatch_action(action, processed)
-            return committed, message or ""
-        except ActionError as exc:
-            return False, self._handle_action_invocation_error(
-                action.name, exc, record_unexpected=False
-            )
-        except Exception as exc:
-            return False, self._handle_action_invocation_error(
-                action.name, exc, record_unexpected=True
-            )
+        problem = _argument_problem(action, payload)
+        if problem:
+            return False, problem
+        return self._invoke(action, self._coerce_arguments(action, payload))
 
     def _dispatch_action(
         self,
         descriptor: ActionDescriptor,
         processed: Mapping[str, Any],
     ) -> tuple[bool, str | None]:
-        """Call one validated action and auto-log a committed result exactly once."""
+        """Call one validated action and auto-log a committed result exactly once.
+
+        Runs under the backend state lock, so every action (native resolve, harness
+        tool call, replay) and every framework ``observe()`` see consistent state.
+        """
         scope = [False]
         token = _ACTION_LOG_SCOPES.set((*_ACTION_LOG_SCOPES.get(), scope))
         try:
-            raw = getattr(self, descriptor.name)(**processed)
+            with self.state_lock:
+                raw = getattr(self, descriptor.name)(**processed)
         finally:
             _ACTION_LOG_SCOPES.reset(token)
 
@@ -1127,11 +1138,12 @@ class BackendApp(metaclass=abc.ABCMeta):
         Used to decide whether to inject the runtime-owned actor argument
         (``agent_name``) into a call: the backend owns its action metadata, so both the
         resolve components and the harness Tool Bridge ask it rather than re-deriving.
+        Accepts any name the action dispatches under, configured aliases included.
         """
-        for action in self.actions():
-            if action_name in {action.name, action.selectable_name}:
-                return any(param.name == parameter_name for param in action.parameters)
-        return False
+        action = self._action_lookup().get(action_name)
+        return action is not None and any(
+            param.name == parameter_name for param in action.parameters
+        )
 
     def generate_generic_action_prompt(self) -> str:
         """Build a call-to-action prompt auto-generated from @app_action methods.
@@ -1212,6 +1224,20 @@ class BackendApp(metaclass=abc.ABCMeta):
 # --------------------------------------------------------------------------- #
 
 
+def _argument_problem(action: ActionDescriptor, supplied: Mapping[str, Any]) -> str | None:
+    """Describe missing or unexpected arguments for a call, or ``None`` when they fit."""
+    expected = {param.name: param for param in action.parameters}
+    missing = [
+        name for name, param in expected.items() if param.required and supplied.get(name) is None
+    ]
+    if missing:
+        return f"Missing required argument(s): {', '.join(missing)}"
+    unexpected = sorted(set(supplied) - set(expected))
+    if unexpected:
+        return f"Unexpected argument(s): {', '.join(unexpected)}"
+    return None
+
+
 def _parse_argument_text(args_text: str) -> dict[str, str]:
     """Parse multiline argument text to a dict.
 
@@ -1251,6 +1277,9 @@ def _param_to_json_schema(param: "Parameter") -> dict:
 
     if typing.get_origin(kind) is Literal:
         return {"type": "string", "enum": list(typing.get_args(kind))}
+
+    if kind is dict or origin is dict:
+        return {"type": "object"}
 
     return {"type": "string"}  # fallback
 
@@ -1412,43 +1441,29 @@ class PlatformBackedSocialApp(SocialBackendApp):
         **timeline_config: dict,
     ) -> list[dict]:
         """Fetch a timeline via the platform engine and log the retrieval."""
-        username = self._get_username(user_name)
-        try:
-            timeline = self._platform.get_timeline(
+        # A failed read PROPAGATES to the engine's counted turn isolation: an empty
+        # timeline here would be indistinguishable from a legitimately empty feed.
+        timeline = list(
+            self._platform.get_timeline(
                 timeline_mode,
-                username,
+                self._get_username(user_name),
                 limit,
                 recsys_type=recsys_type,
                 **timeline_config,
             )
-            timeline_list = list(timeline or [])
-            self._log_action_event(
-                source_user=str(user_name),
-                label="timeline_retrieval",
-                data={
-                    "timeline_mode": str(timeline_mode),
-                    "recsys_type": str(recsys_type or ""),
-                    "requested_limit": int(limit),
-                    "returned_posts": len(timeline_list),
-                },
-            )
-            return timeline_list
-        except Exception as e:
-            self._log_action_event(
-                source_user=str(user_name),
-                label="timeline_retrieval_error",
-                data={
-                    "timeline_mode": str(timeline_mode),
-                    "recsys_type": str(recsys_type or ""),
-                    "requested_limit": int(limit),
-                    "error": str(e),
-                },
-            )
-            self._print(
-                f"Error fetching timeline with mode '{timeline_mode}' for {username}: {e}",
-                color="red",
-            )
-            return []
+            or []
+        )
+        self._log_action_event(
+            source_user=str(user_name),
+            label="timeline_retrieval",
+            data={
+                "timeline_mode": str(timeline_mode),
+                "recsys_type": str(recsys_type or ""),
+                "requested_limit": int(limit),
+                "returned_posts": len(timeline),
+            },
+        )
+        return timeline
 
     def update_recommendations(
         self,

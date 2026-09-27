@@ -251,7 +251,9 @@ def generate_graph_from_networkx(
             mu,
             average_degree=avg_deg,
             min_community=min_comm,
-            seed=42,
+            # Drawn from the run-seeded global RNG (like barabasi_albert above), so
+            # the graph follows the run seed instead of being identical every run.
+            seed=random.randrange(2**32),
         )
     else:
         raise ValueError(

@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}Silisocs Studio{% endblock %}</title>
-  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="{{ asset('tokens.css') }}">
   {# Blocking, and in this order, on purpose: boot.js applies the theme before
      first paint, and the shell must be defined before any page module runs so
      a module's first response can already reach notify()/renderPanel(). All
      three defer their DOM work to DOMContentLoaded. #}
-  <script src="/assets/boot.js"></script>
-  <script src="/assets/panels.js"></script>
-  <script src="/assets/studio.js"></script>
+  <script src="{{ asset('boot.js') }}"></script>
+  <script src="{{ asset('panels.js') }}"></script>
+  <script src="{{ asset('studio.js') }}"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>

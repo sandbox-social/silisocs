@@ -25,7 +25,7 @@
     </div>
     {% for record in runs %}
     <a class="field-node node-{{ loop.index }} {{ 'is-live' if record.artifact.status in ('running','queued') else '' }}"
-       href="/runs/{{ record.id }}" data-field-node
+       href="/runs/{{ record.id|urlencode }}" data-field-node
        data-title="{{ record.artifact.scenario or record.path.name }}"
        data-meta="{{ record.artifact.num_agents or 0 }} agents · {{ record.artifact.num_steps or 0 }} episodes · {{ record.artifact.status or 'legacy' }}">
       <span class="node-orbit"></span>
@@ -49,7 +49,7 @@
 {% if runs %}
 <div class="run-list">
 {% for record in runs %}
-  <a class="run-row" href="/runs/{{ record.id }}">
+  <a class="run-row" href="/runs/{{ record.id|urlencode }}">
     <span class="run-index">{{ '%02d'|format(loop.index) }}</span>
     <span class="run-mark {{ 'ok' if record.artifact.status == 'success' else '' }}">{{ (record.artifact.scenario or 'R')[:2]|upper }}</span>
     <span class="run-name"><strong>{{ record.artifact.scenario or record.path.name }}</strong><small>{{ record.id }}</small>{# Full only when the run actually completed — the track is a completion signal, not a step-count decoration. #}<span class="run-track"><i style="width:{{ '100' if record.artifact.status == 'success' else '0' }}%"></i></span></span>

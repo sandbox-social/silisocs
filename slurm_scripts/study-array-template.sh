@@ -11,6 +11,13 @@
 
 set -euo pipefail
 
+# slurm-array writes the task environment to a shell-quoted file (sbatch --export
+# cannot carry values containing commas, such as id filters or hook commands).
+if [[ -n "${SILISOCS_STUDY_ENV:-}" ]]; then
+  # shellcheck source=/dev/null
+  source "${SILISOCS_STUDY_ENV}"
+fi
+
 REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$PWD}}"
 STUDY_FILE="${STUDY_FILE:?Set STUDY_FILE to a study.yaml path or study directory}"
 RUNNER_PYTHON="${RUNNER_PYTHON:-python}"
@@ -27,9 +34,21 @@ SILISOCS_HPC_SERVER_COMMAND="${SILISOCS_HPC_SERVER_COMMAND:-}"
 SILISOCS_HPC_SERVER_READY_URL="${SILISOCS_HPC_SERVER_READY_URL:-}"
 SILISOCS_HPC_SERVER_TIMEOUT_SECONDS="${SILISOCS_HPC_SERVER_TIMEOUT_SECONDS:-600}"
 
+# Run "$@" in the same login shell as the setup prelude, so what it sets up
+# (module load, venv activation) applies to the command.
+with_setup() {
+  if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
+    bash -lc "{ ${SILISOCS_HPC_SETUP_COMMAND}
+} && exec \"\$@\"" bash "$@"
+  else
+    "$@"
+  fi
+}
+
 cleanup() {
   if [[ -n "${SILISOCS_SERVER_PID:-}" ]]; then
-    kill "${SILISOCS_SERVER_PID}" >/dev/null 2>&1 || true
+    # The server leads its own session (setsid): kill the whole group.
+    kill -- "-${SILISOCS_SERVER_PID}" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -37,18 +56,19 @@ trap cleanup EXIT
 cd "${REPO_ROOT}"
 mkdir -p "$(dirname "${PLAN_JSON}")"
 
-if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
-  echo "Running SILISOCS_HPC_SETUP_COMMAND"
-  bash -lc "${SILISOCS_HPC_SETUP_COMMAND}"
-fi
-
 if [[ -n "${SILISOCS_HPC_SERVER_COMMAND}" ]]; then
   echo "Starting SILISOCS_HPC_SERVER_COMMAND"
-  bash -lc "${SILISOCS_HPC_SERVER_COMMAND}" &
+  SERVER_SCRIPT="${SILISOCS_HPC_SERVER_COMMAND}"
+  if [[ -n "${SILISOCS_HPC_SETUP_COMMAND}" ]]; then
+    SERVER_SCRIPT="{ ${SILISOCS_HPC_SETUP_COMMAND}
+} && ${SILISOCS_HPC_SERVER_COMMAND}"
+  fi
+  setsid bash -lc "${SERVER_SCRIPT}" &
   SILISOCS_SERVER_PID=$!
   if [[ -n "${SILISOCS_HPC_SERVER_READY_URL}" ]]; then
     echo "Waiting for ${SILISOCS_HPC_SERVER_READY_URL}"
     for _ in $(seq 1 "${SILISOCS_HPC_SERVER_TIMEOUT_SECONDS}"); do
+      kill -0 "${SILISOCS_SERVER_PID}" 2>/dev/null || { echo "Server exited early" >&2; exit 1; }
       if curl -fsS "${SILISOCS_HPC_SERVER_READY_URL}" >/dev/null; then
         break
       fi
@@ -76,7 +96,7 @@ if [[ -n "${RUN_IDS}" ]]; then
 fi
 
 if [[ ! -f "${PLAN_JSON}" ]]; then
-  "${RUNNER_PYTHON}" -m silisocs.studies.run_study "${PLAN_ARGS[@]}"
+  with_setup "${RUNNER_PYTHON}" -m silisocs.studies.run_study "${PLAN_ARGS[@]}"
 else
   echo "Using existing PLAN_JSON: ${PLAN_JSON}"
 fi
@@ -122,7 +142,8 @@ if (( TASK_ID < 0 || TASK_ID >= ${#RUN_MATRIX[@]} )); then
 fi
 
 TARGET="${RUN_MATRIX[${TASK_ID}]}"
-RUN_ARGS=(--study "${STUDY_FILE}" run --max-concurrent "${MAX_CONCURRENT}")
+# --yes: a batch task has no TTY, so the >50-run preflight prompt would abort it.
+RUN_ARGS=(--study "${STUDY_FILE}" run --yes --max-concurrent "${MAX_CONCURRENT}")
 
 case "${ARRAY_MODE}" in
   case)
@@ -156,4 +177,4 @@ if [[ -n "${RUN_IDS}" && "${ARRAY_MODE}" != "run" ]]; then
   RUN_ARGS+=(--only-run-id "${RUN_IDS}")
 fi
 
-"${RUNNER_PYTHON}" -m silisocs.studies.run_study "${RUN_ARGS[@]}"
+with_setup "${RUNNER_PYTHON}" -m silisocs.studies.run_study "${RUN_ARGS[@]}"

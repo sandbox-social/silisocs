@@ -160,7 +160,7 @@ class Agent(ABC):
             def finish_float(value: Any) -> ActionOutput:
                 try:
                     normalized = float(value)
-                except ValueError as exc:
+                except (TypeError, ValueError) as exc:
                     raise ValueError(f"Model did not return a valid float: {value!r}") from exc
                 return ActionOutput.float_response(normalized, raw=value)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
@@ -49,18 +50,32 @@ def make_concordia_memory_bank(memory_backend: str = "list") -> Any:
     return create_memory_bank(memory_backend)
 
 
+# The native spec behind the Concordia spec an adapted agent is acting on. Concordia's
+# ActionSpec carries no ``extra_args`` (tools/schema), so ``SocialConcatActComponent``
+# reads TOOL_CALLS/STRUCTURED requests from here; set only around ``target.act``.
+_NATIVE_SPEC: ContextVar[ActionSpec | None] = ContextVar("concordia_native_spec", default=None)
+
+
+def _escape_braces(prompt: str) -> str:
+    """Escape ``{``/``}`` for ``str.format`` while keeping the ``{name}`` placeholder.
+
+    Concordia formats ``call_to_action`` with ``.format(name=...)``, so a native prompt
+    carrying literal braces (JSON examples, schemas) would otherwise raise.
+    """
+    return str(prompt or "").replace("{", "{{").replace("}", "}}").replace("{{name}}", "{name}")
+
+
 def _native_to_concordia_spec(spec: ActionSpec) -> Any:
     output_map = {
         OutputType.TEXT: concordia_entity.OutputType.FREE,
         OutputType.CHOICE: concordia_entity.OutputType.CHOICE,
         OutputType.FLOAT: concordia_entity.OutputType.FLOAT,
-        OutputType.SKIP: concordia_entity.OutputType.FREE,
         OutputType.TOOL_CALLS: concordia_entity.OutputType.FREE,
         OutputType.STRUCTURED: concordia_entity.OutputType.FREE,
     }
     return concordia_entity.ActionSpec(
-        call_to_action=spec.prompt,
-        output_type=output_map[spec.output_type],
+        call_to_action=_escape_braces(spec.prompt),
+        output_type=output_map[OutputType(spec.output_type)],
         options=spec.options,
         tag=spec.tag,
     )
@@ -121,18 +136,33 @@ class ConcordiaAgentAdapter(Agent):
         initializer = getattr(self._target, "initialize", None)
         if callable(initializer):
             initializer(context)
+            return
+        # Concordia entities have no initialize(): seed the initialization memories
+        # straight into the entity's memory component, as Concordia prefabs do.
+        memories = list(getattr(context, "memories", ()) or ())
+        if memories:
+            memory = self._target.get_component(memory_component.DEFAULT_MEMORY_COMPONENT_KEY)
+            memory.extend(memories)
+            memory.update()
 
     def act(self, action_spec: ActionSpec) -> ActionOutput:
+        if action_spec.output_type == OutputType.SKIP:
+            return ActionOutput.skip()
         act = getattr(self._target, "act", None)
         if not callable(act):
             raise TypeError("ConcordiaAgentAdapter target must expose act(action_spec).")
-        return _normalize_legacy_action(act(_native_to_concordia_spec(action_spec)), action_spec)
+        token = _NATIVE_SPEC.set(action_spec)
+        try:
+            result = act(_native_to_concordia_spec(action_spec))
+        finally:
+            _NATIVE_SPEC.reset(token)
+        return _normalize_legacy_action(result, action_spec)
 
     def get_last_log(self) -> Mapping[str, Any]:
         getter = getattr(self._target, "get_last_log", None)
         return dict(getter()) if callable(getter) else {}
 
-    def get_state(self) -> Mapping[str, Any]:
+    def get_state(self) -> dict[str, Any]:
         getter = getattr(self._target, "get_state", None)
         return dict(getter()) if callable(getter) else {}
 
@@ -227,47 +257,37 @@ class ConcordiaGameMasterAdapter:
 
 
 class SocialConcatActComponent(concat_act_component.ConcatActComponent):
-    """Concordia act component extended to emit tool/structured native payloads."""
+    """Concordia act component extended to emit tool/structured native payloads.
 
-    @staticmethod
-    def _format_prompt(prompt: str, name: str) -> str:
-        escaped = str(prompt or "").replace("{", "{{").replace("}", "}}")
-        escaped = escaped.replace("{{name}}", "{name}")
-        try:
-            return escaped.format(name=name)
-        except (KeyError, ValueError):
-            return escaped.replace("{{", "{").replace("}}", "}")
+    The typed request comes from the native spec the adapter is acting on
+    (``_NATIVE_SPEC``); everything else is Concordia's own act path.
+    """
 
     def get_action_attempt(self, contexts: Mapping[str, str], action_spec: Any) -> Any:
-        native_output_type = getattr(action_spec, "output_type", None)
-        native_extra_args = dict(getattr(action_spec, "extra_args", {}) or {})
-        if native_output_type == OutputType.TOOL_CALLS:
-            tools = list(native_extra_args.get("tools") or [])
+        native = _NATIVE_SPEC.get()
+        if native is None or native.output_type not in (
+            OutputType.TOOL_CALLS,
+            OutputType.STRUCTURED,
+        ):
+            return super().get_action_attempt(contexts, action_spec)
+        output_type = native.output_type
+        extra_args = dict(native.extra_args or {})
+        call_to_action = _escape_braces(native.prompt).format(name=self.get_entity().name)
+        prompt = f"{self._context_for_action(contexts)}\n\n{call_to_action}"
+        if output_type == OutputType.TOOL_CALLS:
+            tools = list(extra_args.get("tools") or [])
             if not tools:
                 raise ValueError("TOOL_CALLS action spec requires tools.")
-            prompt = self._context_for_action(contexts)
-            prompt = (
-                f"{prompt}\n\n{self._format_prompt(action_spec.prompt, self.get_entity().name)}"
-            )
             calls = self._model.sample_tool_calls(
-                prompt,
-                tools,
-                mode=str(native_extra_args.get("tool_mode") or "single"),
+                prompt, tools, mode=str(extra_args.get("tool_mode") or "single")
             )
             normalized = [ToolCall(call.name, dict(call.arguments)) for call in calls]
             return ActionOutput.from_tool_calls(normalized, raw=calls)
-        if native_output_type == OutputType.STRUCTURED:
-            schema = dict(native_extra_args.get("schema") or {})
-            if not schema:
-                raise ValueError("STRUCTURED action spec requires schema.")
-            prompt = self._context_for_action(contexts)
-            prompt = (
-                f"{prompt}\n\n{self._format_prompt(action_spec.prompt, self.get_entity().name)}"
-            )
-            payload = self._model.sample_structured(prompt, schema)
-            return ActionOutput.structured_response(payload, raw=payload)
-        result = super().get_action_attempt(contexts, action_spec)
-        return result
+        schema = dict(extra_args.get("schema") or {})
+        if not schema:
+            raise ValueError("STRUCTURED action spec requires schema.")
+        payload = self._model.sample_structured(prompt, schema)
+        return ActionOutput.structured_response(payload, raw=payload)
 
 
 entity_lib = SimpleNamespace(

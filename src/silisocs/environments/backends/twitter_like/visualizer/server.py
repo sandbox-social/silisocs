@@ -12,7 +12,6 @@ Page assets are addressed relatively so the app serves identically at ``/``
 
 from __future__ import annotations
 
-import contextlib
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -39,15 +38,8 @@ _POST_COLUMNS = [
 
 def create_viewer_app(db_path: str | Path) -> FastAPI:  # noqa: C901, PLR0915 - a viewer is a flat list of read-only routes
     """Build an isolated read-only viewer over one run database."""
-    platform = TwitterLikePlatform(str(db_path), use_queue=False)
-
-    # The reply-tree walk in `/api/post/{id}/thread` and `/replies` filters on
-    # `posts.reply_to_id`; without this index each node is a full table scan.
-    # The canonical home for this is the twitter_like schema in engine.py; it is
-    # created here defensively (best effort — a read-only DB simply keeps the
-    # scan) because the viewer must stay correct even against older databases.
-    with contextlib.suppress(Exception), platform.get_connection() as conn:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_reply_to ON posts(reply_to_id)")
+    # Read-only: viewing a run never creates, migrates, or indexes its database.
+    platform = TwitterLikePlatform(str(db_path), read_only=True)
 
     def register_routes(app: FastAPI, platform: TwitterLikePlatform) -> None:  # noqa: C901, PLR0915
         # -------------------------------------------------------------------
