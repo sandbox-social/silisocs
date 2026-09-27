@@ -88,6 +88,12 @@ class ToolSurface:
         """Return just the callable action names (schema name field)."""
         return [_schema_name(schema) for schema in self.schemas()]
 
+    def read_actions(self) -> list[str]:
+        """Offered tools the backend declares as reads (empty when it declares none)."""
+        declared = getattr(self._backend, "read_actions", None)
+        reads = set(declared()) if callable(declared) else set()
+        return [name for name in self.tool_names() if name in reads]
+
     # ------------------------------------------------------------------ #
     # Execution
     # ------------------------------------------------------------------ #

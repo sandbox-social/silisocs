@@ -105,7 +105,7 @@ How it works without any GM config:
 
 | `class_path` | Harness | Notes |
 |---|---|---|
-| `silisocs.agents.harness.fake.FakeHarnessAgent` | none (deterministic) | Dependency-free reference / dry run. Reads the feed then posts. |
+| `silisocs.agents.harness.fake.FakeHarnessAgent` | none (deterministic) | Dependency-free reference / dry run. Calls the first read the backend declares (its `reads` role), then the first offered tool its text completes. |
 | `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes-agent` install (see below). |
 | `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | **Not runnable yet** — construction raises (see below). |
 

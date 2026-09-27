@@ -7,11 +7,7 @@ from typing import Any, ClassVar
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_attr
 from silisocs.runtime.io import write_jsonl_item
 from silisocs.runtime.language_models.base import InvalidResponseError, LanguageModel
-from silisocs.runtime.language_models.tool_schemas import (
-    fill_required_args,
-    required_parameters,
-    tool_schema_name,
-)
+from silisocs.runtime.language_models.tool_schemas import first_text_call
 from silisocs.runtime.types import ToolCall
 
 _DEFAULT_TEXT = "Scripted dry-run response."
@@ -143,16 +139,9 @@ class ScriptedLanguageModel(LanguageModel):
         tool that is depends on the backend's catalog order, so configure
         ``tool_calls`` for a meaningful call.
         """
-        text = self.text_response or _DEFAULT_TEXT
-        complete = [
-            (tool_schema_name(schema), args)
-            for schema in tools
-            if len(args := fill_required_args(schema, text=text))
-            == len(required_parameters(schema))
-        ]
-        if complete:
-            name, args = next((call for call in complete if call[1]), complete[0])
-            return [ToolCall(name, args)]
+        call = first_text_call(tools, text=self.text_response or _DEFAULT_TEXT)
+        if call is not None:
+            return [ToolCall(*call)]
         raise InvalidResponseError(
             "The scripted model cannot answer this tool-call spec: every offered tool needs "
             "an id, a target or a non-string argument. Configure `tool_calls` or a "

@@ -63,3 +63,24 @@ def _names_a_reference(name: str) -> bool:
     """Whether a parameter name says it takes an id or a target, not free text."""
     lowered = name.lower()
     return lowered == "id" or lowered.endswith("_id") or lowered.startswith("target")
+
+
+def first_text_call(
+    tools: Iterable[Mapping[str, Any]], *, text: str
+) -> tuple[str, dict[str, str]] | None:
+    """The first offered tool ``text`` alone completes, with its filled arguments.
+
+    Every required parameter must take free text (see :func:`fill_required_args`),
+    so a tool needing an id or a target is skipped rather than called with an
+    invented one; a tool that takes the text wins over one with no arguments.
+    Which tool that is follows the catalog's order: a plumbing default, not a
+    meaningful choice.
+    """
+    complete = [
+        (tool_schema_name(schema), args)
+        for schema in tools
+        if len(args := fill_required_args(schema, text=text)) == len(required_parameters(schema))
+    ]
+    if not complete:
+        return None
+    return next((call for call in complete if call[1]), complete[0])

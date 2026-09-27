@@ -288,3 +288,39 @@ def test_an_unrelated_compat_attribute_is_not_a_bridge_declaration() -> None:
         object_to_model={"A": "default"},
     )
     assert any(isinstance(agent, _UnrelatedCompatAttribute) for agent in runtime.agents)
+
+
+def test_the_fake_harness_follows_declared_reads_not_action_names() -> None:
+    """No social name list: the read comes from the backend's ``reads`` role, the
+    write is the first offered tool the scripted text completes.
+    """
+    from silisocs.agents.harness.fake import FakeHarnessAdapter
+    from silisocs.environments.backends.base import BackendApp, app_action
+
+    class Ledger(BackendApp):
+        event_semantics: ClassVar[dict[str, Any]] = {"roles": {"reads": ["inspect_ledger"]}}
+
+        def name(self) -> str:
+            return "Ledger"
+
+        def description(self) -> str:
+            return "a ledger"
+
+        @app_action
+        def inspect_ledger(self, agent_name: str) -> str:
+            """Look at the ledger."""
+            return "empty"
+
+        @app_action
+        def record_entry(self, agent_name: str, note: str) -> str:
+            """Write a note.
+
+            Args:
+                note: What to record.
+            """
+            return f"recorded {note}"
+
+    surface = ToolSurface(backend=Ledger(), agent_name="A")
+    assert surface.read_actions() == ["inspect_ledger"]
+    calls = FakeHarnessAdapter(post_content="hi")._planned_calls(surface)
+    assert calls == [("inspect_ledger", {}), ("record_entry", {"note": "hi"})]

@@ -1010,6 +1010,14 @@ class BackendApp(metaclass=abc.ABCMeta):
         """
         return []
 
+    def read_actions(self) -> frozenset[str]:
+        """Actions this backend declares as reads (its event semantics' ``reads`` role).
+
+        A read changes no state; generic callers (a scripted harness, a dry run) ask
+        this instead of guessing from action names.
+        """
+        return frozenset(resolve_event_semantics("", type(self)).roles.get("reads", ()))
+
     def action_catalog(self) -> list[dict[str, Any]]:
         """Return a normalized action catalog for prompting/UI/config validation."""
         catalog: list[dict[str, Any]] = []
