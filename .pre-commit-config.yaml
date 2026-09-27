@@ -94,18 +94,17 @@ repos:
         # (`[tool.ruff.lint] ignore` / `per-file-ignores`, each with its reason:
         # e.g. docstring presence and magic values in tests), not frozen here.
         #
-        # Frozen (1074 findings, 20 rules): D102 363, D103 86, PLR0913 84,
+        # Frozen (1072 findings, 19 rules): D102 363, D103 86, PLR0913 84,
         # PLC0415 83, PT018 72, D401 68, PLR2004 43, C901 36, D101 34, D205 29,
         # D105 25, PT011 24, PT017 23, RUF043 23, PERF401 22, RUF012 21,
-        # PLR0912 14, PLR0915 12, PLR0911 10, UP042 2. The complexity rules
-        # (C901, PLR09xx) need real refactors; UP042 (StrEnum) changes
-        # str()/format() of enum members, so it needs a serialization audit.
+        # PLR0912 14, PLR0915 12, PLR0911 10. The complexity rules
+        # (C901, PLR09xx) need real refactors.
         # Drained — do not re-add: ASYNC109, B007, B017, B027, D100, D104, D301,
         # D400, E402, F841, N806, NPY002, PLW0108, PLW0127, PLW0603, PLW1510,
         # PLW2901, PT006, PT012, RUF001, RUF003, RUF005, RUF007, RUF022, RUF059,
-        # SIM102, SIM105, and earlier B905, C401, C416, PERF102, RUF046, SIM118.
+        # SIM102, SIM105, UP042, and earlier B905, C401, C416, PERF102, RUF046, SIM118.
         #
-        # RUF100 is the 21st and is an artifact of the freeze rather than debt:
+        # RUF100 is the 20th and is an artifact of the freeze rather than debt:
         # there were 0 unused-`noqa` findings before, but ignoring a rule makes
         # its in-repo `# noqa` directives "unused". It comes back for free
         # as the list above drains.
@@ -113,7 +112,7 @@ repos:
         args:
           - --force-exclude
           - --no-fix
-          - --extend-ignore=C901,D101,D102,D103,D105,D205,D401,PERF401,PLC0415,PLR0911,PLR0912,PLR0913,PLR0915,PLR2004,PT011,PT017,PT018,RUF012,RUF043,RUF100,UP042
+          - --extend-ignore=C901,D101,D102,D103,D105,D205,D401,PERF401,PLC0415,PLR0911,PLR0912,PLR0913,PLR0915,PLR2004,PT011,PT017,PT018,RUF012,RUF043,RUF100
         require_serial: true
         language: system
         types_or: [python, pyi]

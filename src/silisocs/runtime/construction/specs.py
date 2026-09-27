@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class RuntimeRole(str, Enum):
+class RuntimeRole(StrEnum):
     """Role of a configured runtime object."""
 
     AGENT = "agent"

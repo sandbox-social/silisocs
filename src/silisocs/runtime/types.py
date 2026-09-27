@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class OutputType(str, Enum):
+class OutputType(StrEnum):
     """Agent-facing output categories."""
 
     TEXT = "text"

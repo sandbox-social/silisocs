@@ -70,6 +70,7 @@
 - **studio**: one client composer, one viewer poll, slim JSON islands
 - **tests**: tier the flat test directory into domain subpackages
 - **checkpointing**: the twitter_like replay mapper lives next to its backend as a table
+- **runtime**: `OutputType` and `RuntimeRole` are `StrEnum`s (persisted values unchanged)
 
 ### ⚡️ Performance
 
