@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 
@@ -47,7 +48,8 @@ def test_a_failed_writer_raises_instead_of_silently_dropping_rows(tmp_path: Path
     blocker.write_text("", encoding="utf-8")
     path = blocker / "events.jsonl"  # its parent is a file, so the writer cannot open it
 
-    write_jsonl_item({"row": 1}, str(path))
+    with contextlib.suppress(RuntimeError):  # raises here if the thread already died
+        write_jsonl_item({"row": 1}, str(path))
     with pytest.raises(RuntimeError, match="JSONL writer"):
         flush_jsonl_writers()
     with pytest.raises(RuntimeError, match="JSONL writer"):
@@ -57,7 +59,8 @@ def test_a_failed_writer_raises_instead_of_silently_dropping_rows(tmp_path: Path
 def test_closing_a_run_dir_closes_every_writer_even_after_one_failed(tmp_path: Path) -> None:
     blocker = tmp_path / "not_a_dir"
     blocker.write_text("", encoding="utf-8")
-    write_jsonl_item({"row": 1}, str(blocker / "broken.jsonl"))
+    with contextlib.suppress(RuntimeError):  # raises here if the thread already died
+        write_jsonl_item({"row": 1}, str(blocker / "broken.jsonl"))
     healthy = tmp_path / "healthy.jsonl"
     write_jsonl_item({"row": 2}, str(healthy))
 

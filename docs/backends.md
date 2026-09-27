@@ -591,7 +591,8 @@ A backend supports checkpoint restore in either (or both) of two ways.
     ```
 
     Import the module that calls this before a resume runs. The shipped registry
-    maps `twitter_like` to a stateless microblog mapper; `reddit_like` has no
+    maps `twitter_like` to a stateless microblog mapper (a worked example of this
+    shape: `environments/backends/twitter_like/replay.py`); `reddit_like` has no
     mapper and self-restores via its snapshot instead.
 
 A bespoke restore that a stateless mapper cannot express is a custom

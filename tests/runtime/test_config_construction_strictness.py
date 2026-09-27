@@ -274,6 +274,18 @@ def test_agent_param_typo_names_the_agent() -> None:
     assert "Alex" in message
 
 
+def test_a_class_own_context_stays_lenient_because_every_record_needs_one() -> None:
+    from silisocs.runtime.construction.agent_builders.params import (
+        LENIENT_PARAMS_KEY,
+        mark_lenient_params,
+    )
+
+    params = {"name": "Wire", "context": "ctx", "goal": "g", "fixed_action_plan": {}}
+    mark_lenient_params(params, own_keys={"name", "context", "fixed_action_plan"})
+    # 'goal' came from defaults; 'context' the class named only to satisfy the builder.
+    assert params[LENIENT_PARAMS_KEY] == ["context", "goal"]
+
+
 # --- persona class allowlist -------------------------------------------------
 
 

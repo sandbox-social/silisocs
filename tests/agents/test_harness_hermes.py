@@ -2,9 +2,8 @@
 # ^ Relaxed for this experimental suite's minimal fake model (not a LanguageModel subclass).
 """Contract tests for the Hermes adapter (fake ``AIAgent`` injected via factory seam).
 
-The real ``hermes-agent`` library can't be co-installed (its ``openai==2.24.0`` pin
-conflicts with the silisocs ``openai<2.0.0`` pin), so these verify the silisocs-side
-contract with a fake ``AIAgent``: proxy-bound construction, tool routing through the
+The real ``hermes-agent`` library is not a dev dependency, so these verify the
+silisocs-side contract with a fake ``AIAgent``: proxy-bound construction, tool routing through the
 bound ToolSurface, history snapshot/restore, and the probe path. The fake calls the
 registered handler exactly as hermes-agent 0.19 does (``handler(args, session_id=...)``,
 on a tool worker thread).

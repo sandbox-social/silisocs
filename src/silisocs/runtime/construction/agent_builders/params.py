@@ -21,10 +21,16 @@ from silisocs.runtime.construction.agent_builders.common import (
 # construction, like ``model``.
 LENIENT_PARAMS_KEY = "lenient_params"
 
+# Every record must supply a ``context``, so naming it in a class's own config meets the
+# builder's requirement rather than choosing a constructor param: a class with no use
+# for a persona (``FixedAgent``) must still be buildable from the pipeline.
+_REQUIRED_RECORD_FIELDS = frozenset({"context"})
+
 
 def mark_lenient_params(params: dict[str, Any], own_keys: set[str]) -> None:
     """Record every param except ``name`` and the class's ``own_keys`` as lenient."""
-    lenient = set(params) - own_keys - {"name", "model", LENIENT_PARAMS_KEY}
+    strict = own_keys - _REQUIRED_RECORD_FIELDS
+    lenient = set(params) - strict - {"name", "model", LENIENT_PARAMS_KEY}
     params[LENIENT_PARAMS_KEY] = sorted(lenient)
 
 

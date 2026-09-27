@@ -439,7 +439,9 @@ config keeps its behavior.
   then-recent observations, which may appear twice until they age out.
 - **Agent params.** Keys a class's own `params`/`field_map` name must be accepted
   by the class, so a typo fails at build; what `persona_pipeline.defaults` and the
-  builder fill in reaches a class only if its constructor declares it. The shipped
+  builder fill in reaches a class only if its constructor declares it. `context` is
+  always the second kind: every record needs one, so a class that takes no persona
+  (like `FixedAgent`) can still map it. The shipped
   agents no longer swallow unknown keys via `**extra_params`, and the
   `election_info` alias is gone — use `world_context`.
 - **`shared_memories` are class-scoped** (they used to leak into every class), and

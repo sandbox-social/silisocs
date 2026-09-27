@@ -296,6 +296,8 @@ def test_control_writes_interactive_control_file(tmp_path):
         control_path=control_path,
     )
     assert manager.store.get(job.id).to_dict()["interactive"] is True
+    # A stop sent while still queued cancels the run instead of writing the file.
+    _until(lambda: manager.store.get(job.id).status == "running")
 
     manager.control(job.id, {"target": 2})
     assert json.loads(control_path.read_text(encoding="utf-8")) == {"target": 2}

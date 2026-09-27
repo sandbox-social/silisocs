@@ -188,12 +188,11 @@ run manifest and exposed on `RunArtifact.iter_harness_events()`.
 
 ### Hermes (in-process)
 
-Hermes is pure Python but **exact-pins `openai==2.24.0`**, which conflicts with the
-silisocs `openai<2.0.0` pin. Install it in an **isolated environment** (or after a future
-openai 2.x migration):
+Hermes is pure Python and installs next to silisocs. It exact-pins `openai==2.24.0`,
+which is inside the silisocs `openai` range, so installing it moves your openai to that
+version:
 
 ```bash
-# In a separate venv / container that imports silisocs and hermes-agent together.
 pip install silisocs hermes-agent
 ```
 

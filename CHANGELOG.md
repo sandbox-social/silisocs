@@ -69,6 +69,7 @@
 - **studio**: split forms by startup cost, type the app state, slice routers by domain
 - **studio**: one client composer, one viewer poll, slim JSON islands
 - **tests**: tier the flat test directory into domain subpackages
+- **checkpointing**: the twitter_like replay mapper lives next to its backend as a table
 
 ### ⚡️ Performance
 
@@ -81,6 +82,7 @@
 ### 🧱 Infrastructure
 
 - **ci**: cross-OS smoke job and install-from-wheel job
+- **deps**: lock openai 2.x; Hermes installs into the same environment
 - **release**: wheel invariant test, checkpoint version honesty, docs on PRs, navigable docs
 
 ### 📝💡 Documentation

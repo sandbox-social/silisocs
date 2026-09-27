@@ -2050,7 +2050,8 @@ A backend supports either (or both) of two restore paths (see
   `backend_type` (`runtime/checkpointing/replay_mappers.py`); a backend "supports
   replay" exactly when a mapper is registered for its `backend_type`. Any backend
   routed to replay whose `backend_type` has no mapper fails loudly. The registry
-  ships `twitter_like` → `microblog_event_to_replay_action`; `reddit_like` has none
+  ships `twitter_like` → `microblog_event_to_replay_action` (defined next to its
+  backend in `environments/backends/twitter_like/replay.py`); `reddit_like` has none
   (no valid microblog mapping) and relies on its snapshot instead.
 
 Every shipped backend self-restores via `set_state`. The SQL backends snapshot

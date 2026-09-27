@@ -27,9 +27,8 @@ silisocs extra for it: install the ``hermes-agent`` package yourself (it supplie
 the hermes-agent 0.19 API (``registry.register(name, toolset, schema, handler)``,
 handlers called as ``handler(args, **kwargs)``); no live Hermes test runs in CI.
 
-Dependency note: ``hermes-agent`` pins ``openai==2.24.0`` which conflicts with the
-silisocs ``openai<2.0.0`` pin; install it in an isolated environment (or after the
-openai 2.x migration). See ``docs/harness_agents.md``.
+Dependency note: ``hermes-agent`` exact-pins ``openai==2.24.0``, inside the silisocs
+``openai`` range, so it installs into the same environment. See ``docs/harness_agents.md``.
 """
 
 from __future__ import annotations

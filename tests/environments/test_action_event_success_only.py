@@ -20,7 +20,7 @@ import pytest
 from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
-from silisocs.runtime.checkpointing.replay_mappers import microblog_event_to_replay_action
+from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 
@@ -281,6 +281,15 @@ def test_microblog_mapper_covers_state_changing_labels(
 def test_microblog_mapper_still_rejects_unknown_labels() -> None:
     with pytest.raises(ValueError, match="Unknown microblog action event label"):
         microblog_event_to_replay_action("definitely_not_a_label", {})
+
+
+def test_every_replayed_action_is_a_twitter_like_action(twitter: Any) -> None:
+    """The mapper can only name actions the backend it serves actually exposes."""
+    from silisocs.environments.backends.twitter_like.replay import _REPLAY
+
+    app, _logger = twitter
+    catalog = {entry["name"] for entry in app.action_catalog()}
+    assert {action for action, _args in _REPLAY.values()} <= catalog
 
 
 # --------------------------------------------------------------------------- #

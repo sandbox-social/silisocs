@@ -83,8 +83,8 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
     else:
         _line(
             None,
-            "hermes: not importable — install hermes-agent in an ISOLATED env "
-            "(its openai==2.24.0 pin conflicts with silisocs). See docs/harness_agents.md",
+            "hermes: not importable — `pip install hermes-agent` to enable HermesAgent. "
+            "See docs/harness_agents.md",
         )
     node_bin = shutil.which("node")
     openclaw_bin = shutil.which("openclaw")
