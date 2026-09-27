@@ -257,6 +257,51 @@ and skip actions. It fails loudly when a spec is missing required typed data,
 such as `extra_args["tools"]` for tool calls or `extra_args["schema"]` for
 structured outputs.
 
+### Deterministic agents: read the spec, not the prompt
+
+An agent that answers without a model (a scripted bot, a replayed plan) should
+take everything it needs from the `ActionSpec`, never from the prompt text or a
+table of backend-specific names:
+
+- `extra_args["tools"]` holds the schemas of the tools the GM offers this turn.
+  `silisocs.runtime.language_models.tool_schemas` reads them:
+  `find_tool_schema(tools, name)`, `required_parameters(schema)`, and
+  `fill_required_args(schema, text=..., target=...)` (id/target-named and
+  non-string parameters take the target, other string parameters the text;
+  nothing is invented).
+- `extra_args[ACTION_FORMAT_KEY]` (`silisocs.runtime.types`) names the text
+  grammar the GM's resolve component reads, an `ActionFormat`: `parsed_action`
+  (an `ACTION TYPE:` / `TARGET ID:` / `CONTENT:` / `REASONING:` block),
+  `generic_action` (`ACTION: <name>` followed by `<param>: <value>` lines), or
+  `tool_calling` (a tool-call spec, `output_type == TOOL_CALLS`).
+
+`silisocs.agents.fixed.FixedAgent` is the reference. It emits each plan entry's
+`action_type` exactly as written, since the backend's own verbs and
+`action_aliases` canonicalise names. A tool call's arguments are the entry's
+`tool_kwargs`, or, when an entry has no `tool_kwargs`, the offered tool's
+required parameters filled from `content`/`target_id`. With
+`action_output_mode: auto` (the default) it writes the stamped format. The game
+master stamps it after any action-prompt component (custom ones included) from
+the agent's resolve component's `action_format`; a spec with no format (a custom
+resolve declaring none) gets the `parsed_action` block.
+
+The `scripted` provider follows the same rule. `sample_text` returns
+`text_response` (default `"Scripted dry-run response."`). A tool-call spec gets
+the configured `tool_calls` if there are any. Otherwise it gets the first
+offered tool that `text_response` alone completes: every required parameter is
+free text (a string not named like a reference — `id`, `*_id`, `target*` take a
+target the model does not have), and a tool that takes the text is preferred over
+one with no arguments. If no offered tool qualifies, the call raises. That
+default is a **plumbing check**, not a meaningful action — which tool it picks
+follows the backend's catalog order (on a reddit-like it posts to a subreddit
+named after the text) — so configure `tool_calls` per backend for a smoke run
+that exercises real actions, or pass a `behavior_class_path` for anything smarter.
+
+`fill_required_args` (`runtime/language_models/tool_schemas.py`) is the rule both
+the scripted model and `FixedAgent` use: a reference-named parameter gets the
+target (`target_id`), any other string parameter the text (`content`), any other
+typed parameter the target.
+
 ### Optional async fast path
 
 Sync `act()` is the required contract. When the engine runs with

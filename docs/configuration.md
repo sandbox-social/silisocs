@@ -68,6 +68,7 @@ The slots, and where each is documented:
 | `env.gm_orchestration.gms[*].restore` | `CheckpointRestoreStrategy` | [Multi-GM layout](#multi-gm-layout) |
 | `sim.memory` | `MemoryPolicy` | [Agent Memory](#agent-memory-simmemory) |
 | `sim.initialization.{agents,game_masters,simulation}` | initializer | [Memory Initialization](memory_initialization.md), [Seed Posts](#seed-posts) |
+| `sim.initialization.simulation.params.provider` (under `built_in: seed_posts`) | `SeedPostProvider` | [Seed Posts](#seed-posts) |
 | `sim.engine.loop` | `LoopStrategy` | [Interactive Stepping](#interactive-stepping) |
 | `sim.engine.step` | `StepStrategy` | [Engine and Runtime](#engine-and-runtime) |
 | `sim.engine.turn_policy` (+ `flow_turn_policies`, `gm_turn_policies`) | `TurnPolicy` | [Engine Turn Policies](#engine-turn-policies) |
@@ -194,7 +195,10 @@ The error names the two ways out:
 
 - **`sim.llm.provider=scripted`** (and drop `sim.llm.disabled`) — a deterministic
   offline model that *does* answer tool calls. This is the smoke-run option, and
-  what every "dry run with no LLM calls" example in this page uses.
+  what every "dry run with no LLM calls" example in this page uses. Its default
+  tool answer is a plumbing check (the first offered tool its text completes —
+  see [Building Agents](building_agents.md)); set `sim.llm.extra_kwargs.tool_calls`
+  per backend when the smoke run should exercise specific actions.
 - **`sim.tool_calling.mode=none`** — keep the no-op model; agents then emit plain
   text read by the `parsed_action` / `generic_action` resolve components.
 
@@ -268,7 +272,7 @@ live in `sim.llm`, and they have opposite rules:
 |-----------|---------|-------------|
 | `sim.max_concurrent_actions` | `1000` | Max parallel LLM calls per step |
 | `sim.engine.loop.built_in` | `fixed_steps` | Episode-loop strategy. `fixed_steps` (the only built-in) runs steps from `start_step` up to `num_steps`, firing probe anchors, interventions, and checkpoints at each boundary; `class_path` swaps in a custom `LoopStrategy` (see [Interactive Stepping](#interactive-stepping)) |
-| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated) |
+| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot follows the backend: `custom` on a `SocialBackendApp` resolves with `parsed_action` (the backend's declared custom verbs), anything else with `generic_action` |
 | `sim.tool_calling.mode` | `single` | Tool dispatch mode: `none`, `single`, or `multi` |
 | `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt |
 | `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set (a positive integer; any other value fails at startup) |
@@ -651,14 +655,10 @@ cross-cutting validators run against `agents.persona_pipeline.classes` as it is
 actually composed (i.e. under the `agents` package, the way every scenario writes
 it):
 
-- **Cross-references.** `fully_connected_targets` (anywhere in the config,
-  including per-GM `gm_orchestration` blocks) must name a declared **sim role** —
-  a class's `sim_role_name`, defaulting to the class name (an explicit
-  `sim_role_name: null` or `""` also means "use the class name", both here and in
-  the builder) — not the class name when the two differ. Under a custom
-  `agents.builder.class_path` the check is **skipped**: that builder owns the
-  roles its agents carry, so nothing in the config can judge them.
-  `fixed_action.action_set_ref` must name a known set. Each
+- **Cross-references.** `fixed_action.action_set_ref` must name a known set.
+  (`fully_connected_targets` is checked by the `social_media` GM initializer at
+  startup, against the roles the built agents carry — see the GM initialize slot
+  under [Seed Posts](#seed-posts).) Each
   `eval.probes.probes.<id>` must be a mapping declaring a `probe_type`, so a
   mis-shaped probe block cannot silently deploy zero probes — except for an entry
   the probe deployer would skip anyway (`deployment.enabled: false`, globally or
@@ -908,7 +908,6 @@ gm:
     type: twitter_like
     class_path: null
     params:
-      perform_operations: false
       app_description: |
         Twitter-like social backend. Agents can create posts, reply, like, ...
 ```
@@ -1026,7 +1025,6 @@ gm:
       fulfilled_need_reward: 1      # satisfaction added per need met at upkeep
       shortage_penalty: 1           # satisfaction removed per need unmet at upkeep
       resources: [food, wood, ore]  # the tradable resource vocabulary
-      perform_operations: false
       app_description: |
         You are operating in a resource market environment. ...
 ```
@@ -1070,7 +1068,6 @@ gm:
           description: Repair the central workbench for future collaboration.
           required_effort: 3
           completion_message: The repaired workbench is ready for group projects.
-      perform_operations: false
       app_description: |
         You are operating in a virtual space. ...
 ```
@@ -1197,8 +1194,9 @@ both canonical and selectable names. This works on the default
 `ComponentGameMaster` (no `MultiFlowGameMaster` needed). The terminal `FINISHED`
 signal is never blocked, so open-ended flows can always terminate. Omitting the
 key preserves current behavior. In `custom` (`parsed_action`) mode, specify
-filters using the agent-facing verbs the parser emits (`post`, `like`, `reply`,
-`repost`); in `generic`/`tool_calling` mode, use backend action names. The
+filters using the agent-facing verbs the backend declares in `custom_verbs()`
+(`post`, `like`, `reply`, `repost` for twitter_like), which also honour the
+backend's `enabled_actions`/`excluded_actions`; in `generic`/`tool_calling` mode, use backend action names. The
 strictness follows the RESOLVE COMPONENT (not `sim.action_mode`): under
 `resolve.built_in: parsed_action`, names that match no backend action are
 matched literally and logged as a warning (world-defined verbs may
@@ -1229,20 +1227,36 @@ native agents mix freely in one GM.
 
 ### Seed Posts
 
-Initialize agent feeds with background posts before the simulation starts:
+Initialize agent feeds with background posts before the simulation starts. Where the
+text comes from is the `provider` slot (`{built_in | class_path, params}`, strict
+params); `built_in` defaults to `agent`:
 
-| Type | Description |
-|------|-------------|
-| `agent` | Ask agents for starting posts through their normal act path |
-| `csv` | Pre-written posts from a CSV file (`agent_name,post_text`) |
-| `json` | Pre-written posts from a JSON file (`{"agent_name": "post_text"}`) |
-| `none` | Disable seed posts (organic growth only) |
-| `fallback` | File values first, agent-generated posts for missing agents |
+| `provider.built_in` | Description | `params` |
+|------|-------------|----------|
+| `agent` | Ask agents for starting posts through their normal act path | `prompt` (optional) |
+| `csv` | Pre-written posts from a CSV file (`name`/`username` + `seed_post`/`previous_tweets` columns) | `file_path` |
+| `json` | Pre-written posts from a JSON file (`{"agent_name": "post_text"}`) | `file_path` |
+| `fallback` | File values first, agent-generated posts for missing agents | `file_path`, `file_type`, `prompt` |
+| `none` | Disable seed posts (organic growth only) | — |
+
+A `provider.class_path` names your own `SeedPostProvider` subclass
+(`silisocs.initialization.simulation.seed_posts`), implementing
+`get_seed_posts(*, agents, context) -> {agent name: text}`.
 
 The `agent` path sends a spec tagged `seed_post`: a `FixedAgent` answers with its
 configured `seed_post` (none if empty) without consuming a plan item, and a harness
 agent answers on its probe path (no harness turn). A `csv`/`json` file that has a seed
 post for none of the run's agents fails at startup.
+
+Each seed post is made by the backend of the game master that owns the agent's flow:
+the initializer asks it for its post action (`SocialBackendApp.post_action`), so a
+custom social backend gets seed posts by declaring its post verb — there is no
+per-backend table to extend. `post_args` overrides that action's arguments (for
+example `{subreddit: news}` on a `reddit_like` backend; unset, the backend's own
+`default_subreddit`). A backend that declares no post action refuses seed posts
+loudly; seed a non-social backend with an `inject_action` intervention at step 0
+instead. With several game masters, an agent whose flow no GM owns is a startup
+error (a single-GM run posts everything through its one GM).
 
 ```yaml
 sim:
@@ -1251,9 +1265,10 @@ sim:
       built_in: seed_posts
       class_path: null
       params:
-        type: agent
-        params:
-          file_path: null   # Path to CSV/JSON file when type is csv/json/fallback
+        provider:
+          built_in: agent       # agent | csv | json | fallback | none
+          params: {}            # e.g. {file_path: seeds.csv} for csv/json/fallback
+        post_args: {}           # overrides for the backend's post action
 ```
 
 Agent and Game Master initialization are configured separately:
@@ -1283,7 +1298,23 @@ env:
         params: {}
 ```
 
-(`none` and `disabled` are aliases for the same no-op initializer.)
+(`none` and `disabled` are aliases for the same no-op initializer.) The classes live
+beside the other GM components: `GameMasterInitializer` (the base a custom
+`class_path` subclasses), `NoOpGameMasterInitializer` and
+`AppInitializeGameMasterInitializer` in
+`silisocs.environments.gm.components.initialize`, and
+`SocialMediaGameMasterInitializer` in
+`silisocs.environments.gm.components.social_media.initialize`.
+
+The `social_media` initializer takes one param, `graph` (the follow-graph and
+backend setup config: `network_type`, `fully_connected_targets`, subreddits, ...).
+At startup it checks every `fully_connected_targets` entry against the sim roles the
+run's agents carry plus the roles the persona pipeline declares — a persona class's
+`sim_role_name`, defaulting to the class name (an explicit `sim_role_name: null` or
+`""` also means the class name) — and raises on a role that is neither (typically
+the class name where the two differ), since the graph generator would otherwise
+silently make no hubs. A declared role whose class builds no agent (`count: 0`, an
+ablation arm) is accepted: it simply has no hubs.
 
 ### Agent Memory (`sim.memory`)
 
@@ -1487,7 +1518,7 @@ env:
 
 | Param | Default (preset) | Meaning |
 |---|---|---|
-| `default_recsys_type` | `null` | Which recommender to **compute**. `twitter_like` supports `twitter` (sentence-transformer embeddings), `twitter_tfidf` (TF-IDF, no model download), and `twhin`; `reddit_like` supports `reddit` and `twhin`; an unsupported name fails at init. `null` means *no recommender is configured* — the component logs a `recsys_update_skipped` / `no_recsys_types` event and does nothing, so feeds fall back to follower-based content. Swappable mid-run via the `set_recsys` intervention. |
+| `default_recsys_type` | `null` | Which recommender to **compute**. `twitter_like` supports `twitter` (sentence-transformer embeddings), `twitter_tfidf` (TF-IDF, no model download), and `twhin`; `reddit_like` supports `reddit` and `twhin`; an unsupported name fails at init. `null` means *no recommender is configured* — the component skips its update (a debug log line, nothing in `action_events.jsonl`), so feeds fall back to follower-based content. Supported types come from the backend (`supported_recsys_types()`); the like-trace options below are forwarded only when set, and a backend that does not take one (reddit_like, mastodon) fails at init. Swappable mid-run via the `set_recsys` intervention. |
 | `update_every_n_steps` | `1` | Steps between recommendation refreshes. |
 | `lazy` | `true` | Scope each refresh to agents that have acted since the last one, instead of the whole population. With `update_every_n_steps > 1` the scoped set accumulates across skipped steps, so nobody active is missed. Backends whose `update_recommendations` does not accept `active_agent_names` fall back to a full recompute. |
 | `max_posts` | `10` | Maximum recommended posts stored per user per refresh. |
@@ -2189,6 +2220,7 @@ interventions:
       - kind: inject_post                # one-shot (sugar for inject_action)
         author: Daily News               # any account; a non-agent gets its own account
         text: "BREAKING: ..."
+        args: {}                         # overrides for the backend's post action
       - kind: inject_action              # one-shot (the generic form)
         agent: Moderator
         action: follow_user              # any backend catalog action name
@@ -2213,7 +2245,7 @@ state) or *one-shot* (a single event):
 | `set_router` | persistent | re-point the router at `flow`'s branch node with `slot` (a stateless plain callable, rebuilt via `build_router`); needs a `multi_gm*` step strategy whose chain for `flow` contains a branch |
 | `swap_component` | persistent | hot-swap a **stateless** GM component — `role` ∈ `observe` / `next_acting` / `update` — with `slot` (rebuilt with the GM's live wiring); refused when the outgoing OR incoming component has non-empty `get_state()` (retune stateful components with `set_component_params` instead) |
 | `inject_action` | one-shot | invoke any backend catalog action as `agent` (a typed tool call — `action` name + `args` — resolved through the GM's resolve component, which validates against the catalog and injects the runtime actor) |
-| `inject_post` | one-shot | sugar for `inject_action`: post `text` as `author` (any account — a name no agent has posts from a backend-only account created on its first post) via the backend's canonical post action (the same per-backend mapping the seed-post initializer uses; `action_mapping` extends it for custom backends, `subreddit` targets reddit-likes and defaults to the backend's own `graph_config.default_subreddit`) |
+| `inject_post` | one-shot | sugar for `inject_action`: post `text` as `author` (any account — a name no agent has posts from a backend-only account created on its first post) via the GM backend's declared post action (`SocialBackendApp.post_action`, the same call seed posts make); `args` overrides that action's arguments (e.g. `{subreddit: news}` on a reddit-like; unset = the backend's default). A backend without a post action refuses it — use `inject_action` there |
 | `broadcast_observation` | one-shot | deliver `text` to targeted agents' memory (`agents: []` = all) |
 | `custom` | declared by the class | `class_path` to an `InterventionHandler` subclass, built with `params`. The action keys it reads are declared on the class: `allowed_keys` (a frozenset; default empty), `agent_keys` (agent names, roster-checked like the built-ins), and `account_keys` (account names that need not be agents; a non-agent name is warned about) |
 

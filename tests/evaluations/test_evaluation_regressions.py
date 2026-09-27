@@ -119,14 +119,27 @@ def test_activity_summary_counts_step_zero() -> None:
 
 
 def test_engagement_counts_only_actions_after_the_post_was_shown(tmp_path: Path) -> None:
-    exposures = [{"agent": "a", "episode": 3, "posts": [{"id": 1}, {"id": 2}]}]
+    tw = {"backend_type": "twitter_like"}
+    exposures = [{**tw, "agent": "a", "episode": 3, "posts": [{"id": 1}, {"id": 2}]}]
     actions = [
         # Own post created at step 0, shown back at step 3: not engagement with a feed item.
-        {"source_user": "a", "label": "post", "episode": 0, "data": {"post_id": "1"}},
-        {"source_user": "a", "label": "like", "episode": 3, "data": {"post_id": "2"}},
+        {**tw, "source_user": "a", "label": "post", "episode": 0, "data": {"post_id": "1"}},
+        {**tw, "source_user": "a", "label": "like", "episode": 3, "data": {"post_id": "2"}},
     ]
     for name, rows in (("exposure_events.jsonl", exposures), ("action_events.jsonl", actions)):
         (tmp_path / name).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (tmp_path / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "artifacts": {
+                    "action_events": ["action_events.jsonl"],
+                    "exposure_events": ["exposure_events.jsonl"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     summary = exposure_action_join(tmp_path)["a"]
     assert summary["engaged_post_ids"] == ["2"]
     assert summary["engagement_rate"] == 0.5

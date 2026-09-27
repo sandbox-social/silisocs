@@ -64,19 +64,18 @@ class NetworkConfig(BaseModel):
 
 
 class BackendConfig(BaseModel):
-    """BackendConfig."""
+    """The generated world's platform: one of the social backends the writer supports.
 
-    type: str = "twitter_like"
+    The writer emits the social GM components (follow-graph initializer, timeline
+    observation, recommendation update, seed posts), so ``type`` is limited to the
+    local social backends; any other backend needs hand-written config.
+    ``enabled_actions`` is ``None`` (the backend's full catalog) unless narrowed to
+    that backend's own action names.
+    """
+
+    type: Literal["twitter_like", "reddit_like"] = "twitter_like"
     timeline_mode: Literal["follower_chronological", "pure_recsys"] = "follower_chronological"
-    enabled_actions: list[str] = Field(
-        default_factory=lambda: [
-            "create_tweet",
-            "reply_to_tweet",
-            "like_tweet",
-            "repost_tweet",
-            "FINISHED",
-        ]
-    )
+    enabled_actions: list[str] | None = None
 
 
 class ProbeDeployment(BaseModel):

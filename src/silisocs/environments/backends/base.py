@@ -21,7 +21,10 @@ from typing import Any, Literal, get_type_hints
 import docstring_parser
 import termcolor
 
-from silisocs.environments.backends.event_semantics import EventSemantics
+from silisocs.environments.backends.event_semantics import (
+    EventSemantics,
+    resolve_event_semantics,
+)
 from silisocs.exceptions import ActionError, BackendError
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
@@ -77,19 +80,6 @@ class ActionResult:
 # --------------------------------------------------------------------------- #
 
 _DATE_FORMAT = "%Y-%m-%d %H:%M"
-
-# Data keys scanned by iter_committed_events(text_contains_any=...). Backends log the
-# text an agent authored under different keys (twitter/mastodon: post_text; reddit:
-# content/title; profiles: new_bio; quote/status: status/text), so the text filter
-# checks all of them to stay backend-agnostic.
-_COMMITTED_TEXT_KEYS: tuple[str, ...] = (
-    "post_text",
-    "content",
-    "title",
-    "status",
-    "text",
-    "new_bio",
-)
 
 _ARGUMENT_REGEX = re.compile(r"(?P<param>\w+):\s*(?P<value>[^\n]+)")
 
@@ -261,10 +251,10 @@ def is_action_rejection(exc: BaseException) -> bool:
 def record_unexpected_action_error(action_name: str, exc: Exception) -> None:
     """Log and count a non-ActionError escaping a backend action.
 
-    The counted boundary for ``backend_action_errors``. Backends whose own
-    dispatchers (``parse_and_resolve_action``) sit outside the invoke layer call
-    this and then RE-RAISE, so an unexpected failure is both counted and left to
-    the engine's turn isolation instead of being disguised as a friendly message.
+    The counted boundary for ``backend_action_errors``: the invoke layer calls it
+    for every action. A dispatcher that calls action methods directly (outside
+    ``invoke_action_detailed``) should call this and then RE-RAISE, so an
+    unexpected failure is counted and never disguised as a friendly message.
     """
     _LOGGER.exception("Backend action '%s' raised unexpectedly: %s", action_name, exc)
     SimMetricsCollector.get().increment_counter("backend_action_errors")
@@ -288,23 +278,6 @@ def _record_argument_parse_failure(
         exc,
     )
     SimMetricsCollector.get().increment_counter("action_argument_coercion_failures")
-
-
-def record_invalid_action_target(action_type: str, target_id: Any) -> str:
-    """Count an unparseable target id and return the agent-facing rejection message.
-
-    Shared by the backends' custom-mode dispatchers so a non-numeric TARGET ID is
-    reported the same way the resolve component reports it (``action_invalid_targets``),
-    rather than surfacing as an ``int()`` ValueError disguised as a backend failure.
-    """
-    SimMetricsCollector.get().increment_counter("action_invalid_targets")
-    _LOGGER.warning(
-        "Action '%s' has invalid TARGET ID %r (numeric id required).", action_type, target_id
-    )
-    return (
-        f"Could not perform '{action_type}': TARGET ID {target_id!r} is not a valid "
-        "numeric id. Use an id from the timeline."
-    )
 
 
 def is_runtime_owned_parameter(name: str) -> bool:
@@ -425,6 +398,37 @@ def _class_action_descriptors(cls: type) -> tuple[ActionDescriptor, ...]:
     )
 
 
+@functools.cache
+def _authored_text_paths(cls: type) -> tuple[str, ...]:
+    """Payload paths of the text a backend's actions author, from its event semantics.
+
+    Every semantic field named ``<namespace>.text`` (``content.text``,
+    ``communication.text``, ...) counts, so the committed-events text filter reads
+    what the backend class declares rather than a list of payload keys here.
+    """
+    fields = resolve_event_semantics("", cls).fields
+    return tuple(
+        dict.fromkeys(
+            path
+            for name, paths in fields.items()
+            if name.rpartition(".")[2] == "text"
+            for path in paths
+        )
+    )
+
+
+def _payload_text(data: Mapping[str, Any], paths: Sequence[str]) -> str:
+    """Join the values found at dotted ``paths`` in an event payload."""
+    found: list[str] = []
+    for path in paths:
+        value: Any = data
+        for part in path.split("."):
+            value = value.get(part) if isinstance(value, Mapping) else None
+        if value not in (None, ""):
+            found.append(str(value))
+    return " ".join(found)
+
+
 # --------------------------------------------------------------------------- #
 # BackendApp Base Class
 # --------------------------------------------------------------------------- #
@@ -475,6 +479,16 @@ class BackendApp(metaclass=abc.ABCMeta):
     event_semantics: typing.ClassVar[
         Mapping[str, Mapping[str, Sequence[str]]] | EventSemantics | None
     ] = None
+    # Labels this class logs that change no replayable state (reads, setup rows,
+    # the finish no-op). Declare only your own: the replay restore strategy skips
+    # every label in replay_skipped_labels() (the union over the class's MRO)
+    # before a replay mapper sees the row.
+    non_replayable_labels: typing.ClassVar[frozenset[str]] = frozenset({"finish_action_episode"})
+
+    @classmethod
+    def replay_skipped_labels(cls) -> frozenset[str]:
+        """Return every ``non_replayable_labels`` declared by this class and its bases."""
+        return frozenset().union(*(vars(k).get("non_replayable_labels", ()) for k in cls.__mro__))
 
     def __init__(self) -> None:
         self._enabled_actions: set[str] | None = None
@@ -647,8 +661,9 @@ class BackendApp(metaclass=abc.ABCMeta):
         ``source_user``; ``since_episode``/``before_episode`` bound the episode
         (inclusive lower, exclusive upper — an unstamped ``episode is None`` event is
         excluded whenever either bound is set); ``text_contains_any`` keeps events
-        whose authored text (any of ``_COMMITTED_TEXT_KEYS`` in ``data``) contains a
-        needle (case-insensitive). Yielded records are copies (mutating one — including
+        whose authored text contains a needle (case-insensitive) — the payload paths
+        of every ``*.text`` semantic field the class declares (``content.text``,
+        ``communication.text``, ...), so a backend declaring none never matches. Yielded records are copies (mutating one — including
         its ``data`` — does not touch the mirror). Iteration is commit order, which is
         scheduling-dependent under concurrent turns, so don't rely on it for ordering.
         """
@@ -678,6 +693,7 @@ class BackendApp(metaclass=abc.ABCMeta):
         """
         label_set = None if labels is None else {str(x) for x in labels}
         needles = None if not text_contains_any else [str(x).lower() for x in text_contains_any]
+        text_paths = _authored_text_paths(type(self)) if needles else ()
         for event in tuple(self._committed_event_log()):
             if label_set is not None and str(event.get("label", "")) not in label_set:
                 continue
@@ -689,8 +705,7 @@ class BackendApp(metaclass=abc.ABCMeta):
             if before_episode is not None and (episode is None or episode >= before_episode):
                 continue
             if needles is not None:
-                data = event.get("data") or {}
-                text = " ".join(str(data.get(key, "")) for key in _COMMITTED_TEXT_KEYS).lower()
+                text = _payload_text(event.get("data") or {}, text_paths).lower()
                 if not any(needle in text for needle in needles):
                     continue
             yield event
@@ -1305,231 +1320,16 @@ def _param_to_json_schema(param: "Parameter") -> dict:
     return {"type": "string"}  # fallback
 
 
-# --------------------------------------------------------------------------- #
-# SocialBackendApp - social-specific backend base
-# --------------------------------------------------------------------------- #
+# The social tier used to live here; it moved to ``backends.social.app``. The old
+# import path keeps working through this pointer (import from the new home).
+_MOVED_TO_SOCIAL = frozenset(
+    {"CustomVerb", "PlatformBackedSocialApp", "SocialBackendApp", "record_invalid_action_target"}
+)
 
 
-class SocialBackendApp(BackendApp):
-    """Backend capability interface for timeline and recommendation components.
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_TO_SOCIAL:
+        from silisocs.environments.backends.social import app  # noqa: PLC0415
 
-    Backends that use timeline observation, social state setup, parsed social
-    actions, or recommendation update components implement this interface on
-    top of the domain-neutral :class:`BackendApp`.
-
-    This class is a pure interface: every capability method raises until the
-    concrete backend implements it, so each backend owns its timeline and
-    recommendation behavior outright (mastodon implements them against a live
-    server). Backends built on a local SQLite platform engine can opt into the
-    shared plumbing in :class:`PlatformBackedSocialApp` instead of re-writing
-    it (twitter_like, reddit_like).
-    """
-
-    def _get_username(self, display_name: str) -> str:
-        """Map an agent display name to this backend's platform username."""
-        del display_name
-        raise NotImplementedError(f"{type(self).__name__} does not map agent names to users.")
-
-    def recsys_active_types(self) -> set[str]:
-        """Return recsys algorithm types currently live on the backend.
-
-        The recommendation-update component reconciles configured types against
-        this set, so a backend whose in-memory recsys engine was rebuilt empty on
-        checkpoint restore reports an empty set and triggers a lazy re-init. The
-        default has no live recsys state.
-        """
-        return set()
-
-    def setup_social_state(
-        self,
-        *,
-        agent_names: list[str],
-        sim_roles: dict[str, str] | None = None,
-        graph_config: dict[str, Any] | None = None,
-        following_graph: dict[str, list[str]] | None = None,
-        agent_bios: dict[str, str] | None = None,
-    ) -> None:
-        """Set up social users and relationships for this backend."""
-        del agent_names, sim_roles, graph_config, following_graph, agent_bios
-        raise NotImplementedError(f"{type(self).__name__} does not implement social state setup.")
-
-    def get_timeline(self, user_name: str, limit: int = 10) -> list[dict]:
-        """Return raw timeline data for a user."""
-        del user_name, limit
-        raise NotImplementedError(f"{type(self).__name__} does not implement timelines.")
-
-    def get_timeline_mode(
-        self,
-        timeline_mode: str,
-        user_name: str,
-        limit: int = 10,
-        recsys_type: str | None = None,
-        **timeline_config: dict,
-    ) -> list[dict]:
-        """Fetch timeline using a configured timeline mode.
-
-        Args:
-            timeline_mode: Timeline mode (follower_chronological, pure_recsys,
-                hybrid_recsys_follower, etc.)
-            user_name: Display name of the user.
-            limit: Maximum number of posts.
-            recsys_type: Optional recommendation algorithm override.
-            **timeline_config: Mode-specific config (e.g., recsys_ratio).
-
-        Returns
-        -------
-            List of post dicts for the timeline.
-        """
-        del timeline_mode, user_name, limit, recsys_type, timeline_config
-        raise NotImplementedError(f"{type(self).__name__} does not implement timeline modes.")
-
-    def update_recommendations(
-        self,
-        active_user_ids: list[int] | None = None,
-        max_posts: int = 10,
-        active_agent_names: Sequence[str] | None = None,
-    ) -> None:
-        """Recompute recommendation state for the given users (or everyone)."""
-        del active_user_ids, max_posts, active_agent_names
-        raise NotImplementedError(f"{type(self).__name__} does not implement recommendations.")
-
-    def format_timeline_for_observation(self, timeline: list[dict]) -> str:
-        """Convert raw timeline data into text for an agent observation."""
-        del timeline
-        raise NotImplementedError(f"{type(self).__name__} does not format social timelines.")
-
-    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str | ActionResult:
-        """Dispatch a parsed social action to the correct backend method.
-
-        A failure/no-op branch may return ``ActionResult(committed=False)``; the
-        parsed-action resolve component unwraps it to its message text.
-        """
-        del user_name, action_data
-        raise NotImplementedError(f"{type(self).__name__} does not resolve social actions.")
-
-
-class PlatformBackedSocialApp(SocialBackendApp):
-    """Shared :class:`SocialBackendApp` plumbing for local platform engines.
-
-    Opt-in base for backends whose social state lives in a local platform
-    engine (``self._platform``, e.g. a :class:`SqliteSocialEngineBase`
-    subclass): the timeline-mode fetch, the recommendation update, and the
-    recsys liveness probe below are pure name-mapping/logging plumbing around
-    ``_platform`` calls, byte-identical across such backends. Backends with
-    their own social substrate (mastodon's live server) subclass
-    :class:`SocialBackendApp` directly and keep independent implementations.
-    """
-
-    # Platform engine backing the shared implementations below.
-    # Concrete apps assign it in their constructor.
-    _platform: Any = None
-
-    def recsys_active_types(self) -> set[str]:
-        """Return recsys types currently live on the platform (empty after restore)."""
-        return set(getattr(self._platform, "_recsys_types", {}) or {})
-
-    def _resolve_active_user_ids(self, active_agent_names: Sequence[str]) -> list[int]:
-        """Translate agent display names to backend user ids (unknowns skipped).
-
-        Used by scoped recommendation updates: the update component knows agents
-        by display name while the platform recsys keys on numeric user ids. Names
-        with no platform user (e.g. agents owned by another GM's backend) are
-        dropped silently — a scoped update simply has nothing to refresh for them.
-        Relies on the concrete app's ``_get_username`` mapping and its platform's
-        cached ``get_user_id``.
-        """
-        if self._platform is None:
-            return []
-        ids: list[int] = []
-        seen: set[int] = set()
-        for display_name in active_agent_names:
-            try:
-                username = self._get_username(str(display_name))
-            except ValueError:
-                continue
-            user_id = self._platform.get_user_id(username)
-            if isinstance(user_id, int) and user_id not in seen:
-                seen.add(user_id)
-                ids.append(user_id)
-        return ids
-
-    def get_timeline_mode(
-        self,
-        timeline_mode: str,
-        user_name: str,
-        limit: int = 10,
-        recsys_type: str | None = None,
-        **timeline_config: dict,
-    ) -> list[dict]:
-        """Fetch a timeline via the platform engine and log the retrieval."""
-        # A failed read PROPAGATES to the engine's counted turn isolation: an empty
-        # timeline here would be indistinguishable from a legitimately empty feed.
-        timeline = list(
-            self._platform.get_timeline(
-                timeline_mode,
-                self._get_username(user_name),
-                limit,
-                recsys_type=recsys_type,
-                **timeline_config,
-            )
-            or []
-        )
-        self._log_action_event(
-            source_user=str(user_name),
-            label="timeline_retrieval",
-            data={
-                "timeline_mode": str(timeline_mode),
-                "recsys_type": str(recsys_type or ""),
-                "requested_limit": int(limit),
-                "returned_posts": len(timeline),
-            },
-        )
-        return timeline
-
-    def update_recommendations(
-        self,
-        active_user_ids: list[int] | None = None,
-        max_posts: int = 10,
-        active_agent_names: Sequence[str] | None = None,
-    ) -> None:
-        """Update recommendation rows via the underlying platform and log counts.
-
-        ``active_agent_names`` scopes the recompute to those agents' users (their
-        rows are replaced; everyone else's are left as-is) — the O(active) path
-        the recommendation-update component uses. ``active_user_ids`` remains for
-        callers that already hold platform ids. Neither set = full recompute.
-        """
-        if active_agent_names is not None and active_user_ids is None:
-            active_user_ids = self._resolve_active_user_ids(active_agent_names)
-            if not active_user_ids:
-                # A scoped update matching no platform users refreshes nothing;
-                # deliberately NOT a fall-through to a full-population recompute.
-                self._log_action_event(
-                    source_user=SYSTEM_ACTOR,
-                    label="recsys_update",
-                    data={
-                        "active_user_ids_count": 0,
-                        "max_posts": int(max_posts),
-                        "recommendation_rows": 0,
-                        "scoped": True,
-                    },
-                )
-                return
-        # The platform reports rows written this pass — no COUNT(*) scan needed.
-        # (Scoped updates replace only the active users' rows, so this is the
-        # refresh size, not the live table size.)
-        rec_count = int(
-            self._platform.update_recommendations(
-                active_user_ids=active_user_ids, max_posts=max_posts
-            )
-        )
-        self._log_action_event(
-            source_user=SYSTEM_ACTOR,
-            label="recsys_update",
-            data={
-                "active_user_ids_count": len(active_user_ids or []),
-                "max_posts": int(max_posts),
-                "recommendation_rows": rec_count,
-                "scoped": active_user_ids is not None,
-            },
-        )
+        return getattr(app, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,7 +1,7 @@
 """Exposure→action analysis: join what agents SAW against what they DID.
 
-Reads the paired ``exposure_events.jsonl`` (post ids + source shown to each
-agent per turn) and ``action_events.jsonl`` (what each agent did) for a run and
+Reads a run's paired exposure events (content ids shown to each agent per turn)
+and action events (what each agent did) through its ``RunArtifact`` and
 computes, per agent, how much of what they were shown they engaged with — the
 scientific object for recommender / platform-design studies.
 
@@ -12,82 +12,134 @@ a study-level analysis layer, not here.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import (
-    resolve_action_event_files,
-    resolve_exposure_event_files,
+from silisocs.evaluations.content_refs import (
+    ContentRef,
+    created_ref,
+    engaged_refs,
+    resolve_ref,
+    root_ref,
 )
 from silisocs.evaluations.normalize import safe_int
-from silisocs.evaluations.run_artifact import iter_jsonl as _iter_jsonl
-
-# Keys under an action event's ``data`` that may reference a post the agent
-# engaged with. Includes reply/quote parents (the actually-engaged post) as well
-# as the direct target; the acting agent's own newly-created post id is also here,
-# which the time-ordered join below excludes (it was created before it was shown).
-_TARGET_ID_KEYS = ("reply_to_id", "quote_of_id", "target_id", "post_id", "tweet_id", "id")
-
-
-def _action_target_ids(event: dict[str, Any]) -> set[str]:
-    """Post ids (as strings) an action may have engaged with.
-
-    Ids are compared as strings because backends log post ids as strings
-    (``str(post_id)``) while exposure events carry them as JSON numbers.
-    """
-    data = event.get("data")
-    if not isinstance(data, dict):
-        return set()
-    return {str(data[key]) for key in _TARGET_ID_KEYS if data.get(key) is not None}
+from silisocs.evaluations.run_artifact import RunArtifact, load_run
+from silisocs.evaluations.vocabulary import (
+    EventSemantics,
+    event_semantics_for,
+    parse_event_semantics,
+)
 
 
-def exposure_action_join(run_dir: str | Path) -> dict[str, dict[str, Any]]:
-    """Per-agent exposure→action summary for a run directory.
+def _semantics_resolver(artifact: RunArtifact) -> Callable[[str], EventSemantics]:
+    """backend_type -> its event semantics: the live declaration, else the run manifest."""
+    cache: dict[str, EventSemantics] = {}
 
-    Returns ``{agent: {exposures, exposed_post_ids, engaged_post_ids,
-    engagement_rate}}`` where ``exposures`` counts exposure events, the id sets
-    are sorted unique post ids, and ``engagement_rate`` is
-    ``|engaged ∩ exposed| / |exposed|`` (0 when nothing was shown), counting an
-    action only at or after the episode its post was first shown to the agent.
-    """
-    # Compare post ids as strings throughout: exposure events log ids as JSON
-    # numbers, backends log action target ids as strings.
-    # agent -> post id -> first episode it was shown to that agent.
-    first_seen: dict[str, dict[str, int]] = defaultdict(dict)
+    def resolve(backend_type: str) -> EventSemantics:
+        if backend_type not in cache:
+            semantics = event_semantics_for(backend_type) if backend_type else EventSemantics()
+            if not (semantics.roles or semantics.fields or semantics.label_tags):
+                recorded = [
+                    gm.get("event_semantics")
+                    for gm in artifact.game_masters
+                    if isinstance(gm, dict) and gm.get("backend_type") == backend_type
+                ]
+                semantics = parse_event_semantics(recorded[0]) if recorded else semantics
+            cache[backend_type] = semantics
+        return cache[backend_type]
+
+    return resolve
+
+
+_Resolver = Callable[[str], EventSemantics]
+
+
+def _first_seen(
+    artifact: RunArtifact, semantics_for: _Resolver
+) -> tuple[dict[str, dict[ContentRef, int]], dict[str, int]]:
+    """Agent -> shown root ref -> first episode shown, and agent -> exposure count."""
+    first_seen: dict[str, dict[ContentRef, int]] = defaultdict(dict)
     exposure_counts: dict[str, int] = defaultdict(int)
-    for event in _iter_jsonl(resolve_exposure_event_files(run_dir)):
+    for event in artifact.iter_exposures():
         agent = str(event.get("agent") or "")
         if not agent:
             continue
         exposure_counts[agent] += 1
         episode = safe_int(event.get("episode"))
+        backend_type = str(event.get("backend_type") or "")
+        semantics = semantics_for(backend_type)
+        seen = first_seen[agent]
         for post in event.get("posts") or []:
             if isinstance(post, dict) and post.get("id") is not None:
-                seen = first_seen[agent]
-                seen[str(post["id"])] = min(seen.get(str(post["id"]), episode), episode)
+                ref = root_ref(semantics, backend_type, post["id"])
+                seen[ref] = min(seen.get(ref, episode), episode)
+    return first_seen, exposure_counts
 
-    # Engagement counts only at or after the post was shown: an action before any
-    # exposure — including the actor's own post, whose new id is also in `data`
-    # and may reach their feed later — is not engagement WITH what they were shown.
-    engaged_ids: dict[str, set[str]] = defaultdict(set)
-    for event in _iter_jsonl(resolve_action_event_files(run_dir)):
-        agent = str(event.get("source_user") or "")
+
+def _action_refs(
+    artifact: RunArtifact, semantics_for: _Resolver
+) -> list[tuple[str, int, set[ContentRef]]]:
+    """Per action ``(agent, episode, refs)``: the content it created and engaged with.
+
+    The created ref is kept because some roots are engagement too (a quote logs the
+    quoted post as its id); the actor's own new content is excluded by the time
+    filter in :func:`exposure_action_join` (it existed before it was shown).
+    """
+    parsed: list[tuple[str, int, ContentRef | None, tuple[ContentRef, ...]]] = []
+    for event in artifact.iter_actions():
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        backend_type = str(event.get("backend_type") or "")
+        label = str(event.get("label") or "")
+        semantics = semantics_for(backend_type)
+        parsed.append(
+            (
+                str(event.get("source_user") or ""),
+                safe_int(event.get("episode")),
+                created_ref(semantics, backend_type, label, data),
+                engaged_refs(semantics, backend_type, label, data),
+            )
+        )
+    known = {created for _, _, created, _ in parsed if created is not None}
+    return [
+        (agent, episode, {ref for ref in (created, resolve_ref(engaged, known)) if ref})
+        for agent, episode, created, engaged in parsed
+    ]
+
+
+def exposure_action_join(run: RunArtifact | str | Path) -> dict[str, dict[str, Any]]:
+    """Per-agent exposure→action summary for a run (an artifact or its directory).
+
+    Returns ``{agent: {exposures, exposed_post_ids, engaged_post_ids,
+    engagement_rate}}`` where ``exposures`` counts exposure events, the id sets
+    are sorted unique shown ids, and ``engagement_rate`` is
+    ``|engaged ∩ exposed| / |exposed|`` (0 when nothing was shown), counting an
+    action only at or after the episode its content was first shown to the agent.
+    Ids are matched as namespaced content refs built from each backend's declared
+    event semantics, so a reply to comment 3 never counts as engaging post 3.
+    """
+    artifact = run if isinstance(run, RunArtifact) else load_run(run)
+    semantics_for = _semantics_resolver(artifact)
+    first_seen, exposure_counts = _first_seen(artifact, semantics_for)
+
+    # Engagement counts only at or after the content was shown: an action before
+    # any exposure (including the actor's own post, which may reach their feed
+    # later) is not engagement WITH what they were shown.
+    engaged: dict[str, set[ContentRef]] = defaultdict(set)
+    for agent, episode, refs in _action_refs(artifact, semantics_for):
         seen = first_seen.get(agent, {})
-        episode = safe_int(event.get("episode"))
-        engaged_ids[agent] |= {
-            post_id
-            for post_id in _action_target_ids(event)
-            if post_id in seen and seen[post_id] <= episode
-        }
+        engaged[agent] |= {ref for ref in refs if ref in seen and seen[ref] <= episode}
 
     summary: dict[str, dict[str, Any]] = {}
     for agent in set(exposure_counts) | set(first_seen):
-        exposed_ids = set(first_seen.get(agent, {}))
-        engaged = engaged_ids.get(agent, set())
+        exposed = set(first_seen.get(agent, {}))
+        hits = engaged.get(agent, set())
         summary[agent] = {
             "exposures": exposure_counts.get(agent, 0),
-            "exposed_post_ids": sorted(exposed_ids, key=str),
-            "engaged_post_ids": sorted(engaged, key=str),
-            "engagement_rate": (len(engaged) / len(exposed_ids)) if exposed_ids else 0.0,
+            "exposed_post_ids": sorted({ref[2] for ref in exposed}),
+            "engaged_post_ids": sorted({ref[2] for ref in hits}),
+            "engagement_rate": (len(hits) / len(exposed)) if exposed else 0.0,
         }
     return summary

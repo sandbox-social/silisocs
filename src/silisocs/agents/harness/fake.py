@@ -9,8 +9,8 @@ validate a scenario's wiring before paying for a real harness.
 
 Behavior is fully determined by construction params, so runs are replay-stable:
 ``script`` (an explicit ``[{name, arguments}, ...]`` tool sequence) takes precedence;
-otherwise the adapter auto-detects a "post" action from the surface and fills its first
-required string parameter with ``post_content``.
+otherwise the adapter auto-detects a "post" action from the surface and fills its
+required string parameters with ``post_content``.
 """
 
 from __future__ import annotations
@@ -23,6 +23,12 @@ from silisocs.agents.harness.base import HarnessAgent, compose_persona
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.types import HarnessTurnResult
 from silisocs.runtime.language_models import LanguageModel
+from silisocs.runtime.language_models.tool_schemas import (
+    fill_required_args,
+    find_tool_schema,
+    required_parameters,
+    tool_schema_name,
+)
 
 # Name fragments that identify a "create a post" style action across social backends.
 _POST_NAME_HINTS = ("create_tweet", "create_reddit_post", "create_post", "post", "toot", "submit")
@@ -78,28 +84,26 @@ class FakeHarnessAdapter:
             return [(str(item["name"]), dict(item.get("arguments", {}))) for item in self._script]
 
         schemas = surface.schemas()
-        names = [str(((s or {}).get("function") or {}).get("name") or "").strip() for s in schemas]
+        names = [tool_schema_name(s or {}) for s in schemas]
         calls: list[tuple[str, dict[str, Any]]] = []
 
         if self._read_first:
             read = self._find(names, _READ_NAME_HINTS)
             # Only auto-call a read whose required args are all runtime-injected (none
             # agent-visible), so the dry run never fabricates arguments or logs a failure.
-            if read is not None and not self._required_args(schemas, read):
+            if read is not None and not required_parameters(self._schema(schemas, read)):
                 calls.append((read, {}))
 
         post = self._find(names, _POST_NAME_HINTS)
         if post is not None:
-            calls.append((post, self._fill_required_string(schemas, post)))
+            calls.append(
+                (post, fill_required_args(self._schema(schemas, post), text=self._post_content))
+            )
         return calls
 
     @staticmethod
-    def _required_args(schemas: list[dict[str, Any]], action: str) -> list[str]:
-        for schema in schemas:
-            function = (schema or {}).get("function") or {}
-            if str(function.get("name") or "").strip() == action:
-                return list((function.get("parameters") or {}).get("required") or [])
-        return []
+    def _schema(schemas: list[dict[str, Any]], action: str) -> Mapping[str, Any]:
+        return find_tool_schema(schemas, action) or {}
 
     @staticmethod
     def _find(names: list[str], hints: tuple[str, ...]) -> str | None:
@@ -109,23 +113,6 @@ class FakeHarnessAdapter:
                 if hint in low:
                     return original
         return None
-
-    def _fill_required_string(self, schemas: list[dict[str, Any]], action: str) -> dict[str, Any]:
-        for schema in schemas:
-            function = (schema or {}).get("function") or {}
-            if str(function.get("name") or "").strip() != action:
-                continue
-            params = function.get("parameters") or {}
-            properties = params.get("properties") or {}
-            required = params.get("required") or []
-            args: dict[str, Any] = {}
-            for field_name in required:
-                prop = properties.get(field_name) or {}
-                if prop.get("type") in (None, "string"):
-                    args[field_name] = self._post_content
-                    break
-            return args
-        return {}
 
 
 class FakeHarnessAgent(HarnessAgent):

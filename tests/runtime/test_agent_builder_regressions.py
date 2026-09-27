@@ -70,3 +70,22 @@ def test_initializer_context_keeps_class_shared_memories_per_agent() -> None:
     assert ctx.shared_memories == ("global",)
     assert ctx.shared_memories_for("A") == ("global", "class A lore")
     assert ctx.shared_memories_for("B") == ("global",)
+
+
+def test_initializer_context_declares_roles_of_classes_that_build_no_agent() -> None:
+    cfg = OmegaConf.create(
+        {
+            "agents": {
+                "persona_pipeline": {
+                    "classes": {
+                        "voter": {"count": 2},
+                        "newsroom": {"count": 0, "sim_role_name": "news_account"},
+                    }
+                }
+            }
+        }
+    )
+    specs = [AgentConfig(class_path="x.A", params={"name": "A", "sim_role": {"name": "voter"}})]
+    ctx = build_initializer_context(cfg, specs)
+    assert ctx.declared_sim_roles == {"voter", "news_account"}
+    assert dict(ctx.sim_roles) == {"A": "voter"}

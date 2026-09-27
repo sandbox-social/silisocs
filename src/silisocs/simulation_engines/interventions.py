@@ -34,11 +34,11 @@ from typing import Any, ClassVar, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from silisocs.environments.backends.social.app import backend_post_call
 from silisocs.environments.gm.components.base import HOT_SWAPPABLE_ROLES
-from silisocs.initialization.simulation.seed_posts import build_seed_post_action
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class
 from silisocs.runtime.telemetry import SimMetricsCollector
-from silisocs.runtime.types import ActionOutput, OutputType, ToolCall
+from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.policies.factory import (
     build_participation_policy,
     build_router,
@@ -138,6 +138,9 @@ class InterventionHandler(ABC):
     # Action keys naming an account that need not be an agent: a name no agent has
     # is legal, so it is warned about (a likely typo) instead of refused.
     account_keys: ClassVar[tuple[str, ...]] = ()
+    # Keys this kind no longer takes, each mapped to its migration hint: the parser
+    # refuses them with that hint instead of the generic unknown-key error.
+    retired_keys: ClassVar[Mapping[str, str]] = {}
 
     def validate(
         self,
@@ -566,20 +569,25 @@ class _InjectAction(InterventionHandler):
 
 
 class _InjectPost(InterventionHandler):
-    """Sugar for ``inject_action``: text -> the backend's canonical post action.
+    """Sugar for ``inject_action``: post ``text`` as ``author`` via the backend's post action.
 
-    The text-to-action mapping is the same declarative per-backend table the
-    seed-post initializer uses; ``action_mapping`` extends it for custom
-    backends (same schema as the initializer's ``action_mappings`` param).
-    ``author`` may be any account, not only a simulated agent: a name no agent
-    has posts from a backend-only account (``ensure_account``), created on its
-    first post.
+    The GM's backend builds the call (``post_action``), so this handler names no
+    backend action; ``args`` override that action's defaults. ``author`` may be any
+    account, not only a simulated agent: a name no agent has posts from a
+    backend-only account (``ensure_account``), created on its first post.
     """
 
     kind = "inject_post"
     persistent = False
-    allowed_keys = frozenset({"text", "action_mapping", "subreddit", "gm"})
+    allowed_keys = frozenset({"text", "args", "gm"})
     account_keys = ("author",)
+    retired_keys: ClassVar[Mapping[str, str]] = {
+        "subreddit": "backend-specific post arguments go in args: {<argument>: <value>} "
+        "(unset = the backend's own default)",
+        "action_mapping": "the backend declares its post action (the "
+        "SocialBackendApp.post_action capability), or use inject_action with the "
+        "action's name",
+    }
 
     def validate(
         self,
@@ -592,35 +600,24 @@ class _InjectPost(InterventionHandler):
             raise ValueError("inject_post requires a non-empty 'author'.")
         if not str(action.get("text") or "").strip():
             raise ValueError("inject_post requires non-empty 'text'.")
-        mapping = action.get("action_mapping")
-        if mapping is not None and not isinstance(mapping, Mapping):
-            raise ValueError(
-                "inject_post 'action_mapping' must map backend_type -> {tool_name, arguments}."
-            )
+        args = action.get("args")
+        if args is not None and not isinstance(args, Mapping):
+            raise ValueError("inject_post 'args' must be a mapping of post-action arguments.")
         _validate_gm_target(action, gm_names)
 
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
         gm = _resolve_gm(action, ctx)
         author = str(action["author"]).strip()
-        backend_type = str(getattr(gm, "backend_type", "") or "").strip()
-        if not backend_type:
-            raise ValueError(
-                f"inject_post: game master '{getattr(gm, 'name', '')}' has no backend_type."
-            )
-        output = build_seed_post_action(
-            backend_type=backend_type,
-            agent_name=author,
-            post_text=str(action["text"]),
-            context=getattr(ctx.engine, "_initialization_context", None),
-            mapping_overrides=action.get("action_mapping"),
-            default_subreddit=str(action.get("subreddit") or "").strip() or None,
-            backend=getattr(gm, "backend", None),
+        call = backend_post_call(
+            gm.backend,
+            author,
+            str(action["text"]).strip(),
+            action.get("args"),
+            requester="inject_post",
         )
-        if output.output_type == OutputType.SKIP:
-            return
         if author not in {agent.name for agent in ctx.agents}:
             _ensure_account(gm, author)
-        ctx.resolve_action(gm, author, output)
+        ctx.resolve_action(gm, author, ActionOutput.from_tool_calls([call]))
 
 
 def _ensure_account(gm: Any, author: str) -> None:
@@ -753,6 +750,11 @@ def _parse_action(raw: Any, *, where: str) -> _Action:
     handler = _resolve_handler(raw, where=where)
     kind = str(raw.get("kind") or "").strip()
     common = {"kind", "class_path", "params"} if kind == "custom" else {"kind"}
+    retired = sorted(set(raw) & set(handler.retired_keys))
+    if retired:
+        raise ValueError(
+            f"{where}: {kind} '{retired[0]}' was removed: {handler.retired_keys[retired[0]]}."
+        )
     allowed = common | handler.allowed_keys | {*handler.agent_keys, *handler.account_keys}
     _reject_unknown_keys(raw, allowed, what=f"intervention kind {kind!r}", where=where)
     return _Action(handler=handler, config=dict(raw))

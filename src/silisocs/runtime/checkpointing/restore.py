@@ -77,7 +77,6 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
         if not action_events_files:
             raise ValueError("Checkpoint replay requires action_events.jsonl.")
         _assert_backends_replayable(replay_gms)
-        _begin_backend_replay(replay_gms)
         replay_names = frozenset(str(getattr(gm, "name", "")) for gm in replay_gms)
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
@@ -106,14 +105,6 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
                     target_gm.resolve_action(source_user, action)
 
 
-def _begin_backend_replay(game_masters: Sequence[Any]) -> None:
-    """Let each replay backend reset its per-replay state before the loop."""
-    for game_master in game_masters:
-        begin_replay = getattr(getattr(game_master, "backend", None), "begin_action_replay", None)
-        if callable(begin_replay):
-            begin_replay()
-
-
 def _replay_event_fields(
     row: Mapping[str, Any], checkpoint_step: int
 ) -> tuple[str, str, Mapping[str, Any]] | None:
@@ -127,8 +118,6 @@ def _replay_event_fields(
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Malformed action event episode: {row}") from exc
     label = str(row.get("label", "") or "").strip()
-    if label in _IGNORED_ACTION_LABELS:
-        return None
     source_user = str(row.get("source_user", "") or "").strip()
     if not source_user:
         raise ValueError(f"Action event missing source_user: {row}")
@@ -289,24 +278,6 @@ def _load_restore_strategy(class_path: str, kwargs: Mapping[str, Any]) -> Checkp
     return strategy
 
 
-_IGNORED_ACTION_LABELS = {
-    "finish_action_episode",
-    "initialize",
-    "init_create_user",
-    "init_follow",
-    "read_profile",
-    "get_own_timeline",
-    "get_home_feed",
-    "timeline_retrieval",
-    "timeline_retrieval_error",
-    "recsys_init",
-    "recsys_update",
-    "get_trending",
-    "get_post_comments",
-    "do_nothing",
-}
-
-
 def _read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     """Stream JSONL rows one at a time — replay logs grow with the whole run's
     action history, so materializing them as a list is O(total actions) memory.
@@ -360,10 +331,9 @@ def _route_and_map_event(
         if str(getattr(game_master, "name", "")) not in replay_names:
             # Owned by an authoritative GM already restored from its snapshot.
             return None, None
-        mapper = get_replay_mapper(str(getattr(game_master, "backend_type", "") or ""))
-        if mapper is None:
+        if get_replay_mapper(str(getattr(game_master, "backend_type", "") or "")) is None:
             continue
-        action = mapper(label, data)
+        action = _map_event_for_gm(game_master, label, data)
         if action is None:
             return None, None
         action_name = _first_tool_name(action)
@@ -374,7 +344,15 @@ def _route_and_map_event(
 
 
 def _map_event_for_gm(game_master: Any, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
-    """Map one event using the mapper registered for a GM's ``backend_type``."""
+    """Map one event using the mapper registered for a GM's ``backend_type``.
+
+    A label the GM's backend declares non-replayable (its setup/read rows, see
+    ``BackendApp.non_replayable_labels``) is skipped before the mapper sees it.
+    """
+    backend = getattr(game_master, "backend", None)
+    skipped: frozenset[str] = getattr(type(backend), "replay_skipped_labels", frozenset)()
+    if label in skipped:
+        return None
     mapper = get_replay_mapper(str(getattr(game_master, "backend_type", "") or ""))
     return mapper(label, data) if mapper is not None else None
 

@@ -230,6 +230,27 @@ any per-agent count. `probe_frame()` returns
 normalized `ProbeEvent` records across the supported probe row shapes. Common
 figures and tables can be built with `line_figure`, `bar_figure`, and `table`.
 
+Panels that follow content (threads, reply or reaction graphs) should call
+`content_index(frame)` from `silisocs.analysis.inputs` rather than keying
+dictionaries by raw ids:
+
+```python
+from silisocs.analysis.inputs import content_index, event_frame
+
+frame = event_frame(artifact)
+index = content_index(frame)
+author = index.owner.get(index.engaged(event))  # whom a reply/reaction addresses
+thread = index.replies.get(event.created_ref(), ())  # the replies answering a post
+```
+
+The index keys are namespaced `(backend_type, namespace, id)` refs, built only
+from the declared `content.id`, `content.response_id`, `content.parent_id` and
+`interaction.target_id`/`target_type` fields
+(`silisocs.evaluations.content_refs`). A backend whose root and reply ids come
+from the same field shares one namespace. Otherwise roots and replies are
+separate namespaces, so post 3 and comment 3 never collide. The content feed,
+the interaction network and `exposure_action_join` all resolve ids this way.
+
 For a semantic shape shared across backend implementations, or a third-party
 class you cannot decorate, call
 `register_event_semantics(backend_type, EventSemantics(...))` (importable from

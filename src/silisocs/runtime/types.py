@@ -42,6 +42,22 @@ RUNTIME_OWNED_ACTION_PARAMS = frozenset({RUNTIME_AGENT_PARAM})
 SYSTEM_ACTOR = "system"
 
 
+class ActionFormat(StrEnum):
+    """The grammar the GM's resolve component reads an agent's action in.
+
+    Values match the resolve built-in names. The game master stamps the acting
+    agent's resolve format into ``ActionSpec.extra_args[ACTION_FORMAT_KEY]``, so a
+    non-LLM agent (``FixedAgent``) writes the right shape without reading the prompt.
+    """
+
+    PARSED_ACTION = "parsed_action"  # "ACTION TYPE: / TARGET ID: / CONTENT: / REASONING:" block
+    GENERIC_ACTION = "generic_action"  # "ACTION: <name>" then "<param>: <value>" lines
+    TOOL_CALLING = "tool_calling"  # tool calls (OutputType.TOOL_CALLS)
+
+
+ACTION_FORMAT_KEY = "action_format"
+
+
 @dataclass(frozen=True, init=False)
 class ActionSpec:
     """Prompt and response contract for one runtime action request."""

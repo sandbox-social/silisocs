@@ -1,4 +1,4 @@
-"""Game-master initialization phase and GM-owned initializer implementations."""
+"""Engine-level game-master initialization phase (calls each GM's own initialize)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,14 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from silisocs.agents.base_agent import Agent
-from silisocs.environments.backends.base import SocialBackendApp
-from silisocs.environments.backends.social.network import generate_follow_network
-from silisocs.environments.gm.components.base import InitializeComponent
+from silisocs.environments.gm.components.initialize import (
+    AppInitializeGameMasterInitializer,
+    GameMasterInitializer,
+    NoOpGameMasterInitializer,
+)
+from silisocs.environments.gm.components.social_media.initialize import (
+    SocialMediaGameMasterInitializer,
+)
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs as _instantiate_with_supported_kwargs,
@@ -17,91 +22,31 @@ from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
 from silisocs.runtime.class_loading import slot_parts
-from silisocs.runtime.types import SYSTEM_ACTOR
+
+# The GM-owned initializers are GM components and live beside them; re-exported here
+# for their historical import path.
+__all__ = [
+    "AppInitializeGameMasterInitializer",
+    "DefaultGameMasterInitializerStrategy",
+    "GameMasterInitializer",
+    "GameMasterInitializerStrategy",
+    "NoOpGameMasterInitializer",
+    "NoOpGameMasterInitializerStrategy",
+    "SocialMediaGameMasterInitializer",
+    "build_game_master_initializer_strategy",
+]
+
+_REMOVED_BUILDER = (
+    "build_game_master_initializer was removed: a GM initializer is built by the game "
+    "master's `initialize` component slot (env.gm.components.initialize; builder: "
+    "silisocs.environments.gm.components.factory.build_initialize_component)."
+)
 
 
-class GameMasterInitializer(InitializeComponent):
-    """Initialize component owned by one native game master."""
-
-    def initialize(
-        self,
-        *,
-        agents: Sequence[Agent],
-        gm_context: Any,
-        context: InitializationContext,
-    ) -> None:
-        """Initialize backend/environment state for one game master."""
-        del agents, gm_context, context
-
-
-class NoOpGameMasterInitializer(GameMasterInitializer):
-    """GM initializer that intentionally does nothing."""
-
-
-class AppInitializeGameMasterInitializer(GameMasterInitializer):
-    """Initialize generic backend apps through their public initialize hook."""
-
-    def initialize(
-        self,
-        *,
-        agents: Sequence[Agent],
-        gm_context: Any,
-        context: InitializationContext,
-    ) -> None:
-        backend = _backend_for_context(gm_context)
-        initializer = getattr(backend, "initialize", None)
-        if not callable(initializer):
-            raise TypeError(f"Backend {backend!r} has no initialize(...) method.")
-        initializer(
-            agent_names=[agent.name for agent in agents],
-            sim_roles=dict(context.sim_roles or {}),
-        )
-
-
-class SocialMediaGameMasterInitializer(GameMasterInitializer):
-    """Initialize social-media users and graph/subreddit state."""
-
-    requires_social_backend = True
-
-    def __init__(self, *, graph: Mapping[str, Any] | None = None) -> None:
-        self.graph = dict(graph or {})
-
-    def initialize(
-        self,
-        *,
-        agents: Sequence[Agent],
-        gm_context: Any,
-        context: InitializationContext,
-    ) -> None:
-        backend = _backend_for_context(gm_context)
-        if not isinstance(backend, SocialBackendApp):
-            raise TypeError(
-                f"Social GM initializer requires SocialBackendApp, got "
-                f"{backend.__class__.__name__}."
-            )
-        setup = getattr(backend, "setup_social_state", None)
-        if not callable(setup):
-            raise TypeError(
-                f"Social backend {backend.__class__.__name__} must expose setup_social_state(...)."
-            )
-        agent_names = [agent.name for agent in agents]
-        sim_roles = dict(context.sim_roles or {})
-        setup_config = dict(self.graph)
-        following_graph = generate_follow_network(agent_names, sim_roles, setup_config)
-        setup(
-            agent_names=agent_names,
-            sim_roles=sim_roles,
-            graph_config=setup_config,
-            following_graph=following_graph,
-            agent_bios=dict(context.agent_bios or {}),
-        )
-        logger = getattr(backend, "_log_action_event", None)
-        if callable(logger):
-            logger(
-                SYSTEM_ACTOR,
-                "initialize",
-                dict(getattr(backend, "_last_initialization_stats", {}) or {}),
-            )
+def __getattr__(name: str) -> Any:
+    if name == "build_game_master_initializer":
+        raise AttributeError(_REMOVED_BUILDER)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class GameMasterInitializerStrategy:
@@ -139,36 +84,6 @@ class NoOpGameMasterInitializerStrategy(GameMasterInitializerStrategy):
     """Engine-level GM initializer strategy that intentionally does nothing."""
 
 
-def build_game_master_initializer(
-    slot_cfg: Mapping[str, Any] | None = None,
-) -> GameMasterInitializer:
-    """Build a GM-owned initializer from one GM spec's initializer slot."""
-    if not slot_cfg:
-        raise ValueError("Native GameMaster requires an explicit initializer slot.")
-    built_in, class_path, params = slot_parts(slot_cfg)
-    if class_path:
-        initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
-    else:
-        built_ins: dict[str, type[GameMasterInitializer]] = {
-            "none": NoOpGameMasterInitializer,
-            "disabled": NoOpGameMasterInitializer,
-            "social_media": SocialMediaGameMasterInitializer,
-            "app_initialize": AppInitializeGameMasterInitializer,
-        }
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(
-                f"Unknown GameMaster initializer built_in '{built_in}'. Available: {options}"
-            )
-        initializer = _instantiate_with_supported_kwargs(built_ins[built_in], params)
-    if not isinstance(initializer, GameMasterInitializer):
-        raise TypeError(
-            "Game master initializer must subclass "
-            "silisocs.initialization.game_masters.runtime.GameMasterInitializer"
-        )
-    return initializer
-
-
 def build_game_master_initializer_strategy(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> GameMasterInitializerStrategy:
@@ -196,10 +111,3 @@ def build_game_master_initializer_strategy(
             "silisocs.initialization.game_masters.runtime.GameMasterInitializerStrategy"
         )
     return strategy
-
-
-def _backend_for_context(gm_context: Any) -> Any:
-    backend = getattr(gm_context, "backend", None)
-    if backend is None:
-        raise TypeError(f"Game master context {gm_context!r} has no backend.")
-    return backend

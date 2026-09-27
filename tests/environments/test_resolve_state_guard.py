@@ -9,9 +9,9 @@ import pytest
 from silisocs.environments.gm.components.base import BaseComponent
 from silisocs.environments.gm.components.resolve import (
     GenericActionResolveComponent,
-    ParsedActionResolveComponent,
     ToolCallingResolveComponent,
 )
+from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.environments.gm.game_master import ComponentGameMaster
 
 _COMPONENTS = {

@@ -215,7 +215,14 @@ def test_reddit_single_role_string_is_not_a_substring_match(tmp_path: Any) -> No
             graph_config={"subreddits": [{"name": "politics", "roles": "voter"}]},
             sim_roles={"Alice": "voter"},
         )
-        assert app._last_initialization_stats["num_subscriptions"] == 1
+        (setup,) = app.iter_committed_events(labels=["initialize"])
+        assert setup["source_user"] == "system"
+        assert setup["data"] == {
+            "platform": "reddit_like",
+            "num_users": 2,
+            "num_subreddits": 1,
+            "num_subscriptions": 1,
+        }
     finally:
         app.shutdown()
 

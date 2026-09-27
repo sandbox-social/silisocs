@@ -7,7 +7,7 @@ from typing import Any
 
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.environments.gm.components.base import ActionPromptComponent
-from silisocs.runtime.types import ActionSpec, OutputType
+from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionFormat, ActionSpec, OutputType
 
 
 def format_action_prompt(prompt: str, agent_name: str) -> str:
@@ -117,6 +117,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
             if tool_schemas:
                 extra_args["tools"] = tool_schemas
                 extra_args["tool_mode"] = self._tool_calling_mode
+                extra_args[ACTION_FORMAT_KEY] = ActionFormat.TOOL_CALLING
         return ActionSpec(
             prompt=format_action_prompt(self._prompt_template(agent_name), agent_name),
             output_type=OutputType.TOOL_CALLS if extra_args.get("tools") else OutputType.TEXT,

@@ -3,7 +3,6 @@ gm:
     type: twitter_like
     class_path: null
     params:
-      perform_operations: false
       app_description: Twitter-like social backend. Agents can create posts, reply,
         like, repost, follow/unfollow, mute/unmute, search, inspect trends, report
         posts, update/view profiles, and finish an open-ended turn. By default all

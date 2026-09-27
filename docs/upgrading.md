@@ -300,6 +300,45 @@ config keeps its behavior.
   cross-reference check was removed.** Activity rates moved to
   `sim.engine.participation.params` in 0.4.0, so the check validated a
   location nothing reads and could never fire.
+- **Seed posts: the provider is a slot, and the backend makes the post
+  (BREAKING).** Under `sim.initialization.simulation` (`built_in: seed_posts`),
+  `params.type` / `params.params` became the standard slot `params.provider:
+  {built_in: agent | csv | json | fallback | none, class_path, params}` (strict
+  params; a `class_path` subclasses `SeedPostProvider`). `params: {type: agent}`
+  becomes `params: {provider: {built_in: agent}}`. The per-backend tool table is
+  gone: each post is the owning backend's own post action
+  (`SocialBackendApp.post_action`), so `params.action_mappings` was removed — a
+  custom social backend declares its post verb (`custom_verbs`) instead — and
+  `params.default_subreddit` became `params.post_args: {subreddit: <name>}`
+  (`post_args` overrides any argument of the post action; unset, reddit-likes use
+  the backend's own `default_subreddit`). Each removed key raises a migration error
+  naming its replacement. A backend with no post action now refuses seed posts
+  instead of failing on a missing table entry; seed it with an `inject_action`
+  intervention at step 0. With several game masters, an agent whose flow no GM
+  owns is now a startup error instead of silently posting through the first GM.
+- **`inject_post`: `subreddit` and `action_mapping` were removed (BREAKING).** The
+  post comes from the GM backend's declared post action. `subreddit: news` becomes
+  `args: {subreddit: news}` (`args` overrides any argument of that action, like
+  `inject_action`'s `args`); `action_mapping` is replaced by declaring the post verb
+  on your backend, or by `inject_action` with the action's name. Both raise a
+  migration error naming the replacement.
+- **`fully_connected_targets` is checked at startup, not in preflight.** The social
+  GM initializer now validates each entry against the sim roles the built agents
+  actually carry, so the check also covers custom `agents.builder.class_path`
+  builders (previously skipped). The message is unchanged in spirit — it names the
+  unknown role(s) and the run's roles — but it now fires when the run starts
+  rather than in `silisocs-config-dry-run` preflight. A role declared by a class
+  with `count: 0` (an ablation arm) still counts as declared.
+- **GM initializers moved beside the GM components.** `GameMasterInitializer`,
+  `NoOpGameMasterInitializer`, and `AppInitializeGameMasterInitializer` live in
+  `silisocs.environments.gm.components.initialize`, and
+  `SocialMediaGameMasterInitializer` in
+  `silisocs.environments.gm.components.social_media.initialize`;
+  `InitializationContext` is defined beside them. The old import paths
+  (`silisocs.initialization.game_masters`, `silisocs.initialization.context`,
+  `silisocs.environments.gm`) keep re-exporting them. The unused
+  `build_game_master_initializer` builder was removed (GM initializers are built by
+  the GM's `initialize` component slot).
 
 ### Backends and run artifacts
 
@@ -310,12 +349,41 @@ config keeps its behavior.
   rejected like — and `backend_action_errors` stayed at zero while nothing
   landed. Those handlers now treat only a plain `ValueError` (or `ActionError`) as
   a legitimate rejection (unknown user, missing post id). Anything else
-  increments `backend_action_errors` and re-raises into the engine's per-turn
-  isolation: the turn is lost and counted (`agent_turn_failures`), the step
-  continues. A run against a backend that raises unexpectedly therefore reports
-  degraded health where it used to report clean health, and records no action
-  where it used to record a failure message. A custom backend that raised a
+  increments `backend_action_errors` (a run-health counter), in every action mode:
+  custom-mode verbs now dispatch through the same invoke path as generic and
+  tool-calling actions, so the agent sees an uncommitted error message and the
+  run reports degraded health where it used to report clean health. A custom backend that raised a
   non-`ValueError` for an expected rejection should raise `ValueError` instead.
+- **Social custom mode is declared, not hand-dispatched (BREAKING for custom
+  social backends).** A `SocialBackendApp` declares its custom-mode verbs in
+  `custom_verbs()` (`{verb: CustomVerb(action, arguments, needs_target)}`); the
+  base derives `parse_and_resolve_action`, `action_aliases()`,
+  `verb_needs_target()` and `post_action()` from that table. A backend that
+  overrode `parse_and_resolve_action` keeps working but should declare its verbs
+  instead. `ParsedActionResolveComponent` / `find_and_parse_action_data` moved to
+  `silisocs.environments.gm.components.social_media.resolve` (the old import raises
+  naming the new path) and require a social backend; an omitted `resolve` slot in
+  custom mode on a non-social backend now picks `generic_action`. Custom verbs
+  honour `enabled_actions` / `excluded_actions`.
+- **Recommender capability is declared by the backend (BREAKING for custom
+  social backends).** `supported_recsys_types()` and `init_recsys(recsys_type,
+  **options)` are part of `SocialBackendApp`; the update component no longer
+  receives `backend_type`, and `update_recommendations` no longer takes
+  `active_user_ids`. A recommender option the backend does not take raises —
+  reddit_like used to drop the like-trace options silently; remove them from
+  reddit configs.
+- **`perform_operations` is a Mastodon-only param (BREAKING).** It was injected
+  into every backend and silently ignored off Mastodon; setting it on any other
+  backend is now an unknown strict param. Remove it from non-Mastodon configs.
+- **Accounts live on `PlatformBackedSocialApp`.** `_user_mapping`,
+  `_get_username` and `ensure_account` moved from the concrete SQLite apps into
+  the shared base; `SocialBackendApp.ensure_account` accepts only known names by
+  default (Mastodon inherits it).
+- **Recommender diagnostics left `action_events.jsonl`.** The
+  `recsys_update_attempt/_skipped/_complete/_error` and
+  `recsys_reinit_after_restore` rows were diagnostics, not committed actions; they
+  are debug/info log lines now. `last_initialization_stats` is no longer written
+  to checkpoints (old checkpoints still load).
 - **`@app_action` rejects unannotated parameters (BREAKING for custom
   backends).** An action parameter with no type annotation used to fall back to
   `Any`, which degraded to a bare string in the generated tool schema and to an
@@ -429,6 +497,19 @@ config keeps its behavior.
 
 ### Agents
 
+- **FixedAgent reads the spec, not the prompt (BREAKING for fixed plans using
+  social aliases).** The game master stamps the resolve grammar into
+  `ActionSpec.extra_args["action_format"]`; FixedAgent no longer sniffs prompt
+  text or rewrites verbs through a built-in alias table (`CREATE_TWEET`,
+  `UPVOTE_POST`, …). Plan verbs are emitted verbatim and the backend's declared
+  verbs canonicalise them; tool-call arguments come from the plan's `tool_kwargs`
+  or are filled from the offered tool schema (no `status`/`post_id` defaults). A
+  plan entry without an `action_type` raises.
+- **The scripted model is domain-neutral.** Its text default is `"Scripted
+  dry-run response."`; with no configured `tool_calls` it calls the first
+  offered tool whose required parameters are all strings (filled with
+  `text_response`) and raises when none qualifies, instead of always calling
+  `create_tweet`.
 - **NativeAgent prompts changed — runs are not reproducible against 0.4.0.** An
   observation now enters memory only when it scrolls out of the "Recent
   observations" window (`observation_history`), so the Memory section no longer
@@ -473,7 +554,7 @@ config keeps its behavior.
   `backend_action_errors`. Omitted optional arguments get the method's own default
   instead of `None`.
 - **Locking.** The framework serializes every action, every in-memory observation,
-  custom-mode `parse_and_resolve_action`, and social timeline observation through
+  custom-mode verbs (dispatched through the same invoke path), and social timeline observation through
   one backend state lock, and writes the committed log in commit order. A custom
   backend needs no lock of its own.
 - **Social backends.** Recommendations keep the recommender's rank order and drop
@@ -536,6 +617,14 @@ config keeps its behavior.
 
 ### Analysis
 
+- **Content ids are namespaced refs.** The content feed, interaction network
+  and exposure join resolve ids from each backend's declared event semantics
+  (`evaluations.content_refs`, `analysis.content_index`), so reddit post N and
+  comment N no longer collide. `exposure_action_join` now loads through
+  `load_run` (a run directory needs `run_manifest.json`).
+- **`scenario_gen` supports the backends it can build.** `backend.type` is
+  `twitter_like` or `reddit_like`; `enabled_actions` defaults to null (the full
+  catalog).
 - **View `layout: tabs` is rejected.** The analysis view schema accepted
   `grid`, `rows`, and `tabs`, but no tabbed renderer was ever written, so a view
   asking for `tabs` was silently rendered as a grid. `parse_view` now raises

@@ -56,7 +56,7 @@ def test_custom_component_wrong_base_rejected_at_build_time() -> None:
     with pytest.raises(TypeError, match="must subclass NextActingComponent"):
         _build_from_slot(
             {
-                "class_path": "silisocs.environments.gm.components.resolve.ParsedActionResolveComponent"
+                "class_path": "silisocs.environments.gm.components.resolve.GenericActionResolveComponent"
             },
             built_ins={},
             default_built_in="all_agents",

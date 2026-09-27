@@ -8,77 +8,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from silisocs.runtime.configuration.validation._persona import (
     FIXED_ACTION_SETS_PATHS,
     select_persona_classes,
-    uses_persona_builder,
 )
-
-
-def _declared_sim_roles(cfg: DictConfig) -> set[str]:
-    """Every sim role an agent can carry, as the runtime derives it.
-
-    A persona class's role is its ``sim_role_name``, defaulting to the class name —
-    the same value the follow-graph generator matches ``fully_connected_targets``
-    against (``environments/backends/social/network.py``). The legacy top-level
-    ``roles`` mapping is included for pre-pipeline scenario configs.
-    """
-    roles: set[str] = set()
-    legacy = OmegaConf.select(cfg, "roles")
-    if isinstance(legacy, (Mapping, DictConfig)):
-        roles.update(str(name) for name in legacy)
-    selected = select_persona_classes(cfg)
-    if selected is not None:
-        for class_name, class_cfg in selected[1].items():
-            role = (
-                class_cfg.get("sim_role_name")
-                if isinstance(class_cfg, (Mapping, DictConfig))
-                else None
-            )
-            roles.add(str(role or class_name))
-    return roles
-
-
-def _collect_key(node: Any, key: str, location: str, found: list[tuple[str, Any]]) -> None:
-    """Collect every ``(dotted location, value)`` for ``key`` anywhere in ``node``."""
-    if isinstance(node, Mapping):
-        for child_key, value in node.items():
-            child_location = f"{location}.{child_key}" if location else str(child_key)
-            if str(child_key) == key:
-                found.append((child_location, value))
-            else:
-                _collect_key(value, key, child_location, found)
-    elif isinstance(node, list):
-        for index, item in enumerate(node):
-            _collect_key(item, key, f"{location}[{index}]", found)
-
-
-def _validate_follow_graph_roles(cfg: DictConfig, errors: list[str]) -> None:
-    """Reject ``fully_connected_targets`` entries that name no declared sim role.
-
-    Collected from anywhere in the config so per-GM orchestration blocks
-    (``env.gm_orchestration.gms[i].components.initialize...``) are covered by the
-    same rule as the single ``env.gm`` block.
-
-    Skipped entirely under a custom ``agents.builder.class_path``: that builder
-    owns the roles its agents carry, and the composed config still carries the base
-    persona classes, so the "roles are not statically known" fail-open below would
-    never trigger and legitimate targets would be rejected.
-    """
-    if not uses_persona_builder(cfg):
-        return
-    roles = _declared_sim_roles(cfg)
-    if not roles:
-        return  # roles are not statically known; nothing to check against
-    found: list[tuple[str, Any]] = []
-    _collect_key(OmegaConf.to_container(cfg, resolve=False), "fully_connected_targets", "", found)
-    for location, targets in found:
-        if not isinstance(targets, list):
-            continue
-        for role in targets:
-            if str(role) not in roles:
-                errors.append(
-                    f"{location} references unknown sim role '{role}'; declared roles are "
-                    f"{sorted(roles)} (a persona class's `sim_role_name`, defaulting to "
-                    "the class name)."
-                )
 
 
 def _validate_fixed_action_refs(cfg: DictConfig, errors: list[str]) -> None:
@@ -181,7 +111,6 @@ def validate_cross_references(cfg: DictConfig) -> None:
         ValueError: If cross-references are invalid
     """
     errors: list[str] = []
-    _validate_follow_graph_roles(cfg, errors)
     _validate_fixed_action_refs(cfg, errors)
     _validate_probe_entries(cfg, errors)
 

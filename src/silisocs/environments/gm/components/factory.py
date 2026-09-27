@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from typing import Any, cast
 
-from silisocs.environments.backends.base import SocialBackendApp
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.base import (
     ActionPromptComponent,
     InitializeComponent,
@@ -24,10 +24,15 @@ from silisocs.runtime.class_loading import (
 from silisocs.runtime.class_loading import load_class as _load_class
 
 _INITIALIZE_BUILT_INS = {
-    "none": "silisocs.initialization.game_masters.runtime.NoOpGameMasterInitializer",
-    "disabled": "silisocs.initialization.game_masters.runtime.NoOpGameMasterInitializer",
-    "social_media": "silisocs.initialization.game_masters.runtime.SocialMediaGameMasterInitializer",
-    "app_initialize": "silisocs.initialization.game_masters.runtime.AppInitializeGameMasterInitializer",
+    "none": "silisocs.environments.gm.components.initialize.NoOpGameMasterInitializer",
+    "disabled": "silisocs.environments.gm.components.initialize.NoOpGameMasterInitializer",
+    "social_media": (
+        "silisocs.environments.gm.components.social_media.initialize."
+        "SocialMediaGameMasterInitializer"
+    ),
+    "app_initialize": (
+        "silisocs.environments.gm.components.initialize.AppInitializeGameMasterInitializer"
+    ),
 }
 
 _ACTION_PROMPT_BUILT_INS = {
@@ -43,7 +48,9 @@ _OBSERVE_BUILT_INS = {
 }
 
 _RESOLVE_BUILT_INS = {
-    "parsed_action": ("silisocs.environments.gm.components.resolve.ParsedActionResolveComponent"),
+    "parsed_action": (
+        "silisocs.environments.gm.components.social_media.resolve.ParsedActionResolveComponent"
+    ),
     "generic_action": ("silisocs.environments.gm.components.resolve.GenericActionResolveComponent"),
     "tool_calling": ("silisocs.environments.gm.components.resolve.ToolCallingResolveComponent"),
 }
@@ -343,6 +350,18 @@ def build_observe_component(
     )
 
 
+def default_resolve_built_in(backend: Any) -> str:
+    """Return the resolve built-in for a slot naming none, chosen by backend capability.
+
+    Custom mode's ACTION TYPE / TARGET ID / CONTENT format is the social custom
+    mode (``parsed_action``, dispatched through the backend's declared custom
+    verbs), so it is the default only on a SocialBackendApp; any other backend
+    gets the domain-neutral ``generic_action`` (``ACTION: <name>`` /
+    ``<param>: <value>``) — the same capability rule as the observe default.
+    """
+    return "parsed_action" if isinstance(backend, SocialBackendApp) else "generic_action"
+
+
 def build_resolve_component(
     slot_cfg: Mapping[str, Any] | None = None,
     *,
@@ -357,7 +376,7 @@ def build_resolve_component(
             slot_cfg,
             built_ins=_RESOLVE_BUILT_INS,
             expected_base=ResolveComponent,
-            default_built_in="parsed_action",
+            default_built_in=default_resolve_built_in(context.backend),
             runtime_kwargs={
                 "context": context,
                 "backend": context.backend,
@@ -399,7 +418,6 @@ def build_update_component(
     slot_cfg: Mapping[str, Any] | None = None,
     *,
     context: GameMasterContext | None = None,
-    backend_type: str | None = None,
 ) -> UpdateComponent:
     """Build update component from slot config."""
     return cast(
@@ -409,15 +427,9 @@ def build_update_component(
             built_ins=_UPDATE_BUILT_INS,
             expected_base=UpdateComponent,
             default_built_in="none",
-            runtime_kwargs={
-                "context": context,
-                "backend": context.backend if context is not None else None,
-                "backend_type": backend_type,
-            }
-            if context is not None
-            else {
-                "backend_type": backend_type,
-            },
+            runtime_kwargs=(
+                {"context": context, "backend": context.backend} if context is not None else {}
+            ),
         ),
     )
 
@@ -464,15 +476,10 @@ def build_update_components(
     slots_cfg: Mapping[str, Any] | None = None,
     *,
     context: GameMasterContext | None = None,
-    backend_type: str | None = None,
 ) -> dict[str, UpdateComponent]:
     """Build multiple update component instances."""
     components: dict[str, UpdateComponent] = {}
     for instance_name, instance_config in _slot_instances_cfg(slots_cfg).items():
-        component = build_update_component(
-            instance_config,
-            context=context,
-            backend_type=backend_type,
-        )
+        component = build_update_component(instance_config, context=context)
         components[_instance_key("update", instance_name, component)] = component
     return components

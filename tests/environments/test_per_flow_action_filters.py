@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import pytest
 
 from silisocs.environments.gm.components.resolve import (
     ACTION_FLOW_FILTERED_COUNTER,
     GenericActionResolveComponent,
-    ParsedActionResolveComponent,
     ToolCallingResolveComponent,
 )
+from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import RUNTIME_AGENT_PARAM, ActionOutput
 
@@ -27,6 +28,7 @@ class _FakeBackend:
     """Backend stub exposing the action surface + the three dispatch entrypoints."""
 
     def __init__(self) -> None:
+        self.state_lock = threading.RLock()
         self.parse_calls: list[tuple[str, dict]] = []
         self.generic_calls: list[tuple[str, str]] = []
         self.tool_calls: list[tuple[str, dict]] = []
@@ -54,6 +56,10 @@ class _FakeBackend:
 
     def action_accepts_param(self, action_name: str, parameter_name: str) -> bool:
         del action_name, parameter_name
+        return False
+
+    def verb_needs_target(self, verb: str) -> bool:
+        del verb
         return False
 
     def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str:
@@ -453,15 +459,15 @@ def test_multiflow_gm_resolve_action_enforces_per_flow_filter(tmp_path, monkeypa
         name="gm",
         agent_flow_tags={"Bob": "lurker"},
         backend_config={"backend_type": "twitter_like", "output_dir": str(tmp_path)},
-        # Only the resolve slot is under test; the rest are the generic built-ins
-        # because _GmApp is a stub rather than a real SocialBackendApp, and the GM
-        # refuses social components on a backend that cannot serve them.
+        # Only the resolve slot's filter is under test; every slot is a generic
+        # built-in because _GmApp is a stub rather than a real SocialBackendApp, and
+        # the GM refuses social components (parsed_action included) without one.
         components={
             "initialize": {"built_in": "none"},
             "next_acting": {"built_in": "all_agents"},
             "observe": {"built_in": "app_observation"},
             "resolve": {
-                "built_in": "parsed_action",
+                "built_in": "generic_action",
                 "params": {"flow_action_filters": {"lurker": {"enabled_actions": ["like"]}}},
             },
             "update": {"built_in": "none"},
@@ -471,15 +477,13 @@ def test_multiflow_gm_resolve_action_enforces_per_flow_filter(tmp_path, monkeypa
         tool_calling_mode="none",
     )
 
-    blocked = gm.resolve_action("Bob", ActionOutput.from_text(_parsed_action("post")))
+    blocked = gm.resolve_action("Bob", ActionOutput.from_text("ACTION: create_tweet"))
     assert "not permitted" in blocked
-    assert app.parse_calls == []
+    assert app.generic_calls == []
 
-    allowed = gm.resolve_action(
-        "Bob", ActionOutput.from_text(_parsed_action("like", target_id="5"))
-    )
-    assert allowed == "did:like"
-    assert len(app.parse_calls) == 1
+    allowed = gm.resolve_action("Bob", ActionOutput.from_text("ACTION: like_tweet"))
+    assert allowed == "did:like_tweet"
+    assert len(app.generic_calls) == 1
 
 
 def test_invalid_filter_shapes_raise() -> None:

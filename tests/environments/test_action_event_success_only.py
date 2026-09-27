@@ -352,9 +352,9 @@ def test_custom_mode_non_numeric_target_is_counted_not_an_error(twitter: Any) ->
     assert logger.rows == []
 
 
-def test_custom_mode_unexpected_error_is_counted_and_reraised(twitter: Any) -> None:
-    """``parse_and_resolve_action`` sits outside the invoke layer, so it counts
-    an unexpected failure itself and re-raises for the engine's turn isolation.
+def test_custom_mode_unexpected_error_is_counted_like_every_invoked_action(twitter: Any) -> None:
+    """Custom mode dispatches through ``invoke_action_detailed``, so an unexpected
+    failure is counted at the same boundary as a tool call: uncommitted, not logged.
     """
     app, logger = twitter
 
@@ -363,8 +363,9 @@ def test_custom_mode_unexpected_error_is_counted_and_reraised(twitter: Any) -> N
 
     app._platform.create_post = _boom  # type: ignore[method-assign]
     SimMetricsCollector.reset()
-    with pytest.raises(RuntimeError, match="db down"):
-        app.parse_and_resolve_action("Alice", {"action_type": "post", "content": "hi"})
+    result = app.parse_and_resolve_action("Alice", {"action_type": "post", "content": "hi"})
+    assert isinstance(result, ActionResult)
+    assert result.committed is False and "db down" in result.message
     assert SimMetricsCollector.get().counter("backend_action_errors") == 1
     assert logger.rows == []
 
@@ -373,10 +374,10 @@ def test_custom_mode_value_error_is_a_plain_rejection(twitter: Any) -> None:
     """A ValueError is the platform's rejection language: reported, never counted."""
     app, logger = twitter
     SimMetricsCollector.reset()
-    # An unknown display name raises out of _get_username (outside the action's
-    # own try), so the dispatcher's rejection branch handles it.
+    # An unknown display name raises out of _get_username inside the action.
     result = app.parse_and_resolve_action("Nobody", {"action_type": "like", "target_id": "1"})
-    assert "Error performing like" in str(result)
+    assert isinstance(result, ActionResult)
+    assert result.committed is False and "like_tweet" in result.message
     assert SimMetricsCollector.get().counter("backend_action_errors") == 0
     assert logger.rows == []
 
@@ -390,3 +391,32 @@ def test_reddit_setup_rejects_a_subreddit_entry_without_a_name(tmp_path: Any) ->
             graph_config={"subreddits": [{"names": "politics", "roles": "all"}]},
         )
     app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "finish_action_episode",  # BackendApp
+        "initialize",  # SocialBackendApp
+        "recsys_update_skipped",  # SocialBackendApp: pre-wave-2 diagnostic rows
+        "timeline_retrieval",  # PlatformBackedSocialApp
+        "recsys_update",
+        "recsys_init",
+        "init_follow",  # TwitterLikeApp
+        "do_nothing",
+    ],
+)
+def test_each_layer_declares_the_labels_it_logs_as_non_replayable(label: str) -> None:
+    """Bookkeeping labels are declared by the class that logs them, not by the mapper."""
+    assert label in TwitterLikeApp.replay_skipped_labels()
+    with pytest.raises(ValueError, match="Unknown microblog action event label"):
+        microblog_event_to_replay_action(label, {})
+
+
+def test_generic_restore_has_no_label_table() -> None:
+    from silisocs.runtime.checkpointing import restore
+
+    assert not hasattr(restore, "_IGNORED_ACTION_LABELS")
+    assert not hasattr(restore, "_FINISH_LABEL")
+    row = {"event_type": "action", "episode": 0, "source_user": "a", "data": {}}
+    assert restore._replay_event_fields({**row, "label": "init_follow"}, 5) is not None

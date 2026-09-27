@@ -6,4 +6,5 @@ initialization:
   simulation:
     built_in: seed_posts
     params:
-      type: agent
+      provider:
+        built_in: agent

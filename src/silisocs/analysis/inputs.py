@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, cast, overload
 
+from silisocs.evaluations import content_refs
+from silisocs.evaluations.content_refs import ContentRef
 from silisocs.evaluations.normalize import is_agent_event
 from silisocs.evaluations.vocabulary import EventSemantics
 
@@ -40,6 +42,17 @@ class Event:
     def labels_for(self, name: str) -> frozenset[str]:
         """Return action labels assigned to a semantic tag."""
         return self._semantics.labels(name)
+
+    def created_ref(self) -> ContentRef | None:
+        """The namespaced content this root/reply event created (see ``content_refs``)."""
+        return content_refs.created_ref(self._semantics, self.backend_type, self.label, self.data)
+
+    def engaged_refs(self) -> tuple[ContentRef, ...]:
+        """Candidate refs for the content this reply answers or reaction targets.
+
+        :meth:`ContentIndex.engaged` resolves them against the run's content.
+        """
+        return content_refs.engaged_refs(self._semantics, self.backend_type, self.label, self.data)
 
 
 def _key_value(event: Event, key: str | Callable[[Event], Hashable]) -> Hashable:
@@ -183,6 +196,37 @@ def event_frame(artifact: Any) -> EventFrame:
     frame = EventFrame(events)
     cache[cache_key] = frame
     return frame
+
+
+@dataclass(frozen=True)
+class ContentIndex:
+    """Who authored each piece of content, and the replies answering it.
+
+    Keys are namespaced :data:`~silisocs.evaluations.content_refs.ContentRef`
+    tuples, so backends with separate post/comment id spaces never collide.
+    """
+
+    owner: Mapping[ContentRef, str]
+    replies: Mapping[ContentRef, tuple[Event, ...]]
+
+    def engaged(self, event: Event) -> ContentRef | None:
+        """The content this reply answers or reaction targets, resolved against the run."""
+        return content_refs.resolve_ref(event.engaged_refs(), self.owner)
+
+
+def content_index(frame: EventFrame) -> ContentIndex:
+    """Index a frame's authored content (owners) and reply threads (in frame order)."""
+    owner = {ref: event.actor for event in frame if (ref := event.created_ref()) is not None}
+    replies: dict[ContentRef, list[Event]] = {}
+    for event in frame:
+        if "content.reply" in event.tags:
+            parent = content_refs.resolve_ref(event.engaged_refs(), owner)
+            if parent is not None:
+                replies.setdefault(parent, []).append(event)
+    return ContentIndex(
+        owner=MappingProxyType(owner),
+        replies=MappingProxyType({ref: tuple(events) for ref, events in replies.items()}),
+    )
 
 
 @dataclass(frozen=True)

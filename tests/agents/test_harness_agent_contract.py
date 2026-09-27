@@ -33,10 +33,8 @@ from silisocs.agents.harness.types import HarnessTurnResult
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.gm.components.factory import build_action_prompt_component
-from silisocs.environments.gm.components.resolve import (
-    HARNESS_TURNS_COUNTER,
-    ParsedActionResolveComponent,
-)
+from silisocs.environments.gm.components.resolve import HARNESS_TURNS_COUNTER
+from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
 

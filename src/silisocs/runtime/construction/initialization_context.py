@@ -65,6 +65,7 @@ def build_initializer_context(
         player_shared_memories[agent_name] = tuple(dict.fromkeys((*shared_memories, *own_shared)))
 
     return InitializationContext(
+        declared_sim_roles=frozenset(_declared_sim_roles(cfg)) | set(sim_roles.values()),
         shared_memories=shared_memories,
         player_shared_memories=player_shared_memories,
         player_specific_memories=player_specific_memories,
@@ -73,6 +74,18 @@ def build_initializer_context(
         agent_flow_tags=agent_flow_tags,
         agent_bios=agent_bios,
     )
+
+
+def _declared_sim_roles(cfg: DictConfig) -> set[str]:
+    """Roles the persona pipeline declares: each class's ``sim_role_name``, else its name."""
+    classes = OmegaConf.select(cfg, "agents.persona_pipeline.classes", default=None)
+    if not isinstance(classes, Mapping):
+        return set()
+    return {
+        str((class_cfg or {}).get("sim_role_name") or class_name)
+        for class_name, class_cfg in classes.items()
+        if isinstance(class_cfg, Mapping) or class_cfg is None
+    }
 
 
 def _final_agent_flow_tags(

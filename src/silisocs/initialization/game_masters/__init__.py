@@ -8,8 +8,10 @@ from silisocs.initialization.game_masters.runtime import (
     NoOpGameMasterInitializer,
     NoOpGameMasterInitializerStrategy,
     SocialMediaGameMasterInitializer,
-    build_game_master_initializer,
     build_game_master_initializer_strategy,
+)
+from silisocs.initialization.game_masters.runtime import (
+    __getattr__ as __getattr__,  # the removed builder's migration error
 )
 
 __all__ = [
@@ -20,6 +22,5 @@ __all__ = [
     "NoOpGameMasterInitializer",
     "NoOpGameMasterInitializerStrategy",
     "SocialMediaGameMasterInitializer",
-    "build_game_master_initializer",
     "build_game_master_initializer_strategy",
 ]

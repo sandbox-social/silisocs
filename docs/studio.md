@@ -108,7 +108,9 @@ during discovery. A base is matched against the installed framework class
 tree, so a subclass of any shipped class (`NativeAgent`,
 `PlatformBackedSocialApp`, `SimultaneousRoundGame`, `AppObservationComponent`,
 ...) is classified under its extension root, not only a direct subclass of the
-root; inheritance between project classes is followed within one module. A
+root; inheritance between project classes is followed within one module.
+Abstract classes, and classes that declare an `unavailable_reason` (a reserved
+class path that raises at construction), are not offered. A
 run's scenario-shipped views, baseline config, and reproduce command are found
 in whichever connected repository ships that scenario. The existing class-path seam imports only an implementation
 the user selects. Agent, builder, backend, game-master, component, and policy
@@ -141,7 +143,8 @@ continues to resolve.
 A backend can publish a read-only platform viewer without a Studio code change:
 
 ```python
-from silisocs.environments.backends.base import SocialBackendApp, VisualizerSpec
+from silisocs.environments.backends.base import VisualizerSpec
+from silisocs.environments.backends.social.app import SocialBackendApp
 
 
 class MyWorld(SocialBackendApp):

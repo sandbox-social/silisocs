@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.agents.base_agent import Agent
+from silisocs.environments.backends.social.app import backend_post_call
+from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation.seed_posts import (
     SeedPostProvider,
-    build_seed_post_action,
     build_seed_post_provider,
 )
 from silisocs.runtime.class_loading import (
@@ -20,11 +21,16 @@ from silisocs.runtime.class_loading import (
 )
 from silisocs.runtime.class_loading import slot_parts
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.types import OutputType
+from silisocs.runtime.types import ActionOutput
 
 
 class SimulationInitializer:
     """Base class for engine-owned simulation initialization."""
+
+    # Params this initializer no longer takes, each mapped to its migration hint.
+    # ``build_simulation_initializer`` refuses them with that hint instead of the
+    # generic "unsupported param" error.
+    retired_params: ClassVar[Mapping[str, str]] = {}
 
     def initialize(
         self,
@@ -43,22 +49,34 @@ class NoOpSimulationInitializer(SimulationInitializer):
 
 
 class SeedPostsSimulationInitializer(SimulationInitializer):
-    """Generate/load seed posts and resolve them through owning game masters."""
+    """Post each agent's seed text through the game master that owns its flow.
+
+    ``provider`` is the slot choosing where the text comes from; the post itself is
+    the owning backend's declared post action (``post_action``), with ``post_args``
+    overriding that action's defaults.
+    """
+
+    retired_params: ClassVar[Mapping[str, str]] = {
+        "type": "the seed-post provider is a slot now: write "
+        "params.provider: {built_in: <type>, params: {...}}",
+        "params": "the seed-post provider is a slot now: move its params under "
+        "params.provider.params",
+        "action_mappings": "seed posts use the backend's declared post action (the "
+        "SocialBackendApp.post_action capability); params.post_args overrides that "
+        "action's arguments",
+        "default_subreddit": "backend-specific post arguments go in params.post_args: "
+        "{<argument>: <value>} (unset = the backend's own default)",
+    }
 
     def __init__(
         self,
         *,
         seed_post_provider: SeedPostProvider | None = None,
-        type: str = "agent",  # noqa: A002
-        params: Mapping[str, Any] | None = None,
-        action_mappings: Mapping[str, Any] | None = None,
-        default_subreddit: str | None = None,
+        provider: Mapping[str, Any] | None = None,
+        post_args: Mapping[str, Any] | None = None,
     ) -> None:
-        provider_cfg = {"type": type, "params": dict(params or {})}
-        self.seed_post_provider = seed_post_provider or build_seed_post_provider(provider_cfg)
-        self.action_mappings = dict(action_mappings or {})
-        # None = each target backend's own default subreddit.
-        self.default_subreddit = str(default_subreddit or "").strip() or None
+        self.seed_post_provider = seed_post_provider or build_seed_post_provider(provider)
+        self.post_args = dict(post_args or {})
 
     def initialize(
         self,
@@ -77,24 +95,10 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
             if not post_text:
                 continue
             game_master = _owning_game_master(agent.name, game_masters, context)
-            backend_type = str(getattr(game_master, "backend_type", "") or "").strip()
-            if not backend_type:
-                raise ValueError(
-                    f"Game master {getattr(game_master, 'name', '<unknown>')!r} "
-                    "is missing backend_type required for seed-post initialization."
-                )
-            action = build_seed_post_action(
-                backend_type=backend_type,
-                agent_name=agent.name,
-                post_text=post_text,
-                context=context,
-                mapping_overrides=self.action_mappings,
-                default_subreddit=self.default_subreddit,
-                backend=getattr(game_master, "backend", None),
+            call = backend_post_call(
+                game_master.backend, agent.name, post_text, self.post_args, requester="seed posts"
             )
-            if action.output_type == OutputType.SKIP:
-                continue
-            game_master.resolve_action(agent.name, action)
+            game_master.resolve_action(agent.name, ActionOutput.from_tool_calls([call]))
 
 
 def build_simulation_initializer(
@@ -103,7 +107,7 @@ def build_simulation_initializer(
     """Build a simulation initializer from ``sim.initialization.simulation`` config."""
     built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
-        initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
+        cls = _load_class(class_path)
     else:
         built_in = built_in or "none"
         built_ins: dict[str, type[SimulationInitializer]] = {
@@ -116,7 +120,11 @@ def build_simulation_initializer(
             raise ValueError(
                 f"Unknown sim.initialization.simulation built_in '{built_in}'. Available: {options}"
             )
-        initializer = _instantiate_with_supported_kwargs(built_ins[built_in], params)
+        cls = built_ins[built_in]
+    _reject_retired_params(cls, params)
+    initializer = _instantiate_with_supported_kwargs(
+        cls, params, config_path="sim.initialization.simulation.params"
+    )
     if not isinstance(initializer, SimulationInitializer):
         raise TypeError(
             "Simulation initializer must subclass "
@@ -125,14 +133,34 @@ def build_simulation_initializer(
     return initializer
 
 
+def _reject_retired_params(cls: type[Any], params: Mapping[str, Any]) -> None:
+    retired = dict(getattr(cls, "retired_params", {}) or {})
+    hits = sorted(set(params) & set(retired))
+    if hits:
+        raise ConfigurationError(
+            f"sim.initialization.simulation.params.{hits[0]} was removed: {retired[hits[0]]}."
+        )
+
+
 def _owning_game_master(
     agent_name: str,
     game_masters: Sequence[Any],
     context: InitializationContext,
 ) -> Any:
+    """Return the first game master whose flow chain covers the agent's flow.
+
+    A single-GM run posts through its one GM; with several, an agent whose flow no
+    GM owns has no place to post, which is a config error rather than a guess.
+    """
     flow = str(context.agent_flow_tags.get(agent_name, "default") or "default")
     for game_master in game_masters:
-        owned_flows = getattr(game_master, "owned_flows", ())
-        if flow in {str(item) for item in owned_flows}:
+        if flow in {str(item) for item in getattr(game_master, "owned_flows", ())}:
             return game_master
-    return game_masters[0]
+    if len(game_masters) == 1:
+        return game_masters[0]
+    names = [str(getattr(gm, "name", "?")) for gm in game_masters]
+    raise ValueError(
+        f"Seed posts: no game master owns flow '{flow}' of agent {agent_name!r} "
+        f"(game masters: {names}); map the flow to a GM in "
+        "env.gm_orchestration.flow_bindings.flow_to_gms."
+    )

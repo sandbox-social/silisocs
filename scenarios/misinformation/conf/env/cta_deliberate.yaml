@@ -3,7 +3,6 @@ gm:
     type: twitter_like
     class_path: null
     params:
-      perform_operations: false
       app_description: 'You are currently operating on a Twitter like platform.
 
         You are allowed to perform the given actions, descriptions, and instructions

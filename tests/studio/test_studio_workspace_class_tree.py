@@ -10,7 +10,7 @@ _MODULE = """\
 import silisocs.environments.backends.round_game as round_game
 from mylib.agents import FixedAgent
 from silisocs.agents.native import NativeAgent
-from silisocs.environments.backends.base import PlatformBackedSocialApp
+from silisocs.environments.backends.social.app import PlatformBackedSocialApp
 from silisocs.environments.gm.components.observe import AppObservationComponent
 
 
@@ -36,6 +36,10 @@ class LoudObservation(AppObservationComponent):
 
 class LookalikeAgent(FixedAgent):
     pass
+
+
+class ReservedAgent(NativeAgent):
+    unavailable_reason = "its transport is not built yet"
 """
 
 
@@ -69,3 +73,18 @@ def test_a_same_named_class_from_another_package_is_not_a_framework_class(
 
     # ``FixedAgent`` is a shipped agent name, but this one comes from mylib.
     assert "project_ext.custom.LookalikeAgent" not in found["agent.classes"]
+
+
+def test_a_class_declaring_itself_unavailable_is_not_offered(tmp_path: Path) -> None:
+    found, _ = discover_project_classes(_source(tmp_path))
+
+    assert "project_ext.custom.ReservedAgent" not in found["agent.classes"]
+
+
+def test_openclaw_stays_out_of_the_primary_catalog() -> None:
+    from silisocs.agents.harness import openclaw
+    from silisocs.studio.workspace import _class_catalogs
+
+    source = Path(openclaw.__file__).read_text(encoding="utf-8")
+    listed = set().union(*_class_catalogs(openclaw.__name__, source).values())
+    assert f"{openclaw.__name__}.OpenClawAgent" not in listed

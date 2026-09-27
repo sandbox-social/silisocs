@@ -247,10 +247,6 @@ ignore_imports = [
   # config-layer slot-shape validator, while validation imports this module to
   # check intervention schedules.
   "silisocs.simulation_engines.interventions -> silisocs.runtime.configuration.validation",
-  # Lazy `__getattr__` re-export: `environments.gm` keeps the historical
-  # `GameMasterInitializer` names importable from their old home.
-  "silisocs.environments.gm -> silisocs.initialization",
-  "silisocs.environments.gm -> silisocs.initialization.game_masters",
   # `NativeAgent.__init__` takes an `AgentInitializationContext`; the type lives
   # with the initializer that produces it.
   "silisocs.agents.native -> silisocs.initialization.context",

@@ -303,8 +303,8 @@ class _RecsysBackend:
             raise self._init_error
         self.live.add(recsys_type)
 
-    def update_recommendations(self, active_user_ids=None, max_posts: int = 10) -> int:
-        del active_user_ids, max_posts
+    def update_recommendations(self, max_posts: int = 10, active_agent_names=None) -> int:
+        del max_posts, active_agent_names
         if self._update_error is not None:
             raise self._update_error
         self.updates += 1
@@ -320,7 +320,6 @@ def test_recsys_init_failure_for_configured_type_raises() -> None:
     backend = _RecsysBackend(init_error=RuntimeError("sentence-transformers not installed"))
     component = SocialRecommendationUpdateComponent(
         backend=backend,
-        backend_type="twitter_like",
         default_recsys_type="twitter",
     )
 
@@ -338,7 +337,6 @@ def test_recsys_update_failure_increments_health_counter() -> None:
     backend = _RecsysBackend(update_error=RuntimeError("db locked"))
     component = SocialRecommendationUpdateComponent(
         backend=backend,
-        backend_type="twitter_like",
         default_recsys_type="twitter",
     )
 

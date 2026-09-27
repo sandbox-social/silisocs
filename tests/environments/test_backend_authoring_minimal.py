@@ -23,10 +23,11 @@ from silisocs.environments.backends.base import BackendApp, Parameter, app_actio
 from silisocs.environments.backends.factory import create_backend_app
 from silisocs.environments.backends.public_goods.app import PublicGoodsApp
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.gm.components.observe import AppObservationComponent
-from silisocs.environments.gm.components.resolve import ParsedActionResolveComponent
 from silisocs.environments.gm.components.social_media.observe import TimelineMakeObservation
+from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 _DOCS = Path(__file__).resolve().parents[2] / "docs" / "backends.md"
@@ -259,14 +260,25 @@ def test_read_only_view_of_a_pre_rank_database(tmp_path: Path) -> None:
         view.shutdown()
 
 
-class _LockCheckingBackend(Counter):
-    """Records whether the state lock was held while the framework called in."""
+class _LockCheckingBackend(SocialBackendApp):
+    """A social backend declaring one custom verb; records whether the lock was held."""
 
     held: list[bool]
 
-    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str:
+    def name(self) -> str:
+        return "lock-check"
+
+    def description(self) -> str:
+        return "Shout things."
+
+    def custom_verbs(self) -> dict[str, CustomVerb]:
+        return {"post": CustomVerb("shout", lambda content, _target: {"text": content})}
+
+    @app_action
+    def shout(self, agent_name: str, text: str) -> str:
+        """Shout something."""
         self.held.append(self.state_lock._is_owned())  # type: ignore[attr-defined]
-        return "ok"
+        return f"{agent_name}: {text}"
 
     def get_timeline_mode(self, *_args: Any, **_kwargs: Any) -> list[dict]:
         self.held.append(self.state_lock._is_owned())  # type: ignore[attr-defined]
@@ -279,9 +291,10 @@ class _LockCheckingBackend(Counter):
 def test_custom_mode_and_timeline_observe_run_under_the_state_lock() -> None:
     backend = _LockCheckingBackend()
     backend.held = []
-    ParsedActionResolveComponent(backend=backend).resolve(
+    result = ParsedActionResolveComponent(backend=backend).resolve(
         active_agent="Ada", action="ACTION TYPE: POST\nTARGET ID:\nCONTENT: hi\n"
     )
+    assert result == "Ada: hi"
     TimelineMakeObservation(model=None, agent_names=["Ada"], backend=backend).make_observation(
         "Ada"
     )

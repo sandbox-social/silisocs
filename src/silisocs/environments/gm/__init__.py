@@ -8,7 +8,6 @@ __all__ = [
     "MultiFlowGameMaster",
     "NoOpGameMasterInitializer",
     "SocialMediaGameMasterInitializer",
-    "build_game_master_initializer",
 ]
 
 
@@ -25,16 +24,18 @@ def __getattr__(name: str):
         from silisocs.environments.gm.game_master import MultiFlowGameMaster
 
         return MultiFlowGameMaster
-    if name in {
-        "AppInitializeGameMasterInitializer",
-        "GameMasterInitializer",
-        "NoOpGameMasterInitializer",
-        "SocialMediaGameMasterInitializer",
-        "build_game_master_initializer",
-    }:
-        from silisocs import initialization
-        from silisocs.initialization import game_masters
+    if name == "SocialMediaGameMasterInitializer":
+        from silisocs.environments.gm.components.social_media import initialize as social
 
-        del initialization
-        return getattr(game_masters, name)
+        return social.SocialMediaGameMasterInitializer
+    if name in __all__:
+        from silisocs.environments.gm.components import initialize
+
+        return getattr(initialize, name)
+    if name == "build_game_master_initializer":
+        raise AttributeError(
+            "build_game_master_initializer was removed: a GM initializer is built by the game "
+            "master's `initialize` component slot (env.gm.components.initialize; builder: "
+            "silisocs.environments.gm.components.factory.build_initialize_component)."
+        )
     raise AttributeError(name)

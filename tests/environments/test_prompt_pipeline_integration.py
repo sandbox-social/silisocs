@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.environments.backends.base import SocialBackendApp, app_action
+from silisocs.environments.backends.base import app_action
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.action_prompt import DefaultActionPromptComponent
 from silisocs.environments.gm.components.base import (
     NextActingComponent,

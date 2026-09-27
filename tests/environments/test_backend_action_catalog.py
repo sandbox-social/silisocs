@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from silisocs.environments.backends.base import SocialBackendApp, app_action
+from silisocs.environments.backends.base import app_action
+from silisocs.environments.backends.social.app import SocialBackendApp
 
 
 @dataclass

@@ -284,8 +284,9 @@ class's `class_path` at them.
 Notable defaults the generated files carry (do not "fix" these — they are
 deliberate, and the alternatives fail at build):
 
-- `sim.yaml` seed posts use provider `type: agent` (each agent writes its own
-  opening post). Valid types are `agent | csv | json | fallback | none`.
+- `sim.yaml` seed posts use `provider: {built_in: agent}` (each agent writes its
+  own opening post). Valid built-ins are `agent | csv | json | fallback | none`;
+  a custom provider is a `class_path` subclassing `SeedPostProvider`.
 - `env.yaml`'s observe component is `timeline_every_turn` with
   `episode_observation_flows: [fixed_pre]` — a **plural list**. The singular
   `episode_observation_flow` belongs to the `episode_only` built-in and fails at
@@ -371,7 +372,7 @@ Report the result to the user. If validation fails, diagnose and fix before fini
   "backend": {
     "type": "twitter_like",
     "timeline_mode": "follower_chronological",
-    "enabled_actions": ["create_tweet", "reply_to_tweet", "like_tweet", "repost_tweet", "FINISHED"]
+    "enabled_actions": null
   },
   "custom_agent_stubs": [],
   "probes": [

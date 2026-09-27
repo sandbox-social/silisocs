@@ -89,7 +89,7 @@ def test_shared_flow_gm_uses_base_initialization_contracts(tmp_path, monkeypatch
                 "params": {},
             },
             "observe": {"built_in": "app_observation"},
-            "resolve": {"built_in": "parsed_action"},
+            "resolve": {"built_in": "generic_action"},
             "update": {"built_in": "none"},
         },
         action_prompt_template="Act",

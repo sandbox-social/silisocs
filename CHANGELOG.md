@@ -11,6 +11,11 @@
 - **agents**: persona params are strict (offered fields only reach classes that declare them); OpenClaw raises until its transport exists
 - **studies**: unknown `run_defaults` keys and planner-owned override keys raise
 - **interventions**: an unknown key on an intervention action or `{at_step, actions}` entry raises and lists the allowed keys; custom handlers declare theirs in `allowed_keys`
+- **backends**: social custom mode is declared (`custom_verbs()` → `CustomVerb`); `ParsedActionResolveComponent` moved to `gm.components.social_media.resolve` and requires a social backend; recommender capability is declared (`supported_recsys_types()`, `init_recsys(**options)`; an option the backend does not take raises); `update_recommendations` drops `active_user_ids`; `perform_operations` is Mastodon-only
+- **initialization**: seed posts and `inject_post` use the backend's `post_action`; the seed-post provider is a slot (`provider: {built_in|class_path, params}`); `action_mappings`, `default_subreddit`, `inject_post.subreddit`/`action_mapping` and the provider `type:` raise migration errors (use `post_args` / `args`); a multi-GM seed post whose flow no GM owns raises
+- **backends**: the social tier lives in `silisocs.environments.backends.social.app` (`SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb`, `backend_post_call`); `backends.base` is domain-neutral and still re-exports the moved names; backends declare the labels replay skips (`non_replayable_labels`); a custom `update_recommendations` must accept `active_agent_names` (migration error otherwise); `bind_action_format` is gone — the GM stamps `extra_args["action_format"]`
+- **agents**: FixedAgent reads `ActionSpec.extra_args["action_format"]` instead of sniffing prompts, emits plan verbs verbatim (no built-in social aliases), fills tool arguments from the offered schema, and rejects plan entries without `action_type`; the scripted model is domain-neutral (first offered all-string tool; neutral text default)
+- **analysis**: `exposure_action_join` loads through `load_run`; `scenario_gen` backend type is `twitter_like | reddit_like`
 - **evaluations**: action metrics and agent-facing panels count agent actions only — `system` rows (seed posts, setup, scheduled updates) no longer inflate `num_active_agents`, `actions_<label>` or per-agent counts
 - See [docs/upgrading.md](docs/upgrading.md) → "0.4.0 to 0.5.0" for migrations
 
@@ -31,6 +36,11 @@
 
 ### 🐛🚑️ Fixes
 
+- **analysis**: content feed, interaction network and exposure join no longer confuse reddit post N with comment N (namespaced content refs from declared semantics)
+- **backends**: custom-mode verbs honour `enabled_actions`/`excluded_actions` and dispatch through the invoke path (lock, rejection handling, counting, auto-log); recommender diagnostics no longer land in the committed-only action log
+- **backends**: custom-mode dispatch holds the backend state lock; reddit `upvote` and `upvote_comment` filter independently; bio updates match `text_contains_any` again; a filtered verb reports "'<verb>' is not enabled on this platform"; logs from before this release with recsys diagnostic rows resume
+- **agents**: FixedAgent generic mode no longer emits a `reasoning:` argument the action rejects; the scripted model's default tool skips id/target parameters
+- **gm**: FixedAgent on a generic-mode GM writes the grammar that GM's resolve parses (resolve components declare `action_format`)
 - **engine**: a `class_path` step strategy is built like a built-in (engine-level keys consumed, `flow_turn_policies` built, `flow_order`/`flow_chains`/`seed` passed when declared); a custom loop that never drives a non-empty intervention schedule fails the run (`prepare_interventions` / `apply_due_interventions` helpers)
 - **telemetry**: harness model-proxy calls reach engine retry telemetry (canonical `calls_total` keys)
 - **gm**: resolve components are covered by the restore guard again
@@ -65,6 +75,7 @@
 
 ### ♻️  Refactorings
 
+- **architecture**: social vocabulary out of generic layers — per-backend post/recsys/replay/text-key tables replaced by capabilities declared on `SocialBackendApp`; accounts and recsys wiring folded into `PlatformBackedSocialApp`; GM initializers moved into `environments.gm.components` (two import-linter exemptions removed); follow-graph validation owned by the social initializer; backends log their own `initialize` row; Studio hides classes declaring `unavailable_reason` (OpenClaw)
 - **backends**: SocialBackendApp is a pure interface again
 - **backends**: push twitter/reddit duplication into the base classes
 - **runtime**: one strict instantiation contract for every class_path seam

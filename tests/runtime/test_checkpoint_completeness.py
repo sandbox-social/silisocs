@@ -14,7 +14,6 @@ Covers the cross-cutting checkpoint hardening work:
 
 from __future__ import annotations
 
-import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,13 +21,11 @@ from types import SimpleNamespace
 import pytest
 
 from silisocs.agents.base_agent import Agent
-from silisocs.environments.backends.base import (
-    BackendApp,
-    SocialBackendApp,
-)
+from silisocs.environments.backends.base import BackendApp
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.social_media.update import (
@@ -422,7 +419,6 @@ class _StubRecsysBackend:
 def _make_recsys_component(backend) -> SocialRecommendationUpdateComponent:
     return SocialRecommendationUpdateComponent(
         backend=backend,
-        backend_type="twitter_like",
         default_recsys_type="twitter",
         update_every_n_steps=1,
     )
@@ -459,35 +455,24 @@ def test_recsys_self_heals_after_restore():
 def test_recsys_disabled_when_no_type_configured():
     """With no configured recsys type the component disables itself."""
     backend = _StubRecsysBackend()
-    component = SocialRecommendationUpdateComponent(
-        backend=backend, backend_type="twitter_like", default_recsys_type=None
-    )
+    component = SocialRecommendationUpdateComponent(backend=backend, default_recsys_type=None)
     component.update_recommendations()
     assert backend.init_calls == []
     assert component._recsys_disabled is True
 
 
-def test_reddit_init_recsys_accepts_component_kwargs():
-    """Reddit init_recsys accepts the full kwarg set the component always passes."""
-    params = set(inspect.signature(RedditLikeApp.init_recsys).parameters)
-    assert {
-        "recsys_type",
-        "user_context_recent_posts",
-        "include_like_trace",
-        "like_trace_window",
-        "like_trace_weight",
-        "include_like_trace_in_context",
-    } <= params
-
-
-# Activity components moved to sim-level participation policies
-# (simulation_engines/policies/participation.py), which are stateless by design;
-# their coverage lives in tests/engines/test_participation_policy.py.
-
-
-# --------------------------------------------------------------------------- #
-# Multi-GM backend isolation + collision guard
-# --------------------------------------------------------------------------- #
+def test_reddit_refuses_recommender_options_it_does_not_take(tmp_path):
+    """A configured option the reddit recommender does not implement raises, never drops."""
+    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    try:
+        assert app.supported_recsys_types() == frozenset({"reddit", "twhin"})
+        with pytest.raises(ValueError, match="include_like_trace"):
+            app.init_recsys(recsys_type="reddit", include_like_trace=True)
+        assert app.recsys_active_types() == set()
+        app.init_recsys(recsys_type="reddit")
+        assert app.recsys_active_types() == {"reddit"}
+    finally:
+        app.shutdown()
 
 
 def test_multi_gm_isolates_backend_paths(tmp_path):

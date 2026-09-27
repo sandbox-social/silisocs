@@ -212,9 +212,9 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
 
         class_compat = self._normalize_compat(class_name, class_cfg.get("compat"))
         # `or class_name`, not `.get(..., class_name)`: an explicit null/empty
-        # `sim_role_name` means "use the default", exactly as config validation
-        # resolves it (`_declared_sim_roles`). Taking the explicit null literally
-        # gave agents a role that matches nothing in the follow graph.
+        # `sim_role_name` means "use the default". Taking the explicit null
+        # literally gave agents a role that matches nothing in the follow graph
+        # (the social GM initializer checks hub roles against these).
         sim_role = class_cfg.get("sim_role_name") or class_name
         class_params = dict(class_cfg.get("params", {}) or {})
         # What this class's own config names must be accepted by the class (strict);

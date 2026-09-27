@@ -315,6 +315,7 @@ def social_event_semantics(
             "content.response_id": response_ids,
             "content.parent_id": parent_ids,
             "content.text": ("post_text", "content", "text", "title"),
+            "profile.text": ("new_bio",),
             "network.target_actor": ("target_user", "target_username"),
             "interaction.target_id": reaction_target_id_fields,
             "interaction.target_type": reaction_target_type_fields,

@@ -101,10 +101,16 @@ plain `BackendApp`:
 - `get_timeline(user_name: str, limit: int = 10) -> list[dict]`
 - `get_timeline_mode(timeline_mode: str, user_name: str, limit: int = 10, recsys_type: str | None = None, **timeline_config) -> list[dict]`
 - `format_timeline_for_observation(timeline: list[dict]) -> str`
-- `parse_and_resolve_action(user_name: str, action_data: dict) -> str | ActionResult`
-  (a failure/no-op branch may return `ActionResult(committed=False)`; the
-  parsed-action resolve component unwraps it to its message text)
-- `update_recommendations(active_user_ids: list[int] | None = None, max_posts: int = 10, active_agent_names: Sequence[str] | None = None) -> None`
+- `custom_verbs() -> Mapping[str, CustomVerb]` — the custom-mode verb table
+  (`CustomVerb(action, arguments, needs_target)`); the base derives
+  `parse_and_resolve_action`, `action_aliases()`, `verb_needs_target()` and
+  `post_action(author, text, **arguments)` (used by seed posts and `inject_post`)
+  from it, dispatching through `invoke_action_detailed`. Declare verbs; don't
+  override the dispatcher.
+- `ensure_account(display_name, bio="")` — accept or create the account a
+  non-agent `inject_post` author posts from (default: known names only)
+- `supported_recsys_types() -> frozenset[str]` / `init_recsys(recsys_type, **options)`
+- `update_recommendations(max_posts: int = 10, active_agent_names: Sequence[str] | None = None) -> None`
 - `recsys_active_types() -> set[str]` — recsys algorithm types currently live on
   the backend, so the recommendation-update component can detect a recsys that
   was rebuilt empty by checkpoint restore. Unlike the others this one does not
@@ -232,7 +238,7 @@ Subcomponent interfaces in `components/base.py`:
 Default baselines are available for backends that only need `BackendApp`:
 
 - `AppInitializeGameMasterInitializer` (built-in `app_initialize`, in
-  `silisocs.initialization.game_masters.runtime`) calls a backend's
+  `silisocs.environments.gm.components.initialize`) calls a backend's
   `initialize(...)`.
 - `AllAgentsNextActing` and `FixedOrderNextActing` select agents without social
   timeline logic; activity models live in
@@ -246,8 +252,10 @@ Default baselines are available for backends that only need `BackendApp`:
   not need pre-turn state refresh.
 
 Social-media-specific defaults are intentionally isolated under
-`components.social_media`: `TimelineMakeObservation` and
-`SocialRecommendationUpdateComponent`. They require a `SocialBackendApp`.
+`components.social_media`: `SocialMediaGameMasterInitializer` (built-in
+`social_media`), `TimelineMakeObservation`, the custom-mode
+`ParsedActionResolveComponent`, and `SocialRecommendationUpdateComponent`. They
+require a `SocialBackendApp`.
 
 Use `BaseComponent.get_state()` / `set_state(...)` only for component-owned
 state that must survive checkpoint resume, such as a fixed-order index. Backend
@@ -257,7 +265,8 @@ Runtime bootstrap extensions live under `silisocs.initialization`:
 
 - `initialization.agents.AgentInitializer`
 - `initialization.game_masters.GameMasterInitializerStrategy`
-- `initialization.game_masters.GameMasterInitializer`
+- `environments.gm.components.initialize.GameMasterInitializer` (the GM
+  `initialize` slot's base; also re-exported from `initialization.game_masters`)
 - `initialization.simulation.SimulationInitializer`
 
 The Engine runs those phases in order: agents, Game Masters, then simulation.

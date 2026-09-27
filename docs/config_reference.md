@@ -137,7 +137,6 @@ files override these defaults via Hydra composition (see `AGENTS.md`).
 |-----|---------|------|
 | `env.gm.backend.type` | `"twitter_like"` | str |
 | `env.gm.backend.class_path` | `null` | null |
-| `env.gm.backend.params.perform_operations` | `false` | bool |
 | `env.gm.backend.params.app_description` | `"Twitter-like social backend. Agents can create posts, reply, like, repost, f...` | str |
 | `env.gm.backend.enabled_actions` | `null` | null |
 | `env.gm.backend.excluded_actions` | `null` | null |

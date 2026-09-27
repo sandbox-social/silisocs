@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -49,6 +50,10 @@ class _Backend:
         self.action_logger = _Logger()
         self.exposure_logger = _Logger()
         self.harness_logger = _Logger()
+
+    def post_action(self, author: str, text: str, **arguments: Any) -> ToolCall:
+        # The SocialBackendApp capability: the backend owns its post verb + defaults.
+        return ToolCall("make_post", {"body": text, "channel": "main", **arguments})
 
 
 class _GM:
@@ -766,8 +771,8 @@ def test_ctx_resolve_action_stamps_then_resolves() -> None:
             "'args' must be a mapping",
         ),
         (
-            {"kind": "inject_post", "author": "A", "text": "hi", "action_mapping": "nope"},
-            "'action_mapping' must map",
+            {"kind": "inject_post", "author": "A", "text": "hi", "args": "nope"},
+            "'args' must be a mapping",
         ),
     ],
 )
@@ -779,36 +784,57 @@ def test_inject_validate_rejects_malformed(action: dict, match: str) -> None:
         )
 
 
-def test_inject_post_action_mapping_unlocks_custom_backend() -> None:
-    gm = _GM(backend_type="my_custom")
-    sched = InterventionSchedule.parse(
-        OmegaConf.create(
-            {
-                "interventions": [
-                    {
-                        "at_step": 0,
-                        "actions": [
-                            {
-                                "kind": "inject_post",
-                                "author": "NewsBot",
-                                "text": "breaking",
-                                "action_mapping": {
-                                    "my_custom": {
-                                        "tool_name": "make_post",
-                                        "arguments": {"body": "{post_text}"},
-                                    }
-                                },
-                            }
-                        ],
-                    }
-                ]
-            }
-        )
+def _inject_post_schedule(**extra: Any) -> InterventionSchedule:
+    action = {"kind": "inject_post", "author": "NewsBot", "text": "breaking", **extra}
+    return InterventionSchedule.parse(
+        OmegaConf.create({"interventions": [{"at_step": 0, "actions": [action]}]})
     )
+
+
+def test_inject_post_asks_the_backend_for_its_post_action() -> None:
+    """The handler names no backend action: the backend builds the call; args override."""
+    gm = _GM(backend_type="my_custom")
+    sched = _inject_post_schedule(args={"channel": "news"})
     sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[_Agent("NewsBot")])
     call = gm.resolved[0][1].tool_calls[0]
     assert call.name == "make_post"
-    assert call.arguments == {"body": "breaking"}
+    assert call.arguments == {"body": "breaking", "channel": "news"}
+
+
+def test_inject_post_on_a_backend_without_a_post_action_names_inject_action() -> None:
+    gm = _GM()
+    gm.backend = _PlainBackend()
+    sched = _inject_post_schedule()
+    with pytest.raises(ValueError, match=r"declares no post action.*inject_action"):
+        sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[_Agent("NewsBot")])
+    assert gm.resolved == []
+
+
+class _PlainBackend(_Backend):
+    post_action = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "hint"),
+    [
+        ("subreddit", "news", r"args: \{<argument>: <value>\}"),
+        ("action_mapping", {}, "post_action capability"),
+    ],
+)
+def test_retired_inject_post_keys_raise_a_migration_error(key: str, value: Any, hint: str) -> None:
+    with pytest.raises(ValueError, match=rf"inject_post '{key}' was removed: .*{hint}"):
+        _inject_post_schedule(**{key: value})
+
+
+def test_generic_migration_hints_name_no_backend_vocabulary() -> None:
+    """The engine and initialization layers keep social words out of their hints."""
+    from silisocs.initialization.simulation.runtime import SeedPostsSimulationInitializer
+    from silisocs.simulation_engines.interventions import _InjectPost
+
+    hints = [*_InjectPost.retired_keys.values()]
+    hints += [*SeedPostsSimulationInitializer.retired_params.values()]
+    for hint in hints:
+        assert not re.search(r"subreddit|custom_verbs|reddit", hint), hint
 
 
 def test_broadcast_targets_subset_and_all() -> None:
@@ -957,7 +983,7 @@ def test_set_recsys_unlatches_disabled_update_component() -> None:
         SocialRecommendationUpdateComponent,
     )
 
-    component = SocialRecommendationUpdateComponent(backend_type="twitter_like")
+    component = SocialRecommendationUpdateComponent()
     component._recsys_disabled = True  # simulate "started with no recsys configured"
     component.set_recsys_type("twhin")
     assert component.default_recsys_type == "twhin"
@@ -1007,8 +1033,7 @@ def test_every_documented_key_of_a_builtin_is_accepted() -> None:
         "author": "A",
         "text": "hi",
         "gm": "social",
-        "subreddit": "news",
-        "action_mapping": {},
+        "args": {"subreddit": "news"},
     }
     assert InterventionSchedule.parse(_one_action(action))
 

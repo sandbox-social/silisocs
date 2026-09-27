@@ -71,9 +71,13 @@ Core runtime layers:
 ### 5. Backend Action Layer
 - `src/silisocs/environments/backends/base.py` — the `BackendApp` base app
   interface, `ActionDescriptor` / `action_catalog()`, and `ActionResult`.
-  `SocialBackendApp` is a pure capability interface on top of it (timelines,
-  social state, recommendations); `PlatformBackedSocialApp` is the opt-in base
-  that implements those against a local platform engine (`self._platform`)
+  base.py is domain-neutral and imports nothing social.
+- `src/silisocs/environments/backends/social/app.py` — the social tier:
+  `SocialBackendApp` is a capability interface on top of `BackendApp` (timelines,
+  social state, recommendations, declared custom verbs); `PlatformBackedSocialApp`
+  is the opt-in base that implements those against a local platform engine
+  (`self._platform`). The old `backends.base` import path still resolves these
+  names through a lazy pointer
 - `src/silisocs/environments/backends/round_game.py` — SimultaneousRoundGame, the
   reusable referee base for simultaneous-move repeated games (hidden choice
   buffering, resolve-at-the-round-boundary, payoffs, checkpoint round-trip)
@@ -90,6 +94,20 @@ Core runtime layers:
     direct-message/broadcast channel (`env=messaging`)
 - Actions discovered via `@app_action(selectable_name=..., description=...)`
 - To add custom backend: subclass `BackendApp` (or `SocialBackendApp` / `PlatformBackedSocialApp` for the social capability surface), implement action methods, and select it with `env.gm.backend.type: custom` + `class_path` — no factory edit
+- **Vocabulary has one home.** `BackendApp` is domain-neutral. Social vocabulary
+  (posts, verbs, display names/usernames, timelines, recsys) lives in
+  `SocialBackendApp` (the interface) → `PlatformBackedSocialApp` (SQLite
+  plumbing: accounts, recsys wiring) → the concrete apps, which declare data:
+  `custom_verbs()` (`{verb: CustomVerb(action, arguments, needs_target)}`, from
+  which `parse_and_resolve_action`, `action_aliases()`, `verb_needs_target()` and
+  `post_action()` are derived), `supported_recsys_types()`, `init_recsys()`,
+  `ensure_account()`. Social GM pieces (the parsed-action resolver, timeline
+  observe, recsys update, social initializer) live in
+  `environments/gm/components/social_media/`. Generic code — engines,
+  interventions, initializers, checkpointing, evaluations, Studio — asks the class
+  for a declared capability (`requires_social_backend`, `action_format`,
+  `supported_recsys_types()`, event semantics) and never keeps a table keyed on
+  backend names or action verbs.
 
 ### 6. Runtime Orchestration
 - `src/silisocs/runtime/execution/cli.py` — CLI entrypoint: subcommand dispatch,
@@ -256,7 +274,9 @@ The invariants a contributor must preserve:
   still exists in the world.
 - **Generic languages, not per-feature kinds.** `inject_action` is the injection
   language (any catalog action as a typed tool call through the GM's resolve
-  component) and `inject_post` is sugar over it; `set_component_params` is the
+  component) and `inject_post` is sugar over it — it asks the GM's backend for
+  `post_action(author, text, **args)` (and `ensure_account` for a non-agent
+  author), so it names no backend action; `set_component_params` is the
   retuning language (a component opts a parameter in via its class-level
   `runtime_tunable` frozenset, and `BaseComponent.set_params` routes each name
   through `set_<name>()` or the same-named attribute) and `set_recsys` is sugar
@@ -265,7 +285,13 @@ The invariants a contributor must preserve:
   outgoing OR incoming component has non-empty `get_state()`. `resolve` /
   `action_prompt` / `initialize` are out of scope.
 - **Adding a kind:** subclass `InterventionHandler` (declare `kind`,
-  `persistent`, `validate`, `apply`) and reference it via `kind: custom`.
+  `persistent`, `allowed_keys`, `validate`, `apply`; `retired_keys` maps a removed
+  key to its migration hint) and reference it via `kind: custom`. Action keys are
+  strict: an undeclared key fails validation.
+- **Custom loops drive interventions through the helpers.** A custom
+  `LoopStrategy` calls `prepare_interventions` / `apply_due_interventions`
+  (`simulation_engines/policies/loops.py`); a non-empty schedule that no loop
+  drove fails the run at its end.
 - **Stamp the episode before logging.** Interventions fire BEFORE `run_step`
   stamps the episode index, so a custom handler that logs backend events must use
   the `InterventionContext` helpers first: `ctx.stamp_episode(gm)` (stamps the
@@ -336,7 +362,13 @@ Worked example: [docs/building_agents.md](docs/building_agents.md) →
 
 `silisocs.agents.fixed.FixedAgent` is the concrete non-LLM example: it extracts
 the episode index in `observe()` and returns the episode's pre-defined action
-from `act()`. Read it before writing a new agent runtime.
+from `act()`. It reads the resolve grammar from
+`ActionSpec.extra_args[ACTION_FORMAT_KEY]` (stamped by the game master after the
+action-prompt component, from the agent's resolve component's `action_format`,
+so custom action-prompt components need nothing), never from prompt text,
+emits plan verbs verbatim, and fills tool arguments from the offered schemas
+(`runtime/language_models/tool_schemas.py`). Read it before writing a new agent
+runtime.
 
 ### How Custom Agents Are Loaded
 
@@ -603,7 +635,12 @@ there is no backend-level replay method.
    a registry keyed by `backend_type` (`runtime/checkpointing/replay_mappers.py`);
    a backend "supports replay" exactly when a mapper is registered for its
    `backend_type`. Opt in with `register_replay_mapper(backend_type, mapper)`
-   (mirrors `register_llm_provider`) — no core edit. A bespoke restore that a
+   (mirrors `register_llm_provider`) — no core edit. Each backend class declares
+   the labels IT logs that change no replayable state (`non_replayable_labels`,
+   unioned over the MRO by `replay_skipped_labels()`: `BackendApp` owns
+   `finish_action_episode`, the social bases their setup/timeline/recsys rows);
+   the strategy skips those before any mapper runs, so a mapper never carries
+   another layer's bookkeeping. A bespoke restore that a
    stateless mapper cannot express is a custom
    `sim.checkpoint.restore.class_path` strategy instead.
 
@@ -792,7 +829,11 @@ Start from these files to understand the flow:
 8. **Run loading**: `src/silisocs/evaluations/run_artifact.py` — `load_run`/`load_study`
    typed artifact loaders (they require `run_manifest.json`; there is no legacy
    fallback); Studio, analysis tools, and study evaluators load runs through this,
-   never by rediscovering the file layout
+   never by rediscovering the file layout. Content ids are namespaced refs from the
+   declared event semantics (`evaluations/content_refs.py`,
+   `analysis.content_index`) — never key content by a bare id; per-agent counts
+   use `EventFrame.agent_events()` / `is_agent_event` (runtime rows use
+   `SYSTEM_ACTOR`)
 
 ## 13) Session State
 

@@ -18,7 +18,7 @@ from silisocs.initialization.game_masters import (
 from silisocs.initialization.simulation import SeedPostsSimulationInitializer
 from silisocs.initialization.simulation.seed_posts import SeedPostProvider
 from silisocs.runtime.checkpointing import SocialActionEventReplayRestore
-from silisocs.runtime.types import ActionOutput
+from silisocs.runtime.types import ActionOutput, ToolCall
 
 
 @dataclass
@@ -44,12 +44,19 @@ class _GMOwnedInitializer(GameMasterInitializer):
         gm_context.events.append("gm")
 
 
+class _PostingBackend:
+    """The social capability seed posts ask for: the backend builds its post call."""
+
+    def post_action(self, author: str, text: str, **arguments: Any) -> ToolCall:
+        return ToolCall("create_tweet", {"status": text, **arguments})
+
+
 class _GameMaster:
     name = "gm"
 
     def __init__(self, events: list[str]) -> None:
         self.events = events
-        self.backend_type = "twitter_like"
+        self.backend = _PostingBackend()
         self._initializer = _GMOwnedInitializer()
 
     def initialize(self, *, agents: Sequence[Agent], context: InitializationContext) -> None:

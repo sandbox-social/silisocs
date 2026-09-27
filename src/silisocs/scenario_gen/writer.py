@@ -152,14 +152,12 @@ def _write_agents_yaml(spec: ScenarioSpec, conf: Path) -> None:
 
 def _write_env_yaml(spec: ScenarioSpec, conf: Path) -> None:
     """Write the env.yaml backend and game-master component configuration."""
+    backend: dict[str, Any] = {"type": spec.backend.type, "class_path": None, "params": {}}
+    if spec.backend.enabled_actions is not None:
+        backend["enabled_actions"] = spec.backend.enabled_actions
     data = {
         "gm": {
-            "backend": {
-                "type": spec.backend.type,
-                "class_path": None,
-                "params": {},
-                "enabled_actions": spec.backend.enabled_actions,
-            },
+            "backend": backend,
             "class_path": "silisocs.environments.gm.game_master.ComponentGameMaster",
             "name": f"{spec.backend.type}_gm",
             "components": {
@@ -183,15 +181,7 @@ def _write_env_yaml(spec: ScenarioSpec, conf: Path) -> None:
                 "observe": {
                     "built_in": "timeline_every_turn",
                     "class_path": None,
-                    "params": {
-                        # Plural list: `timeline_every_turn`
-                        # (social_media.observe.TimelineMakeObservation) takes
-                        # `episode_observation_flows`, and component params are
-                        # strict — the singular spelling belongs to the
-                        # `episode_only` built-in and fails at build here.
-                        "episode_observation_flows": ["fixed_pre"],
-                        "timeline_mode": spec.backend.timeline_mode,
-                    },
+                    "params": {"timeline_mode": spec.backend.timeline_mode},
                 },
                 "resolve": {
                     "built_in": "tool_calling",
@@ -285,20 +275,14 @@ def _write_sim_yaml(spec: ScenarioSpec, conf: Path) -> None:
             "simulation": {
                 "built_in": "seed_posts",
                 "class_path": None,
-                # Seed-post provider types are agent | csv | json | fallback |
-                # none (initialization/simulation/seed_posts.py). "agent" is what
-                # every shipped scenario uses: the agent writes its own opener.
-                "params": {"type": "agent", "params": {}},
+                # The seed-post provider is a slot (built-ins agent | csv | json |
+                # fallback | none). "agent" is what every shipped scenario uses:
+                # the agent writes its own opener.
+                "params": {"provider": {"built_in": "agent"}},
             },
         },
         "engine": {
-            "step": {
-                "built_in": "base",
-                "params": {
-                    "flow_order": ["fixed_pre", "default"],
-                    "agent_to_flow": {},
-                },
-            },
+            "step": {"built_in": "base", "params": {}},
             "turn_policy": {
                 "built_in": "open_ended",
                 "params": {

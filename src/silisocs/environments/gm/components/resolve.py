@@ -1,8 +1,11 @@
-"""Native resolve components for social-media game masters."""
+"""Native resolve components: generic text, tool calls, and the shared resolve base.
+
+The social custom mode (``ACTION TYPE`` / ``TARGET ID`` / ``CONTENT``) lives
+beside its domain in ``gm/components/social_media/resolve.py``.
+"""
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import re
 from collections.abc import Mapping
@@ -12,13 +15,13 @@ from typing import Any, ClassVar
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from silisocs.agents.harness.bridge import EVENT_TURN_COMPLETED
-from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.gm.components.base import ResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
     HARNESS_TURN_KEY,
     RUNTIME_AGENT_PARAM,
     RUNTIME_OWNED_ACTION_PARAMS,
+    ActionFormat,
     ActionOutput,
     OutputType,
     ResolveReport,
@@ -27,7 +30,6 @@ from silisocs.runtime.types import (
 _LOGGER = logging.getLogger(__name__)
 
 PARSE_FAILURE_COUNTER = "action_parse_failures"
-INVALID_TARGET_COUNTER = "action_invalid_targets"
 ACTION_FLOW_FILTERED_COUNTER = "action_flow_filtered"
 HARNESS_TURNS_COUNTER = "harness_turns"
 
@@ -117,75 +119,11 @@ def _record_harness_turn(backend: Any, active_agent: str, payload: dict[str, Any
     )
 
 
-_ACTION_BLOCK_PATTERN = re.compile(
-    r"(?ims)^\s*(?P<label>ACTION TYPE|TARGET ID|CONTENT|REASONING)\s*:\s*"
-    r"(?P<value>.*?)(?=^\s*(?:ACTION TYPE|TARGET ID|CONTENT|REASONING)\s*:|\Z)"
-)
-_POST_TARGET_PLACEHOLDERS = {
-    "",
-    "n/a",
-    "na",
-    "none",
-    "null",
-    "[n/a]",
-    "[none]",
-    "[none - new post]",
-    "[n/a - new post]",
-}
-_TARGET_REQUIRED_ACTIONS = {
-    "reply",
-    "comment",
-    "like",
-    "upvote",
-    "downvote",
-    "repost",
-    "retweet",
-    "boost",
-}
 _RUNTIME_ARG_PATTERN = re.compile(
     r"(?im)^\s*(?:"
     + "|".join(re.escape(name) for name in sorted(RUNTIME_OWNED_ACTION_PARAMS))
     + r")\s*:"
 )
-
-
-def _normalize_target_id(action_type: str, target_id: str) -> str:
-    """Normalize a target id for an action, stripping placeholders and brackets."""
-    cleaned = target_id.strip()
-    if not cleaned:
-        return ""
-
-    normalized = re.sub(r"\s+", " ", cleaned.strip("[]").strip().lower())
-    if action_type.strip().lower() == "post" and (
-        normalized in _POST_TARGET_PLACEHOLDERS or normalized.startswith(("none", "n/a"))
-    ):
-        return ""
-
-    if action_type.strip().lower() in _TARGET_REQUIRED_ACTIONS:
-        digit_match = re.search(r"\d+", cleaned)
-        if digit_match:
-            return digit_match.group(0)
-
-    return cleaned
-
-
-def find_and_parse_action_data(data_string: str) -> dict[str, str] | None:
-    """Find and parse an ACTION TYPE/TARGET ID/CONTENT/REASONING block."""
-    parsed_sections: dict[str, str] = {}
-    for match in _ACTION_BLOCK_PATTERN.finditer(data_string):
-        label = match.group("label").strip().lower().replace(" ", "_")
-        parsed_sections[label] = match.group("value").strip()
-
-    action_type = parsed_sections.get("action_type", "").strip()
-    if not action_type:
-        return None
-
-    return {
-        "action_type": action_type,
-        "target_id": _normalize_target_id(action_type, parsed_sections.get("target_id", "")),
-        "content": parsed_sections.get("content", "").strip(),
-        "reasoning": parsed_sections.get("reasoning", "").strip(),
-    }
 
 
 @dataclass(eq=False)
@@ -212,6 +150,10 @@ class _BaseResolveComponent(ResolveComponent):
     # and refuse to build: a filter naming a nonexistent action can never match,
     # silently rejecting every action in that flow for the whole run.
     _literal_filter_tokens: ClassVar[bool] = False
+
+    # The grammar this resolver reads; the GM binds it into the action prompt so
+    # a non-LLM agent writes that shape. None: the resolver declares no format.
+    action_format: ClassVar[ActionFormat | None] = None
 
     def __post_init__(self) -> None:
         self._flow_tags: dict[str, str] = {
@@ -400,54 +342,10 @@ class _BaseResolveComponent(ResolveComponent):
 
 
 @dataclass(eq=False)
-class ParsedActionResolveComponent(_BaseResolveComponent):
-    """Resolve using ACTION TYPE/TARGET ID/CONTENT parser output."""
-
-    # Custom-mode verbs are world-defined; a filter may name one the backend
-    # catalog does not declare, so unknown names match literally (with a warning).
-    _literal_filter_tokens: ClassVar[bool] = True
-
-    def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
-        """Resolve raw action text into a backend operation result."""
-        action_text = action.text if isinstance(action, ActionOutput) else str(action)
-        action_data = find_and_parse_action_data(action_text)
-        if action_data is None:
-            _record_parse_failure(active_agent, action_text, "no ACTION TYPE block found")
-            return ""
-        action_type = action_data["action_type"].strip().lower()
-        if not self.action_allowed(active_agent, action_type):
-            return self._reject_filtered_action(active_agent, action_type)
-        target_id = action_data["target_id"]
-        if action_type in _TARGET_REQUIRED_ACTIONS and not target_id.isdigit():
-            SimMetricsCollector.get().increment_counter(INVALID_TARGET_COUNTER)
-            _LOGGER.warning(
-                "Agent '%s' action '%s' has invalid TARGET ID %r (numeric post id required).",
-                active_agent,
-                action_type,
-                target_id,
-            )
-            return (
-                f"Could not perform '{action_type}': TARGET ID {target_id!r} is not a "
-                "valid numeric post id. Use a post id from the timeline."
-            )
-        # Normalize a renamed/aliased token to the canonical method name so the
-        # backend's own parser (which knows only its built-in vocabulary) accepts
-        # config-defined action aliases.
-        canonical = self.backend.canonical_action_name(action_type)
-        if canonical and canonical != action_type:
-            action_data = {**action_data, "action_type": canonical}
-        # Custom-mode dispatch calls the backend's actions directly, so it takes the
-        # backend state lock itself (invoke_action_detailed does for every other path).
-        with getattr(self.backend, "state_lock", None) or contextlib.nullcontext():
-            result = self.backend.parse_and_resolve_action(active_agent, action_data)
-        # A failure/no-op branch returns a typed non-committed result; the agent
-        # observes its message text either way.
-        return result.message if isinstance(result, ActionResult) else result
-
-
-@dataclass(eq=False)
 class GenericActionResolveComponent(_BaseResolveComponent):
     """Resolve generic ACTION: name / param: value format."""
+
+    action_format: ClassVar[ActionFormat | None] = ActionFormat.GENERIC_ACTION
 
     def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
         """Resolve generic action text into a backend operation result."""
@@ -475,6 +373,8 @@ class GenericActionResolveComponent(_BaseResolveComponent):
 @dataclass(eq=False)
 class ToolCallingResolveComponent(_BaseResolveComponent):
     """Resolve typed tool-call invocations from an agent action output."""
+
+    action_format: ClassVar[ActionFormat | None] = ActionFormat.TOOL_CALLING
 
     def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
         """Handle typed tool calls from an agent."""
@@ -530,3 +430,17 @@ class ToolCallingResolveComponent(_BaseResolveComponent):
             committed=committed,
             attempted=len(plans),
         )
+
+
+# Moved to the social layer (the ACTION TYPE format is the social custom mode).
+_MOVED_TO_SOCIAL = frozenset({"ParsedActionResolveComponent", "find_and_parse_action_data"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_TO_SOCIAL:
+        raise AttributeError(
+            f"{__name__}.{name} moved to "
+            f"silisocs.environments.gm.components.social_media.resolve.{name}; "
+            "update the import or class_path (built_in: parsed_action is unchanged)."
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

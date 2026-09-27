@@ -88,8 +88,9 @@ def test_custom_mode_accepts_canonical_names_and_counts_real_errors() -> None:
         app.parse_and_resolve_action("Bob", {"action_type": "like", "target_id": "abc"})
     )
     app.like_toot = lambda *_a, **_k: (_ for _ in ()).throw(KeyError("bug"))  # type: ignore[method-assign]
-    with pytest.raises(KeyError):
-        app.parse_and_resolve_action("Bob", {"action_type": "like", "target_id": "1"})
+    result = app.parse_and_resolve_action("Bob", {"action_type": "like", "target_id": "1"})
+    assert isinstance(result, ActionResult)
+    assert result.committed is False
     assert metrics.counter("backend_action_errors") == 1
 
 

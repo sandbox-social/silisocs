@@ -153,7 +153,7 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
         string when ``class_path`` is also provided in kwargs.
     **kwargs:
         Common keys: ``action_logger``, ``app_description``, ``db_path``,
-        ``perform_operations``, ``class_path``, ``params``.
+        ``class_path``, ``params`` (the backend's strict constructor params).
 
     Returns
     -------
@@ -186,7 +186,6 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
     init_kwargs: dict[str, Any] = {
         "action_logger": action_logger,
         "db_path": db_path,
-        "perform_operations": kwargs.get("perform_operations", False),
     }
     # An unset description keeps the backend's own default rather than blanking it.
     if app_description:
@@ -226,7 +225,6 @@ def build_game_master_backend(backend_config: Mapping[str, Any], *, gm_name: str
     backend = create_backend_app(
         backend_type=backend_type,
         action_logger=action_logger,
-        perform_operations=bool(cfg.get("perform_operations", False)),
         app_description=str(cfg.get("app_description") or ""),
         db_path=os.path.join(output_dir, f"{backend_type}.db"),
         class_path=cfg.get("class_path"),

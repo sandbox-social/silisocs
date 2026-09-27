@@ -51,6 +51,9 @@ class SqliteSocialEngineBase:
     """SQLite-backed social engine: shared connection/queue + common operations."""
 
     default_db_path: ClassVar[str] = "social.db"
+    # Recommender types this engine's ``init_recsys`` accepts. Declared without a
+    # default: a subclass that forgets it fails loudly.
+    SUPPORTED_RECSYS_TYPES: ClassVar[frozenset[str]]
 
     def __init__(self, db_path: str | None = None, use_queue: bool = True, read_only: bool = False):
         """Open (and, unless ``read_only``, create) the platform database.
@@ -61,6 +64,9 @@ class SqliteSocialEngineBase:
         self.db_path = db_path or self.default_db_path
         self.read_only = read_only
         self._local = threading.local()
+        # Initialized recommenders: recsys type -> its state (model, caches).
+        # Empty until init_recsys; a checkpoint restore rebuilds the engine empty.
+        self._recsys_types: dict[str, dict[str, Any]] = {}
         # username -> id memo. Users are never renamed or deleted during a run,
         # so entries stay valid until the whole DB is replaced. Shipped apps
         # rebuild the entire platform object on checkpoint restore (fresh empty
@@ -387,6 +393,10 @@ class SqliteSocialEngineBase:
         future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         self._write_queue.put((work, future))
         return future.result()
+
+    def active_recsys_types(self) -> frozenset[str]:
+        """Return the recommender types initialized on this engine."""
+        return frozenset(self._recsys_types)
 
     def shutdown(self):
         """Clean shutdown of the writer thread and all read/direct connections."""

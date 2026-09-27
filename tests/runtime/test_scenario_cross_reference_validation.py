@@ -46,84 +46,8 @@ def _cfg(**overrides: object) -> DictConfig:
     return OmegaConf.create(base)
 
 
-def _set_targets(cfg: DictConfig, targets: list[str]) -> DictConfig:
-    OmegaConf.update(
-        cfg, "env.gm.components.initialize.params.graph.fully_connected_targets", targets
-    )
-    return cfg
-
-
-# ----------------------------------------------------------- follow-graph roles
-
-
-def test_unknown_fully_connected_target_role_raises() -> None:
-    """A target naming a persona CLASS instead of its sim role must fail."""
-    cfg = _set_targets(_cfg(), ["voter", "news"])  # `news` is the class; role is news_account
-    with pytest.raises(ValueError, match="unknown sim role 'news'"):
-        validate_cross_references(cfg)
-
-
-def test_known_fully_connected_target_roles_pass() -> None:
-    validate_cross_references(_set_targets(_cfg(), ["voter", "news_account"]))
-
-
-def test_fully_connected_targets_checked_inside_gm_orchestration() -> None:
-    """Per-GM orchestration blocks obey the same rule as the single env.gm block."""
-    cfg = _cfg()
-    OmegaConf.update(
-        cfg,
-        "env.gm_orchestration.gms",
-        [
-            {
-                "gm_name": "second",
-                "components": {
-                    "initialize": {"params": {"graph": {"fully_connected_targets": ["typo"]}}}
-                },
-            }
-        ],
-    )
-    with pytest.raises(ValueError, match="unknown sim role 'typo'"):
-        validate_cross_references(cfg)
-
-
-def test_role_check_is_skipped_under_a_custom_agents_builder() -> None:
-    """A custom builder owns its roles, so the static role check cannot judge them.
-
-    The composed config still carries the base persona classes, so the "roles are
-    not statically known" fail-open never triggers and a legitimate target the
-    custom builder does produce would be rejected.
-    """
-    cfg = _cfg()
-    OmegaConf.update(cfg, "agents.builder.class_path", "my_pkg.builders.MyBuilder", force_add=True)
-    validate_cross_references(_set_targets(cfg, ["role_only_my_builder_makes"]))
-
-
-def test_role_check_still_runs_for_the_default_persona_builder_spelled_out() -> None:
-    """Naming the built-in builder explicitly must not disable the check."""
-    cfg = _cfg()
-    OmegaConf.update(
-        cfg,
-        "agents.builder.class_path",
-        "silisocs.runtime.construction.agent_builders.persona_pipeline.PersonaPipelineAgentBuilder",
-        force_add=True,
-    )
-    with pytest.raises(ValueError, match="unknown sim role 'typo'"):
-        validate_cross_references(_set_targets(cfg, ["typo"]))
-
-
-def test_role_check_uses_class_name_when_sim_role_name_is_absent() -> None:
-    cfg = OmegaConf.create(
-        {
-            "agents": {
-                "persona_pipeline": {
-                    "classes": {"hobbyist": {"class_path": "silisocs.agents.native.NativeAgent"}}
-                }
-            }
-        }
-    )
-    validate_cross_references(_set_targets(cfg, ["hobbyist"]))
-    with pytest.raises(ValueError, match="unknown sim role 'hobbyst'"):
-        validate_cross_references(_set_targets(cfg, ["hobbyst"]))
+# The follow-graph role check (``fully_connected_targets``) moved to the social GM
+# initializer: tests/environments/test_social_initializer_hub_roles.py.
 
 
 # --------------------------------------------------------- fixed-action set refs

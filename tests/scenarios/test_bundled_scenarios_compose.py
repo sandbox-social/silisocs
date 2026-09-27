@@ -97,8 +97,8 @@ def test_bundled_scenario_passes_preflight_validation(
     `validate_cross_references` / `validate_data_files` read the composed config at
     `agents.persona_pipeline.classes`; when they read the wrong path they passed
     everything, so this is the net that keeps them honest about real scenarios
-    (a `fully_connected_targets` entry naming a persona CLASS rather than its
-    `sim_role_name` is exactly what it caught).
+    (it once caught a `fully_connected_targets` entry naming a persona CLASS
+    rather than its `sim_role_name`; the social GM initializer checks that now).
     """
     from silisocs.runtime.configuration.external import merge_external_group_overrides
     from silisocs.runtime.configuration.validation import validate_scenario_config

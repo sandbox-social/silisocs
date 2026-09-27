@@ -22,7 +22,14 @@ import yaml
 
 from silisocs.agents.base_agent import Agent
 from silisocs.runtime.language_models import LanguageModel, NoLanguageModel
-from silisocs.runtime.types import ActionOutput, OutputType, ToolCall
+from silisocs.runtime.language_models.tool_schemas import fill_required_args, find_tool_schema
+from silisocs.runtime.types import (
+    ACTION_FORMAT_KEY,
+    ActionFormat,
+    ActionOutput,
+    OutputType,
+    ToolCall,
+)
 
 
 def _parse_episode_number(observation: str) -> int | None:
@@ -44,19 +51,22 @@ def _parse_episode_number(observation: str) -> int | None:
 class FixedAgent(Agent):
     """Runtime agent implementing observe/act with deterministic action sequences.
 
-    Uses an episode-keyed dict action plan format:
-    fixed_action_plan:
-      1:  # Episode 1
-        - action_type: create_post
-          target_id: ""
-          content: "Post 1"
-        - action_type: create_post
-          target_id: ""
-          content: "Post 2"
-        - action_type: FINISHED
-      2:  # Episode 2
-        - action_type: like_post
-          target_id: "1"
+    Uses an episode-keyed dict action plan format (``action_type`` is the backend's
+    own action name, emitted verbatim; ``content``/``target_id`` fill the action's
+    text and id arguments, or ``tool_kwargs`` gives a tool call's arguments exactly)::
+
+        fixed_action_plan:
+          1:  # Episode 1
+            - action_type: <backend action>
+              content: "First message"
+            - action_type: FINISHED
+          2:  # Episode 2
+            - action_type: <backend action>
+              tool_kwargs: {<param>: <value>}
+
+    The output shape follows ``action_output_mode``; ``auto`` (default) writes the
+    format the acting GM stamped into ``ActionSpec.extra_args[ACTION_FORMAT_KEY]``
+    (tool calls for a tool-call spec; the ``parsed_action`` block when unstamped).
     """
 
     def __init__(
@@ -96,13 +106,10 @@ class FixedAgent(Agent):
         self._emit_finished_on_episode_end = bool(emit_finished_on_episode_end)
         self._finished_action_name = str(finished_action_name or "FINISHED").strip() or "FINISHED"
 
-        # Optional mapping for output-mode-specific action names.
+        # Optional mapping for output-mode-specific action names. Without one, plan
+        # verbs are emitted verbatim: the backend canonicalises its own verbs/aliases.
         aliases = action_aliases or {}
-        self._action_aliases: dict[str, dict[str, str]] = {
-            "parsed_action": {},
-            "generic_action": {},
-            "tool_calling": {},
-        }
+        self._action_aliases: dict[str, dict[str, str]] = {str(fmt): {} for fmt in ActionFormat}
         if isinstance(aliases, Mapping):
             for mode_key in self._action_aliases:
                 raw_mode_aliases = aliases.get(mode_key, {})
@@ -112,16 +119,6 @@ class FixedAgent(Agent):
                         for k, v in raw_mode_aliases.items()
                         if str(k).strip() and str(v).strip()
                     }
-
-        # Built-in parsed-mode aliases for compatibility with backend parsers.
-        self._parsed_fallback_aliases = {
-            "CREATE_TWEET": "POST",
-            "POST_TOOT": "POST",
-            "CREATE_REDDIT_POST": "POST",
-            "CREATE_COMMENT": "COMMENT",
-            "UPVOTE_POST": "UPVOTE",
-            "DOWNVOTE_POST": "DOWNVOTE",
-        }
 
         plan_file = str(fixed_action_plan_file or "").strip()
         plan = fixed_action_plan
@@ -193,6 +190,11 @@ class FixedAgent(Agent):
             normalized_actions = [dict(a) for a in actions if isinstance(a, Mapping)]
             if len(normalized_actions) != len(actions):
                 raise ValueError(f"fixed_action_plan[{ep!r}] contains non-dict action entries")
+            if any(not str(a.get("action_type") or "").strip() for a in normalized_actions):
+                raise ValueError(
+                    f"fixed_action_plan[{ep!r}] has an entry without an `action_type`; every "
+                    "entry must name the backend action to take."
+                )
 
             if normalized_actions:
                 actions_by_episode[episode_int] = normalized_actions
@@ -257,81 +259,73 @@ class FixedAgent(Agent):
         return self._finished_action_item("Finished action episode")
 
     def _effective_action_output_mode(self, action_spec: Any) -> str:
-        """Resolve the output mode, inferring from the action spec when set to auto."""
+        """The configured output mode, else the format the acting GM stamped on the spec."""
         mode = str(self._action_output_mode or "auto").strip().lower()
         if mode and mode != "auto":
             return mode
-
         if getattr(action_spec, "output_type", None) == OutputType.TOOL_CALLS:
-            return "tool_calling"
-        action_prompt = str(getattr(action_spec, "prompt", "") or "")
-        if "Respond with EXACTLY ONE action" in action_prompt or "ACTION:" in action_prompt:
-            return "generic_action"
-        return "parsed_action"
+            return ActionFormat.TOOL_CALLING
+        extra_args = getattr(action_spec, "extra_args", None) or {}
+        return str(extra_args.get(ACTION_FORMAT_KEY) or ActionFormat.PARSED_ACTION)
 
     def _mode_adjusted_action_name(self, action_name: str, mode: str) -> str:
-        """Map an action name to its mode-specific alias or fallback name."""
-        raw = str(action_name or "").strip()
-        if not raw:
-            raw = "POST"
-        key = raw.upper()
-
-        aliases = self._action_aliases.get(mode, {})
-        if key in aliases:
-            return aliases[key]
-
-        if mode == "parsed_action":
-            return self._parsed_fallback_aliases.get(key, key)
-
-        return raw
+        """Map an action name to its configured mode-specific alias, else keep it verbatim."""
+        raw = str(action_name).strip()
+        if raw.upper() == self._finished_action_name.upper():
+            return self._finished_action_name
+        return self._action_aliases.get(mode, {}).get(raw.upper(), raw)
 
     def _tool_call_arguments(
         self,
         action_name: str,
-        target_id: str,
-        content: str,
-        tool_kwargs: Mapping[str, Any] | None,
+        action_spec: Any,
+        item: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Build tool-call arguments: explicit ``tool_kwargs``, else content/target.
+        """Tool-call arguments: the plan's ``tool_kwargs``, else filled from the offered schema.
 
-        The finished action takes no arguments.
+        Without explicit ``tool_kwargs`` the named tool's required parameters are
+        filled from the plan's ``content`` (free-text parameters) and ``target_id``
+        (id/target parameters and other typed ones; see ``fill_required_args``). The finished action takes no arguments.
         """
         if action_name.upper() == self._finished_action_name.upper():
             return {}
-        payload: dict[str, Any] = {}
-        if isinstance(tool_kwargs, Mapping):
-            payload = {str(key): value for key, value in tool_kwargs.items() if str(key).strip()}
-        if not payload:
-            if content:
-                payload["status"] = content
-            if target_id:
-                payload["post_id"] = target_id
-        return payload
+        tool_kwargs = item.get("tool_kwargs")
+        if isinstance(tool_kwargs, Mapping) and tool_kwargs:
+            return {str(key): value for key, value in tool_kwargs.items() if str(key).strip()}
+        tools = (getattr(action_spec, "extra_args", None) or {}).get("tools") or []
+        schema = find_tool_schema(tools, action_name)
+        if schema is None:
+            return {}  # not offered: resolve reports the unknown tool
+        return fill_required_args(
+            schema,
+            text=str(item.get("content", "") or ""),
+            target=str(item.get("target_id", "") or ""),
+        )
 
     def _format_action(
-        self,
-        *,
-        mode: str,
-        action_name: str,
-        target_id: str,
-        content: str,
-        reasoning: str,
-        tool_kwargs: Mapping[str, Any] | None = None,
+        self, *, mode: str, action_name: str, action_spec: Any, item: Mapping[str, Any]
     ) -> ActionOutput:
-        """Format an action into the output payload for the given mode."""
-        if mode == "tool_calling":
-            normalized_name = str(action_name).strip()
-            payload = self._tool_call_arguments(normalized_name, target_id, content, tool_kwargs)
-            return ActionOutput.from_tool_calls([ToolCall(normalized_name, payload)])
+        """Format a plan item into the output payload for the given mode."""
+        target_id = str(item.get("target_id", "") or "")
+        content = str(item.get("content", "") or "")
+        reasoning = str(item.get("reasoning", "Fixed action agent response.") or "")
+        if mode == ActionFormat.TOOL_CALLING:
+            payload = self._tool_call_arguments(action_name, action_spec, item)
+            return ActionOutput.from_tool_calls([ToolCall(action_name, payload)])
 
-        if mode == "generic_action":
+        if mode == ActionFormat.GENERIC_ACTION:
+            # Every "<param>: <value>" line is an action argument, so no reasoning line:
+            # an action without a ``reasoning`` parameter would reject the call.
             lines = [f"ACTION: {action_name}"]
-            if target_id:
-                lines.append(f"target_id: {target_id}")
-            if content:
-                lines.append(f"content: {content}")
-            if reasoning:
-                lines.append(f"reasoning: {reasoning}")
+            tool_kwargs = item.get("tool_kwargs")
+            if isinstance(tool_kwargs, Mapping) and tool_kwargs:
+                lines.extend(f"{key}: {value}" for key, value in tool_kwargs.items())
+            else:
+                lines.extend(
+                    f"{key}: {value}"
+                    for key, value in (("target_id", target_id), ("content", content))
+                    if value
+                )
             return ActionOutput.from_text("\n".join(lines))
 
         return ActionOutput.from_text(
@@ -349,33 +343,15 @@ class FixedAgent(Agent):
             return ActionOutput.from_text(self.seed_post)
         item = self._next_action_item()
         mode = self._effective_action_output_mode(action_spec)
-
-        raw_action_type = str(item.get("action_type", "POST") or "POST").strip()
-        action_type_upper = raw_action_type.upper()
+        raw_action_type = str(item["action_type"]).strip()
         action_name = self._mode_adjusted_action_name(raw_action_type, mode)
-        if (
-            str(action_name).strip().upper() == self._finished_action_name.upper()
-            and mode == "tool_calling"
-        ):
-            action_name = self._finished_action_name
-
-        target_id = str(item.get("target_id", "") or "")
-        content = str(item.get("content", "") or "")
-        reasoning = str(item.get("reasoning", "Fixed action agent response.") or "")
-        tool_kwargs = item.get("tool_kwargs", {})
-
         action_output = self._format_action(
-            mode=mode,
-            action_name=action_name,
-            target_id=target_id,
-            content=content,
-            reasoning=reasoning,
-            tool_kwargs=tool_kwargs if isinstance(tool_kwargs, Mapping) else None,
+            mode=mode, action_name=action_name, action_spec=action_spec, item=item
         )
         self._last_log = {
             "episode": self._current_episode,
             "action": str(action_output),
-            "action_type": action_type_upper,
+            "action_type": raw_action_type.upper(),
             "output_mode": mode,
         }
         return action_output

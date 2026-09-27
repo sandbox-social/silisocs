@@ -1,4 +1,4 @@
-"""Seed-post providers and typed action mapping for simulation initialization."""
+"""Seed-post providers, and the backend post call seed posts and ``inject_post`` share."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ import functools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from silisocs.agents.base_agent import Agent
+from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime import concurrency
-from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType, ToolCall
+from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class, slot_parts
+from silisocs.runtime.types import ActionSpec, OutputType
 
 
 class SeedPostProvider(abc.ABC):
@@ -169,104 +171,63 @@ class DisabledSeedPostProvider(SeedPostProvider):
         return {agent.name: "" for agent in agents}
 
 
+class CsvSeedPostProvider(FileSeedPostProvider):
+    """Seed posts from a CSV file (``name``/``username`` + ``seed_post``/``previous_tweets``)."""
+
+    def __init__(self, file_path: str) -> None:
+        super().__init__(file_path, file_type="csv")
+
+
+class JsonSeedPostProvider(FileSeedPostProvider):
+    """Seed posts from a JSON object mapping agent names to text."""
+
+    def __init__(self, file_path: str) -> None:
+        super().__init__(file_path, file_type="json")
+
+
+_PROVIDER_BUILT_INS: dict[str, type[SeedPostProvider]] = {
+    "agent": AgentSeedPostProvider,
+    "csv": CsvSeedPostProvider,
+    "json": JsonSeedPostProvider,
+    "fallback": FallbackSeedPostProvider,
+    "none": DisabledSeedPostProvider,
+}
+
+_PROVIDER_PATH = "sim.initialization.simulation.params.provider"
+
+
 def build_seed_post_provider(slot_cfg: Mapping[str, Any] | None = None) -> SeedPostProvider:
-    """Build a seed-post provider from simulation initializer params."""
-    cfg = dict(slot_cfg or {})
-    provider_type = str(cfg.get("type") or "agent").strip().lower()
-    params = dict(cfg.get("params") or {})
-    if provider_type == "none":
-        return DisabledSeedPostProvider()
-    if provider_type == "agent":
-        return AgentSeedPostProvider(prompt=str(params.get("prompt") or ""))
-    if provider_type in {"csv", "json"}:
-        return FileSeedPostProvider(
-            str(params.get("file_path") or ""),
-            file_type=provider_type,
-        )
-    if provider_type == "fallback":
-        return FallbackSeedPostProvider(
-            file_path=str(params.get("file_path") or ""),
-            file_type=params.get("file_type"),
-            prompt=str(params.get("prompt") or ""),
-        )
-    raise ValueError(
-        f"Unknown seed-post provider type '{provider_type}'. "
-        "Available: agent, csv, fallback, json, none"
-    )
+    """Build a seed-post provider from its ``{built_in | class_path, params}`` slot.
 
-
-def build_seed_post_action(
-    *,
-    backend_type: str,
-    agent_name: str,
-    post_text: str,
-    context: InitializationContext | None = None,
-    mapping_overrides: Mapping[str, Any] | None = None,
-    default_subreddit: str | None = None,
-    backend: Any = None,
-) -> ActionOutput:
-    """Map seed text to a typed backend action payload.
-
-    ``context`` is accepted for API symmetry with the seed-post initializer but
-    is not consulted by the default mappings, so mid-run callers (the
-    ``inject_post`` intervention) may omit it. An unset ``default_subreddit``
-    means the target ``backend``'s own default (its ``default_subreddit``).
+    ``built_in`` defaults to ``agent``; a ``class_path`` must subclass
+    :class:`SeedPostProvider`. ``params`` are strict constructor arguments.
     """
-    text = str(post_text or "").strip()
-    if not text:
-        return ActionOutput.skip()
-    mapping = _seed_mapping(backend_type, context, mapping_overrides)
-    subreddit = default_subreddit or getattr(backend, "default_subreddit", None) or "general"
-    payload = {
-        str(key): str(value).format(
-            agent_name=agent_name,
-            post_text=text,
-            title=text[:100],
-            default_subreddit=str(subreddit),
+    cfg = dict(slot_cfg or {})
+    if "type" in cfg:
+        raise ConfigurationError(
+            f"{_PROVIDER_PATH}.type was removed: the seed-post provider is a standard "
+            f"slot, write {{built_in: {cfg['type']}, params: {{...}}}}."
         )
-        for key, value in dict(mapping.get("arguments", {}) or {}).items()
-    }
-    return ActionOutput.from_tool_calls([ToolCall(str(mapping["tool_name"]), payload)])
-
-
-def _seed_mapping(
-    backend_type: str,
-    context: InitializationContext | None,
-    overrides: Mapping[str, Any] | None,
-) -> Mapping[str, Any]:
-    normalized = str(backend_type or "").strip().lower()
-    defaults: dict[str, Mapping[str, Any]] = {
-        "twitter_like": {
-            "tool_name": "create_tweet",
-            "arguments": {"status": "{post_text}"},
-        },
-        "mastodon": {
-            "tool_name": "post_toot",
-            "arguments": {"status": "{post_text}"},
-        },
-        "reddit_like": {
-            "tool_name": "create_reddit_post",
-            "arguments": {
-                "subreddit": "{default_subreddit}",
-                "title": "{title}",
-                "content": "{post_text}",
-            },
-        },
-    }
-    del context
-    merged = dict(defaults)
-    for key, value in dict(overrides or {}).items():
-        if not isinstance(value, Mapping):
-            raise ValueError(f"Seed-post action mapping for {key!r} must be a mapping.")
-        merged[str(key)] = dict(value)
-    if normalized not in merged:
-        raise ValueError(
-            f"No seed-post action mapping configured for backend_type '{backend_type}'."
-        )
-    mapping = merged[normalized]
-    if not mapping.get("tool_name"):
-        raise ValueError(f"Seed-post action mapping for {backend_type!r} is missing tool_name.")
-    return mapping
+    built_in, class_path, params = slot_parts(cfg)
+    if class_path:
+        target = load_class(class_path, what="seed-post provider")
+        if not issubclass(target, SeedPostProvider):
+            raise TypeError(
+                f"Seed-post provider class_path '{class_path}' must subclass "
+                "silisocs.initialization.simulation.seed_posts.SeedPostProvider."
+            )
+    else:
+        built_in = built_in or "agent"
+        if built_in not in _PROVIDER_BUILT_INS:
+            raise ConfigurationError(
+                f"Unknown {_PROVIDER_PATH}.built_in '{built_in}'. "
+                f"Available: {', '.join(sorted(_PROVIDER_BUILT_INS))}"
+            )
+        target = _PROVIDER_BUILT_INS[built_in]
+    return cast(
+        SeedPostProvider,
+        instantiate_with_supported_kwargs(target, params, config_path=f"{_PROVIDER_PATH}.params"),
+    )
 
 
 def _seed_text_from_row(row: Mapping[str, str]) -> str:

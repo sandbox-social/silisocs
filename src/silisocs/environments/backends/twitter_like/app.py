@@ -10,44 +10,40 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
-from silisocs.environments.backends.base import (
-    ActionResult,
-    PlatformBackedSocialApp,
-    VisualizerSpec,
-    app_action,
-    is_action_rejection,
-    record_invalid_action_target,
-    record_unexpected_action_error,
-)
+from silisocs.environments.backends.base import ActionResult, VisualizerSpec, app_action
 from silisocs.environments.backends.event_semantics import social_event_semantics
-from silisocs.environments.backends.social.accounts import PlatformAccountsMixin
-from silisocs.environments.backends.social.identity import username_for
+from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
 )
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
-from silisocs.runtime.types import SYSTEM_ACTOR
 
 _LOGGER = logging.getLogger(__name__)
 
-# Custom-mode verbs whose TARGET ID must be a numeric post id.
-_TARGET_REQUIRED_ACTIONS = frozenset({"reply", "like", "repost", "retweet", "boost"})
-
-
-def _coerce_post_id(target_id: Any) -> int | None:
-    """Parse a custom-mode TARGET ID, or None when it is not a numeric id."""
-    try:
-        return int(str(target_id).strip())
-    except (TypeError, ValueError):
-        return None
+# Custom-mode verbs (ACTION TYPE: ...) and the action each performs.
+_REPOST = CustomVerb(
+    "repost_tweet", lambda _content, target: {"post_id": target}, needs_target=True
+)
+_CUSTOM_VERBS: Mapping[str, CustomVerb] = {
+    "post": CustomVerb("create_tweet", lambda content, _target: {"status": content}),
+    "reply": CustomVerb(
+        "reply_to_tweet",
+        lambda content, target: {"status": content, "post_id": target},
+        needs_target=True,
+    ),
+    "like": CustomVerb(
+        "like_tweet", lambda _content, target: {"post_id": target}, needs_target=True
+    ),
+    **dict.fromkeys(("repost", "retweet", "boost"), _REPOST),
+}
 
 
 @dataclasses.dataclass
-class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
+class TwitterLikeApp(PlatformBackedSocialApp):
     """Twitter-like social media app.
 
     A microblogging platform where users post tweets, reply, like, repost,
@@ -58,6 +54,10 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     # Authoritative checkpoint state: full SQLite snapshot + user mapping.
     provides_checkpoint_state = True
     supports_checkpoint_branching = True
+    # Setup and read rows this app logs (replay skips them).
+    non_replayable_labels = frozenset(
+        {"init_follow", "get_own_timeline", "get_trending", "do_nothing"}
+    )
     # Self-described analysis semantics (custom-mode labels the decorators can't
     # see); decorator-declared tags on new actions merge in on top.
     event_semantics = social_event_semantics(
@@ -82,7 +82,6 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     app_description: str = "TwitterLikeApp"
     db_path: str = "twitter_like.db"
     _platform: TwitterLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
-    _user_mapping: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -140,11 +139,13 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
             )
 
         follow_edges = sum(len(v) for v in following.values())
-        self._last_initialization_stats = {
-            "platform": "twitter_like",
-            "num_users": len(agent_names),
-            "num_follow_edges": follow_edges,
-        }
+        self._log_social_setup(
+            {
+                "platform": "twitter_like",
+                "num_users": len(agent_names),
+                "num_follow_edges": follow_edges,
+            }
+        )
         self._print(f"Initialized {len(agent_names)} users ({follow_edges} follow edges)")
 
     def get_timeline(self, user_name: str, limit: int = 10) -> list[dict]:
@@ -164,37 +165,6 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
         # a committed ``num_posts_retrieved: 0`` row for a read that never happened.
         feed = self._platform.get_feed("chronological_home", username, limit=limit)
         return feed.get("posts", [])
-
-    def init_recsys(
-        self,
-        recsys_type: str = "twitter",
-        user_context_recent_posts: int = 0,
-        include_like_trace: bool = False,
-        like_trace_window: int = 5,
-        like_trace_weight: float = 0.0,
-        include_like_trace_in_context: bool = True,
-    ) -> None:
-        """Initialize recommendation algorithm(s) on the underlying platform."""
-        self._platform.init_recsys(
-            recsys_type=recsys_type,
-            user_context_recent_posts=user_context_recent_posts,
-            include_like_trace=include_like_trace,
-            like_trace_window=like_trace_window,
-            like_trace_weight=like_trace_weight,
-            include_like_trace_in_context=include_like_trace_in_context,
-        )
-        self._log_action_event(
-            source_user=SYSTEM_ACTOR,
-            label="recsys_init",
-            data={
-                "recsys_type": str(recsys_type),
-                "user_context_recent_posts": int(user_context_recent_posts),
-                "include_like_trace": bool(include_like_trace),
-                "like_trace_window": int(like_trace_window),
-                "like_trace_weight": float(like_trace_weight),
-                "include_like_trace_in_context": bool(include_like_trace_in_context),
-            },
-        )
 
     def format_timeline_for_observation(self, timeline: list[dict]) -> str:
         """Format timeline posts as a clean text block for the LLM.
@@ -228,79 +198,13 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
             )
         return result
 
-    def action_aliases(self) -> list[set[str]]:
-        """Domain-verb <-> method-name synonyms (keep in sync with parse_and_resolve_action)."""
-        return [
-            {"post", "create_tweet"},
-            {"reply", "reply_to_tweet"},
-            {"like", "like_tweet"},
-            {"repost", "retweet", "boost", "repost_tweet"},
-        ]
-
-    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str | ActionResult:
-        """Dispatch a parsed action to the correct app_action method.
-
-        Args:
-            user_name: Display name of the acting agent.
-            action_data: Dict with ``action_type``, ``target_id``, ``content``, ``reasoning``.
-
-        Returns
-        -------
-            Result string describing the action outcome.
-        """
-        action_type = action_data.get("action_type", "").lower().strip()
-        target_id = action_data.get("target_id", "0")
-        content = action_data.get("content", "")
-
-        post_id = _coerce_post_id(target_id)
-        if action_type in _TARGET_REQUIRED_ACTIONS and post_id is None:
-            return record_invalid_action_target(action_type, target_id)
-        tweet_id = int(post_id or 0)
-
-        # Verb -> the call it performs (synonyms share one entry).
-        handlers: dict[str, Callable[[], str | ActionResult]] = {
-            **dict.fromkeys(
-                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
-            ),
-            **dict.fromkeys(
-                ("post", "create_tweet"), lambda: self.create_tweet(user_name, content)
-            ),
-            "reply": lambda: self.reply_to_tweet(user_name, content, tweet_id),
-            "like": lambda: self.like_tweet(user_name, tweet_id),
-            **dict.fromkeys(
-                ("repost", "retweet", "boost"), lambda: self.repost_tweet(user_name, tweet_id)
-            ),
-        }
-        handler = handlers.get(action_type)
-        if handler is None:
-            return f"Unknown action type: {action_type}"
-
-        try:
-            return handler()
-        except Exception as e:
-            if is_action_rejection(e):
-                # A legitimate rejection (unknown user, missing post): the agent
-                # sees the message, nothing is counted.
-                self._print(f"Error resolving action {action_type}: {e}", color="red")
-                return f"Error performing {action_type}: {e}"
-            # Anything else (a DB error, a refactor's AttributeError) is a real
-            # failure: count it at the boundary, then let the engine's turn
-            # isolation handle it instead of disguising it as an observation.
-            record_unexpected_action_error(action_type, e)
-            raise
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        """Return the custom-mode verbs: post, reply, like, repost (retweet/boost)."""
+        return _CUSTOM_VERBS
 
     # ------------------------------------------------------------------ #
-    # Helper methods
+    # Lifecycle and checkpoint state
     # ------------------------------------------------------------------ #
-
-    def _get_username(self, display_name: str) -> str:
-        """Look up the platform username for a display name."""
-        if display_name in self._user_mapping:
-            return self._user_mapping[display_name]
-        username = username_for(display_name)
-        if username in set(self._user_mapping.values()):
-            return username
-        raise ValueError(f"No username found for display name: {display_name}")
 
     def shutdown(self) -> None:
         """Clean shutdown of the platform engine (idempotent)."""
@@ -311,7 +215,6 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
         return {
             "db_snapshot_b64": snapshot_sqlite_database(self.db_path),
             "user_mapping": dict(self._user_mapping),
-            "last_initialization_stats": dict(getattr(self, "_last_initialization_stats", {})),
             "committed_events": self._committed_events_state(),
         }
 
@@ -329,9 +232,6 @@ class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
         if not isinstance(user_mapping, Mapping):
             raise TypeError("TwitterLikeApp checkpoint user_mapping must be a mapping.")
         self._user_mapping = {str(k): str(v) for k, v in user_mapping.items()}
-        stats = state.get("last_initialization_stats", {})
-        if isinstance(stats, Mapping):
-            self._last_initialization_stats = dict(stats)
         self._restore_committed_events(state.get("committed_events"))
 
     def _close_platform_for_restore(self) -> None:

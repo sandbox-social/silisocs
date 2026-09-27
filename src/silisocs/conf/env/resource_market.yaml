@@ -36,7 +36,6 @@ gm:
       - food
       - wood
       - ore
-      perform_operations: false
       app_description: 'You are operating in a resource market environment. Agents
         can inspect the
 

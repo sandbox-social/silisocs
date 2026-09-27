@@ -157,12 +157,13 @@ def test_resolve_event_files_flat_and_nested(tmp_path) -> None:
 
 
 def test_exposure_action_join(tmp_path) -> None:
+    tw = {"backend_type": "twitter_like"}
     (tmp_path / "exposure_events.jsonl").write_text(
         "\n".join(
             json.dumps(row)
             for row in [
-                {"agent": "alice", "posts": [{"id": 1}, {"id": 2}, {"id": 3}]},
-                {"agent": "alice", "posts": [{"id": 4}]},
+                {**tw, "agent": "alice", "posts": [{"id": 1}, {"id": 2}, {"id": 3}]},
+                {**tw, "agent": "alice", "posts": [{"id": 4}]},
             ]
         )
         + "\n"
@@ -173,10 +174,11 @@ def test_exposure_action_join(tmp_path) -> None:
             for row in [
                 # like: post_id is the liked post, logged as a STRING (backends
                 # str() their ids) — must still match the int exposure id.
-                {"source_user": "alice", "label": "like_tweet", "data": {"post_id": "2"}},
+                {**tw, "source_user": "alice", "label": "like", "data": {"post_id": "2"}},
                 # reply: the NEW reply gets a fresh post_id; the engaged post is
-                # reply_to_id (3), which must count as engagement.
+                # its declared parent (reply_to_id 3), which must count as engagement.
                 {
+                    **tw,
                     "source_user": "alice",
                     "label": "reply",
                     "data": {"post_id": "77", "reply_to_id": "3"},
@@ -185,11 +187,22 @@ def test_exposure_action_join(tmp_path) -> None:
         )
         + "\n"
     )
+    (tmp_path / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "artifacts": {
+                    "action_events": ["action_events.jsonl"],
+                    "exposure_events": ["exposure_events.jsonl"],
+                },
+            }
+        )
+    )
     summary = exposure_action_join(tmp_path)
     assert summary["alice"]["exposures"] == 2
     assert summary["alice"]["exposed_post_ids"] == ["1", "2", "3", "4"]
-    # 2 (liked, int/str match) and 3 (replied-to via reply_to_id); the reply's own
-    # new id 77 is not an exposed post so it does not count.
+    # 2 (liked, int/str match) and 3 (replied-to); the reply's own new id 77 is not
+    # an exposed post so it does not count.
     assert summary["alice"]["engaged_post_ids"] == ["2", "3"]
     assert summary["alice"]["engagement_rate"] == 0.5
 

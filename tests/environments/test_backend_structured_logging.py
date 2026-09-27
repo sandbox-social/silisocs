@@ -11,13 +11,9 @@ from typing import Any
 
 import pytest
 
-from silisocs.environments.backends.base import (
-    ActionResult,
-    BackendApp,
-    SocialBackendApp,
-    app_action,
-)
+from silisocs.environments.backends.base import ActionResult, BackendApp, app_action
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.resolve import GenericActionResolveComponent
 from silisocs.runtime.checkpointing.restore import _replay_event_fields
@@ -232,6 +228,7 @@ def test_finished_is_an_attributed_control_event() -> None:
 
 
 def test_checkpoint_replay_ignores_finished_control_events() -> None:
+    """The finish no-op is BackendApp's own label: every backend's replay skips it."""
     row = {
         "event_type": "action",
         "label": "finish_action_episode",
@@ -239,4 +236,6 @@ def test_checkpoint_replay_ignores_finished_control_events() -> None:
         "episode": 1,
         "data": {"message": "Finished action episode"},
     }
-    assert _replay_event_fields(row, checkpoint_step=2) is None
+    assert _replay_event_fields(row, checkpoint_step=2) is not None
+    assert "finish_action_episode" in ResourceMarketApp.replay_skipped_labels()
+    assert "finish_action_episode" in SocialBackendApp.replay_skipped_labels()

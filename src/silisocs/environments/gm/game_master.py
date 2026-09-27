@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from silisocs.environments.backends.base import SocialBackendApp
 from silisocs.environments.backends.factory import (
     backend_config_type,
     build_game_master_backend,
 )
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.environments.gm.components.base import (
     HOT_SWAPPABLE_ROLES,
@@ -37,15 +38,15 @@ from silisocs.environments.gm.components.factory import (
     build_resolve_components,
     build_update_component,
     build_update_components,
+    default_resolve_built_in,
 )
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
-from silisocs.runtime.types import ActionOutput, ActionSpec
+from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionOutput, ActionSpec
 
 _LOGGER = logging.getLogger(__name__)
 
 _SLOTS = ("initialize", "next_acting", "action_prompt", "observe", "resolve", "update")
-_ACTION_MODE_TO_RESOLVE = {"custom": "parsed_action", "generic": "generic_action"}
 
 
 def _class_id(obj: Any) -> str:
@@ -68,9 +69,7 @@ def _rebuild_next_acting(gm: ComponentGameMaster, slot: Mapping[str, Any]) -> Ne
 
 
 def _rebuild_update(gm: ComponentGameMaster, slot: Mapping[str, Any]) -> UpdateComponent:
-    component = build_update_component(slot, context=gm.context, backend_type=gm.backend_type)
-    _validate_update_component(component)
-    return component
+    return build_update_component(slot, context=gm.context)
 
 
 # How each HOT_SWAPPABLE_ROLES role is rebuilt: (rebuild-from-slot factory reusing
@@ -166,7 +165,9 @@ class ComponentGameMaster(BaseGameMaster):
             tool_calling_mode=tool_calling_mode,
             prompt_config=prompt_config,
         )
-        self.action_output_mode = _action_output_mode(components or {}, action_mode)
+        self.action_output_mode = _action_output_mode(
+            components or {}, action_mode, backend=self.backend
+        )
         self.enable_tool_calling = str(tool_calling_mode).strip().lower() in {"single", "multi"}
         self._context_agent_names = tuple(agent.name for agent in self.agents)
         self.context = GameMasterContext(
@@ -346,7 +347,17 @@ class ComponentGameMaster(BaseGameMaster):
             ActionPromptComponent,
             self._component_for_agent_role(agent_name=agent_name, role="action_prompt"),
         )
-        return component.action_prompt(agent_name)
+        spec = component.action_prompt(agent_name)
+        # Stamp the grammar this agent's resolve component reads, so a non-LLM agent
+        # writes that shape without reading the prompt. Every action-prompt component
+        # (custom ones too) gets it for free; one that stamped a format keeps it.
+        resolve = self._component_for_agent_role(agent_name=agent_name, role="resolve")
+        action_format = getattr(resolve, "action_format", None)
+        if action_format is None or ACTION_FORMAT_KEY in spec.extra_args:
+            return spec
+        return dataclasses.replace(
+            spec, extra_args={**spec.extra_args, ACTION_FORMAT_KEY: action_format}
+        )
 
     def make_observation(self, agent_name: str) -> str:
         component = cast(
@@ -420,9 +431,9 @@ class ComponentGameMaster(BaseGameMaster):
             state["component_classes"] = stateful_classes
         # Use the explicit capability signal, not dict-truthiness: a backend that
         # legitimately has empty state this step must still be marked authoritative,
-        # while a non-snapshotable backend (e.g. a live external server with
-        # perform_operations) must be left out so the restore path falls through to
-        # the configured restore strategy.
+        # while a non-snapshotable backend (e.g. a live external server) must be
+        # left out so the restore path falls through to the configured restore
+        # strategy.
         if getattr(self.backend, "provides_checkpoint_state", False):
             state["backend"] = {
                 "backend_type": self.backend_type,
@@ -550,11 +561,7 @@ class ComponentGameMaster(BaseGameMaster):
             context=self.context,
             action_prompt_template=self.action_prompt_template,
         )
-        update = build_update_component(
-            components.get("update"),
-            context=self.context,
-            backend_type=self.backend_type,
-        )
+        update = build_update_component(components.get("update"), context=self.context)
         registry = {
             "initialize": initialize,
             "next_acting": next_acting,
@@ -563,7 +570,6 @@ class ComponentGameMaster(BaseGameMaster):
             "resolve": resolve,
             "update": update,
         }
-        _validate_update_component(update)
         _validate_backend_compatibility(
             registry, backend=self.backend, backend_type=self.backend_type
         )
@@ -693,16 +699,8 @@ class MultiFlowGameMaster(ComponentGameMaster):
             ),
             "update": _single_and_instances(
                 "update",
-                build_update_component(
-                    components.get("update"),
-                    context=self.context,
-                    backend_type=self.backend_type,
-                ),
-                build_update_components(
-                    components.get("update"),
-                    context=self.context,
-                    backend_type=self.backend_type,
-                ),
+                build_update_component(components.get("update"), context=self.context),
+                build_update_components(components.get("update"), context=self.context),
             ),
         }
         flow_map = _build_flow_to_component_map(self.agent_flow_tags, built, components)
@@ -715,9 +713,6 @@ class MultiFlowGameMaster(ComponentGameMaster):
             for key, component in role_components.items()
             if key in routed
         }
-        for key, component in registry.items():
-            if key.split("__", 1)[0] == "update":
-                _validate_update_component(component)
         _validate_backend_compatibility(
             registry, backend=self.backend, backend_type=self.backend_type
         )
@@ -752,14 +747,15 @@ def _resolve_action_prompt_template(
     )
 
 
-def _action_output_mode(components: Mapping[str, Any], action_mode: str) -> str:
+def _action_output_mode(components: Mapping[str, Any], action_mode: str, *, backend: Any) -> str:
+    """Return the resolve built-in for a GM whose config names none (by mode and backend)."""
     resolve_slot = dict(dict(components or {}).get("resolve") or {})
     built_in = resolve_slot.get("built_in")
     if built_in:
         return str(built_in)
-    return _ACTION_MODE_TO_RESOLVE.get(
-        str(action_mode or "custom").strip().lower(), "parsed_action"
-    )
+    if str(action_mode or "custom").strip().lower() == "generic":
+        return "generic_action"
+    return default_resolve_built_in(backend)
 
 
 def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
@@ -767,17 +763,12 @@ def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
         raise ValueError(f"Native game masters require env.gm.components.{slot}.")
 
 
-def _validate_update_component(component: Any) -> None:
-    validator = getattr(component, "validate_recsys_types", None)
-    if callable(validator):
-        validator()
-
-
 # Generic stand-ins for each social component slot, named in the error below so a
 # non-social run is told what to pick rather than what it did wrong.
 _GENERIC_SLOT_ALTERNATIVES = {
     "initialize": "app_initialize",
     "observe": "app_observation",
+    "resolve": "generic_action or tool_calling",
     "update": "app_update (or none)",
 }
 

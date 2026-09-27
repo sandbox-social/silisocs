@@ -71,7 +71,7 @@ _ROOT_CATALOGS = {
     "silisocs.analysis.exploration.ExplorationScene": "analysis.scenes",
     "silisocs.analysis.panel.Panel": "analysis.panels",
     "silisocs.environments.backends.base.BackendApp": "backend.classes",
-    "silisocs.environments.backends.base.SocialBackendApp": "backend.classes",
+    "silisocs.environments.backends.social.app.SocialBackendApp": "backend.classes",
     "silisocs.environments.gm.base_game_master.BaseGameMaster": "game_master.classes",
     "silisocs.environments.gm.components.base.ActionPromptComponent": "component.action_prompt",
     "silisocs.environments.gm.components.base.InitializeComponent": "component.initialize",
@@ -272,11 +272,26 @@ def _method_parameters(node: ast.ClassDef, name: str) -> set[str]:
 
 
 def _is_abstract(node: ast.ClassDef) -> bool:
+    """Whether a class is not offered for selection: abstract, or declares itself unavailable.
+
+    A class that sets ``unavailable_reason`` (a reserved class path that raises at
+    construction) resolves but is left out of the catalogs.
+    """
     return any(
         _base_name(decorator) == "abstractmethod"
         for item in node.body
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
         for decorator in item.decorator_list
+    ) or any(
+        isinstance(target, ast.Name) and target.id == "unavailable_reason"
+        for item in node.body
+        for target in (
+            item.targets
+            if isinstance(item, ast.Assign)
+            else [item.target]
+            if isinstance(item, ast.AnnAssign)
+            else []
+        )
     )
 
 

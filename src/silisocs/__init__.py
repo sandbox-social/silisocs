@@ -41,10 +41,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ActionResult": ("silisocs.environments.backends.base", "ActionResult"),
     "BackendApp": ("silisocs.environments.backends.base", "BackendApp"),
     "PlatformBackedSocialApp": (
-        "silisocs.environments.backends.base",
+        "silisocs.environments.backends.social.app",
         "PlatformBackedSocialApp",
     ),
-    "SocialBackendApp": ("silisocs.environments.backends.base", "SocialBackendApp"),
+    "SocialBackendApp": ("silisocs.environments.backends.social.app", "SocialBackendApp"),
     "app_action": ("silisocs.environments.backends.base", "app_action"),
     # Engines
     "RuntimeEngine": ("silisocs.simulation_engines.base_engines", "RuntimeEngine"),

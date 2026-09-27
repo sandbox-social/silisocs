@@ -7,12 +7,13 @@ cannot create accounts refuses loudly instead of dropping the post.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
-from silisocs.environments.backends.base import SocialBackendApp
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
+from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.gm.components.resolve import ToolCallingResolveComponent
 from silisocs.simulation_engines.interventions import InterventionSchedule
@@ -114,9 +115,10 @@ class _PreProvisionedApp(SocialBackendApp):
             raise ValueError(f"No username found for display name: {display_name}")
         return "alice"
 
-    def ensure_account(self, display_name: str, bio: str = "") -> None:
-        del bio
-        self._get_username(display_name)
+    # ensure_account: the inherited SocialBackendApp default (known names only).
+
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        return {"post": CustomVerb("create_tweet", lambda content, _target: {"status": content})}
 
     def create_tweet(self, agent_name: str, status: str) -> str:
         self.posts.append((agent_name, status))
@@ -131,7 +133,9 @@ class _NoAccountsApp(_PreProvisionedApp):
 
 def test_a_backend_that_cannot_create_accounts_refuses_an_unknown_author() -> None:
     gm = _GM(_PreProvisionedApp(), "twitter_like")
-    with pytest.raises(ValueError, match="cannot post as 'Daily News'"):
+    with pytest.raises(
+        ValueError, match="cannot post as 'Daily News'.*PreProvisionedApp cannot create accounts"
+    ):
         _inject(gm, "Daily News", "Breaking", agents=["Alice"])
     assert gm.backend.posts == []
 
@@ -209,3 +213,54 @@ def test_seed_posts_use_the_reddit_backend_default_subreddit(tmp_path: Any) -> N
         assert post["data"]["subreddit"] == "news"
     finally:
         app.shutdown()
+
+
+def test_inject_post_args_override_the_backend_default_subreddit(tmp_path: Any) -> None:
+    app = _reddit_with_default(tmp_path)
+    app.setup_social_state(
+        agent_names=["Alice"],
+        following_graph={},
+        graph_config={"subreddits": [{"name": "news"}, {"name": "sports"}]},
+    )
+    try:
+        schedule = InterventionSchedule.parse(
+            {
+                "interventions": [
+                    {
+                        "at_step": 1,
+                        "actions": [
+                            {
+                                "kind": "inject_post",
+                                "author": "Alice",
+                                "text": "goal!",
+                                "args": {"subreddit": "sports"},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        schedule.apply_due(
+            step=1,
+            engine=_Engine(),
+            game_masters=[_GM(app, "reddit_like")],
+            agents=[_Agent("Alice")],
+        )
+        (post,) = app.iter_committed_events(labels=["post"])
+        assert post["data"]["subreddit"] == "sports"
+    finally:
+        app.shutdown()
+
+
+class _NoPostVerbApp(_PreProvisionedApp):
+    """A social backend that declares no ``post`` verb."""
+
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        return {}
+
+
+def test_a_social_backend_without_a_post_verb_refuses_naming_inject_action() -> None:
+    gm = _GM(_NoPostVerbApp(), "custom")
+    with pytest.raises(ValueError, match=r"inject_post: .*no 'post' custom verb.*inject_action"):
+        _inject(gm, "Alice", "hi", agents=["Alice"])
+    assert gm.backend.posts == []

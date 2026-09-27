@@ -9,22 +9,15 @@ exposes ``@app_action`` methods to the game master.
 import dataclasses
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from html import unescape
 from pathlib import Path
 from typing import Any
 
-from silisocs.environments.backends.base import (
-    COLOR_TYPE,
-    ActionResult,
-    SocialBackendApp,
-    app_action,
-    is_action_rejection,
-    record_invalid_action_target,
-    record_unexpected_action_error,
-)
+from silisocs.environments.backends.base import COLOR_TYPE, ActionResult, app_action
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.mastodon.errors import PartialDeletionError
+from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
 from silisocs.runtime.types import RUNTIME_AGENT_PARAM, ActionOutput, ToolCall
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,8 +29,20 @@ _MASTODON_EXTRA_INSTALL_HINT = (
     "`env.gm.backend.params.perform_operations=true`."
 )
 _DRY_RUN_NOTICE = "Skipping real Mastodon API call since perform_operations is set to False"
-# Custom-mode verbs whose TARGET ID must be a toot id.
-_TARGET_REQUIRED_ACTIONS = frozenset({"reply", "reply_to_toot", "like", "like_toot", "boost"})
+# Custom-mode verbs (ACTION TYPE: ...) and the action each performs.
+_BOOST = CustomVerb("boost_toot", lambda _content, target: {"toot_id": target}, needs_target=True)
+_CUSTOM_VERBS: Mapping[str, CustomVerb] = {
+    "post": CustomVerb("post_toot", lambda content, _target: {"status": content}),
+    "reply": CustomVerb(
+        "reply_to_toot",
+        lambda content, target: {"status": content, "in_reply_to_id": target},
+        needs_target=True,
+    ),
+    "like": CustomVerb(
+        "like_toot", lambda _content, target: {"toot_id": target}, needs_target=True
+    ),
+    **dict.fromkeys(("boost", "repost"), _BOOST),
+}
 
 
 def _load_mastodon_ops() -> Any:
@@ -390,11 +395,13 @@ class SocialNetworkApp(SocialBackendApp):
                     self._log_action_event(display_name, "init_follow", {"target_user": followee})
 
         follow_edges = sum(len(v) for v in following.values())
-        self._last_initialization_stats = {
-            "platform": "mastodon",
-            "num_users": len(agent_names),
-            "num_follow_edges": follow_edges,
-        }
+        self._log_social_setup(
+            {
+                "platform": "mastodon",
+                "num_users": len(agent_names),
+                "num_follow_edges": follow_edges,
+            }
+        )
         self._print(
             f"Initialized {len(agent_names)} users on Mastodon ({follow_edges} follow edges)",
         )
@@ -430,84 +437,13 @@ class SocialNetworkApp(SocialBackendApp):
         del timeline_mode, recsys_type, timeline_config
         return self.get_timeline(user_name, limit)
 
-    # Recommendation APIs are intentionally unsupported for Mastodon.
-    def init_recsys(self, recsys_type: str = "") -> None:
-        del recsys_type
-        raise NotImplementedError(
-            "Mastodon backend does not support recommendation algorithms. "
-            "Use timeline_mode='follower_chronological'."
-        )
-
-    def update_recommendations(
-        self,
-        active_user_ids: list[int] | None = None,
-        max_posts: int = 10,
-        active_agent_names: Sequence[str] | None = None,
-    ) -> None:
-        del active_user_ids, max_posts, active_agent_names
-        raise NotImplementedError("Mastodon backend does not support recommendation updates.")
-
-    def get_recommendations(
-        self,
-        username: str,
-        limit: int = 10,
-        recsys_type: str | None = None,
-    ) -> list[dict]:
-        del username, limit, recsys_type
-        raise NotImplementedError("Mastodon backend does not support recommendation retrieval.")
-
     def format_timeline_for_observation(self, timeline: list[dict]) -> str:
         """Format Mastodon timeline posts for LLM observation."""
         return self.print_and_return_timeline(timeline)
 
-    def action_aliases(self) -> list[set[str]]:
-        """Domain-verb <-> method-name synonyms (keep in sync with parse_and_resolve_action)."""
-        return [
-            {"post", "post_toot"},
-            {"reply", "reply_to_toot"},
-            {"like", "like_toot"},
-            {"boost", "repost", "boost_toot"},
-        ]
-
-    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str | ActionResult:
-        """Dispatch a parsed custom-mode action to the matching ``@app_action`` method."""
-        action_type = action_data.get("action_type", "").lower().strip()
-        target_id = str(action_data.get("target_id", "")).strip()
-        content = action_data.get("content", "")
-        if action_type in _TARGET_REQUIRED_ACTIONS and not target_id.isdigit():
-            return record_invalid_action_target(action_type, target_id)
-
-        # Verb -> the call it performs (synonyms share one entry).
-        handlers: dict[str, Callable[[], str | ActionResult]] = {
-            **dict.fromkeys(
-                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
-            ),
-            **dict.fromkeys(("post", "post_toot"), lambda: self.post_toot(user_name, content)),
-            **dict.fromkeys(
-                ("reply", "reply_to_toot"),
-                lambda: self.reply_to_toot(
-                    user_name, status=content, in_reply_to_id=int(target_id)
-                ),
-            ),
-            **dict.fromkeys(("like", "like_toot"), lambda: self.like_toot(user_name, target_id)),
-            **dict.fromkeys(
-                ("boost", "repost", "boost_toot"), lambda: self.boost_toot(user_name, target_id)
-            ),
-        }
-        handler = handlers.get(action_type)
-        if handler is None:
-            return f"Unknown action type: {action_type}"
-
-        try:
-            return handler()
-        except Exception as e:
-            if is_action_rejection(e):
-                # A legitimate rejection (unknown user, refused request): the agent
-                # sees the message, nothing is counted.
-                self._print(f"Error resolving action {action_type}: {e}", color="red")
-                return f"Error performing {action_type}: {e}"
-            record_unexpected_action_error(action_type, e)
-            raise
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        """Return the custom-mode verbs: post, reply, like, boost (repost)."""
+        return _CUSTOM_VERBS
 
     # ------------------------------------------------------------------ #
     # User mapping management
@@ -566,11 +502,6 @@ class SocialNetworkApp(SocialBackendApp):
                     f"{display_name!r} is ambiguous: several participants share that name."
                 )
         raise ValueError(f"No username found for display name: {display_name}")
-
-    def ensure_account(self, display_name: str, bio: str = "") -> None:
-        """Accept only names with a server account (``user_mapping``); none are created."""
-        del bio
-        self._get_username(display_name)
 
     def public_get_username(self, display_name: str) -> str:
         """Public interface to get the username."""

@@ -1,7 +1,15 @@
 """Extensible, artifact-backed analysis panels and views."""
 
 from silisocs.analysis.charts import bar_figure, line_figure, table
-from silisocs.analysis.inputs import Event, EventFrame, ProbeEvent, event_frame, probe_frame
+from silisocs.analysis.inputs import (
+    ContentIndex,
+    Event,
+    EventFrame,
+    ProbeEvent,
+    content_index,
+    event_frame,
+    probe_frame,
+)
 from silisocs.analysis.panel import (
     Control,
     Figure,
@@ -16,6 +24,7 @@ from silisocs.analysis.panel import (
 )
 
 __all__ = [
+    "ContentIndex",
     "Control",
     "Event",
     "EventFrame",
@@ -27,6 +36,7 @@ __all__ = [
     "ProbeEvent",
     "Table",
     "bar_figure",
+    "content_index",
     "event_frame",
     "get_panel",
     "line_figure",

@@ -29,7 +29,6 @@ gm:
         description: Repair the central workbench for future collaboration.
         required_effort: 3
         completion_message: The repaired workbench is ready for group projects.
-      perform_operations: false
       app_description: 'You are operating in a virtual space. Agents can look around
         their current
 

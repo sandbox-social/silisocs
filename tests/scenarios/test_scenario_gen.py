@@ -117,21 +117,38 @@ def test_scenario_writer_emits_component_owned_env_config(tmp_path) -> None:
 def test_writer_emits_only_real_component_params_and_provider_types(tmp_path) -> None:
     """The two blockers, pinned as unit assertions.
 
-    ``timeline_every_turn`` takes the PLURAL ``episode_observation_flows`` list;
-    ``seed_posts`` provider types are agent | csv | json | fallback | none.
+    ``timeline_every_turn`` never gets the singular ``episode_observation_flow``;
+    the ``seed_posts`` provider is a slot (built-ins agent | csv | json | fallback | none).
     """
     spec = ScenarioSpec.model_validate(_minimal_spec())
     write_scenario(spec, tmp_path / spec.name)
 
     env_cfg = yaml.safe_load((tmp_path / spec.name / "conf" / "env.yaml").read_text())
     observe_params = env_cfg["gm"]["components"]["observe"]["params"]
-    assert observe_params["episode_observation_flows"] == ["fixed_pre"]
     assert "episode_observation_flow" not in observe_params
+    # No generated class is in a `fixed_pre` flow, so none is scaffolded.
+    assert "episode_observation_flows" not in observe_params
 
     sim_cfg = yaml.safe_load((tmp_path / spec.name / "conf" / "sim.yaml").read_text())
     seed_posts = sim_cfg["initialization"]["simulation"]
     assert seed_posts["built_in"] == "seed_posts"
-    assert seed_posts["params"]["type"] == "agent"
+    assert seed_posts["params"]["provider"]["built_in"] == "agent"
+    assert "flow_order" not in sim_cfg["engine"]["step"]["params"]
+
+
+def test_backend_type_is_limited_to_supported_social_backends() -> None:
+    """The writer emits social GM components, so only the local social backends fit."""
+    with pytest.raises(ValueError, match="twitter_like"):
+        ScenarioSpec.model_validate({**_minimal_spec(), "backend": {"type": "resource_market"}})
+
+
+@pytest.mark.parametrize("backend_type", ["twitter_like", "reddit_like"])
+def test_writer_names_no_actions_unless_the_spec_does(tmp_path: Path, backend_type: str) -> None:
+    """No twitter action names are hard-coded: the default is the backend's full catalog."""
+    spec = ScenarioSpec.model_validate({**_minimal_spec(), "backend": {"type": backend_type}})
+    write_scenario(spec, tmp_path / spec.name)
+    env_cfg = yaml.safe_load((tmp_path / spec.name / "conf" / "env.yaml").read_text())
+    assert env_cfg["gm"]["backend"] == {"type": backend_type, "class_path": None, "params": {}}
 
 
 def test_writer_renders_declared_probes_into_eval_probes(tmp_path) -> None:
@@ -208,7 +225,8 @@ def test_generated_scenario_composes_and_passes_preflight_validation(
 
 
 @pytest.mark.subprocess
-def test_generated_scenario_builds_a_runtime(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend_type", ["twitter_like", "reddit_like"])
+def test_generated_scenario_builds_a_runtime(tmp_path: Path, backend_type: str) -> None:
     """Compose + preflight is still not enough: construction itself must accept it.
 
     The singular `episode_observation_flow` param composed and passed preflight —
@@ -217,7 +235,9 @@ def test_generated_scenario_builds_a_runtime(tmp_path: Path) -> None:
     """
     from silisocs.runtime.config_dry_run import run_dry_runs
 
-    spec = ScenarioSpec.model_validate({**_minimal_spec(), "probes": _PROBES})
+    spec = ScenarioSpec.model_validate(
+        {**_minimal_spec(), "probes": _PROBES, "backend": {"type": backend_type}}
+    )
     root = tmp_path / spec.name
     write_scenario(spec, root)
 

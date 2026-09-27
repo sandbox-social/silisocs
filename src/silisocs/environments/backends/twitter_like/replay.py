@@ -79,8 +79,13 @@ _REPLAY: dict[str, tuple[str, Args]] = {
 }
 
 
-def microblog_event_to_replay_action(label: str, data: Mapping[str, Any]) -> ActionOutput:
-    """Map one logged twitter_like action event to the action that replays it."""
+def microblog_event_to_replay_action(label: str, data: Mapping[str, Any]) -> ActionOutput | None:
+    """Map one logged twitter_like action event to the action that replays it.
+
+    Setup and read rows never reach it: the restore strategy skips the labels
+    the backend declares in ``non_replayable_labels``. Raises on any other label
+    this backend never logs.
+    """
     if label not in _REPLAY:
         raise ValueError(f"Unknown microblog action event label for checkpoint replay: {label}")
     action, args = _REPLAY[label]

@@ -13,12 +13,13 @@ from unittest.mock import MagicMock
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.environments.backends.base import BackendApp, SocialBackendApp, app_action
+from silisocs.environments.backends.base import BackendApp, app_action
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.resolve import (
     GenericActionResolveComponent,
-    ParsedActionResolveComponent,
     ToolCallingResolveComponent,
 )
+from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.prompts.action_prompts import build_complete_action_prompt_for_runner
 from silisocs.runtime.types import ActionOutput, ResolveReport, ToolCall
 

@@ -10,22 +10,13 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
-from silisocs.environments.backends.base import (
-    ActionResult,
-    PlatformBackedSocialApp,
-    VisualizerSpec,
-    app_action,
-    is_action_rejection,
-    record_invalid_action_target,
-    record_unexpected_action_error,
-)
+from silisocs.environments.backends.base import ActionResult, VisualizerSpec, app_action
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
-from silisocs.environments.backends.social.accounts import PlatformAccountsMixin
-from silisocs.environments.backends.social.identity import username_for
+from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
@@ -34,26 +25,31 @@ from silisocs.runtime.types import SYSTEM_ACTOR
 
 _LOGGER = logging.getLogger(__name__)
 
-# Custom-mode verbs whose TARGET ID must be a numeric post/comment id.
-_TARGET_REQUIRED_ACTIONS = frozenset(
-    {
-        "comment",
-        "create_comment",
-        "reply",
-        "upvote",
-        "downvote",
-        "upvote_comment",
-        "downvote_comment",
-    }
+
+def _vote_verb(action: str, target_type: str) -> CustomVerb:
+    """Build a custom-mode vote on the TARGET ID post or comment."""
+    return CustomVerb(
+        action,
+        lambda _content, target: {"target_id": target, "target_type": target_type},
+        needs_target=True,
+    )
+
+
+# Target-taking custom-mode verbs; ``post`` depends on the default subreddit, so
+# RedditLikeApp.custom_verbs adds it per instance.
+_COMMENT = CustomVerb(
+    "create_comment",
+    lambda content, target: {"post_id": target, "content": content},
+    needs_target=True,
 )
-
-
-def _coerce_target_id(target_id: Any) -> int | None:
-    """Parse a custom-mode TARGET ID, or None when it is not a numeric id."""
-    try:
-        return int(str(target_id).strip())
-    except (TypeError, ValueError):
-        return None
+_TARGETED_VERBS: Mapping[str, CustomVerb] = {
+    # A reply is a comment on the target post.
+    **dict.fromkeys(("comment", "reply"), _COMMENT),
+    "upvote": _vote_verb("upvote", "post"),
+    "downvote": _vote_verb("downvote", "post"),
+    "upvote_comment": _vote_verb("upvote", "comment"),
+    "downvote_comment": _vote_verb("downvote", "comment"),
+}
 
 
 def _subreddit_name(sub_cfg: Any) -> str:
@@ -83,7 +79,7 @@ def _subreddit_name(sub_cfg: Any) -> str:
 
 
 @dataclasses.dataclass
-class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
+class RedditLikeApp(PlatformBackedSocialApp):
     """Reddit-like social media app.
 
     A forum-style platform where users create posts in subreddits, comment
@@ -95,6 +91,17 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     # Authoritative checkpoint state: full SQLite snapshot + user mapping.
     provides_checkpoint_state = True
     supports_checkpoint_branching = True
+    # Setup and read rows this app logs (replay skips them).
+    non_replayable_labels = frozenset(
+        {
+            "init_create_subreddit",
+            "get_home_feed",
+            "get_subreddit_feed",
+            "get_post_comments",
+            "get_trending",
+            "do_nothing",
+        }
+    )
     # Self-described analysis semantics (custom-mode labels the decorators can't
     # see); decorator-declared tags on new actions merge in on top.
     event_semantics = social_event_semantics(
@@ -121,7 +128,6 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     app_description: str = "RedditLikeApp"
     db_path: str = "reddit_like.db"
     _platform: RedditLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
-    _user_mapping: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
     _default_subreddit: str = dataclasses.field(default="general", init=False)
 
     def __post_init__(self) -> None:
@@ -223,13 +229,15 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
                     self._platform.join_subreddit(username, sub_name)
                     sub_count += 1
 
-        self._last_initialization_stats = {
-            "platform": "reddit_like",
-            "num_users": len(agent_names),
-            "num_subreddits": len(subreddit_configs),
-            "num_subscriptions": sub_count,
-        }
         self._default_subreddit = _subreddit_name(default_subreddit)
+        self._log_social_setup(
+            {
+                "platform": "reddit_like",
+                "num_users": len(agent_names),
+                "num_subreddits": len(subreddit_configs),
+                "num_subscriptions": sub_count,
+            }
+        )
         self._print(
             f"Initialized {len(agent_names)} users, "
             f"{len(subreddit_configs)} subreddits, {sub_count} subscriptions",
@@ -252,36 +260,6 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
         # committed ``num_posts_retrieved: 0`` row for a read that never happened.
         feed = self._platform.get_feed("home", username=username, limit=limit)
         return feed.get("posts", [])
-
-    def init_recsys(
-        self,
-        recsys_type: str = "reddit",
-        user_context_recent_posts: int = 0,
-        include_like_trace: bool = False,
-        like_trace_window: int = 5,
-        like_trace_weight: float = 0.0,
-        include_like_trace_in_context: bool = True,
-    ) -> None:
-        """Initialize recommendation algorithm(s) on the underlying platform.
-
-        Accepts the full like-trace parameter set for interface compatibility
-        with :class:`SocialRecommendationUpdateComponent` (which always passes
-        them). The Reddit recsys engine does not implement like-trace
-        personalization, so those parameters are not forwarded to the platform.
-        """
-        del (
-            user_context_recent_posts,
-            include_like_trace,
-            like_trace_window,
-            like_trace_weight,
-            include_like_trace_in_context,
-        )
-        self._platform.init_recsys(recsys_type=recsys_type)
-        self._log_action_event(
-            source_user=SYSTEM_ACTOR,
-            label="recsys_init",
-            data={"recsys_type": str(recsys_type)},
-        )
 
     def format_timeline_for_observation(self, timeline: list[dict]) -> str:
         """Format timeline posts as a clean text block for the LLM.
@@ -307,90 +285,25 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
             )
         return result
 
-    def action_aliases(self) -> list[set[str]]:
-        """Domain-verb <-> method-name synonyms (keep in sync with parse_and_resolve_action)."""
-        return [
-            {"post", "create_reddit_post"},
-            {"comment", "create_comment", "reply"},
-        ]
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        """Return the custom-mode verbs: post, comment (reply), up/downvote (post or comment).
 
-    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str | ActionResult:
-        """Dispatch a parsed action to the correct app_action method.
-
-        Args:
-            user_name: Display name of the acting agent.
-            action_data: Dict with ``action_type``, ``target_id``, ``content``, ``reasoning``.
-
-        Returns
-        -------
-            Result string describing the action outcome.
+        A post goes to the scenario's default subreddit, its content serving as
+        title and body.
         """
-        action_type = action_data.get("action_type", "").lower().strip()
-        target_id = action_data.get("target_id", "0")
-        content = action_data.get("content", "")
-
-        numeric_target = _coerce_target_id(target_id)
-        if action_type in _TARGET_REQUIRED_ACTIONS and numeric_target is None:
-            return record_invalid_action_target(action_type, target_id)
-        numeric_target = int(numeric_target or 0)
-
-        # Verb -> the call it performs (synonyms share one entry).
-        handlers: dict[str, Callable[[], str | ActionResult]] = {
-            **dict.fromkeys(
-                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
-            ),
-            # Posts go to the scenario's default subreddit; content is title and body.
-            **dict.fromkeys(
-                ("post", "create_reddit_post"),
-                lambda: self.create_reddit_post(
-                    user_name, self._default_subreddit, content[:100], content
-                ),
-            ),
-            # A reply is a comment on the target post.
-            **dict.fromkeys(
-                ("comment", "create_comment", "reply"),
-                lambda: self.create_comment(user_name, numeric_target, content),
-            ),
-            "upvote": lambda: self.upvote(user_name, numeric_target, "post"),
-            "downvote": lambda: self.downvote(user_name, numeric_target, "post"),
-            "upvote_comment": lambda: self.upvote(user_name, numeric_target, "comment"),
-            "downvote_comment": lambda: self.downvote(user_name, numeric_target, "comment"),
-        }
-        handler = handlers.get(action_type)
-        if handler is None:
-            return f"Unknown action type: {action_type}"
-
-        try:
-            return handler()
-        except Exception as e:
-            if is_action_rejection(e):
-                # A legitimate rejection (unknown user, missing post/comment): the
-                # agent sees the message, nothing is counted.
-                self._print(f"Error resolving action {action_type}: {e}", color="red")
-                return f"Error performing {action_type}: {e}"
-            # Anything else (a DB error, a refactor's AttributeError) is a real
-            # failure: count it at the boundary, then let the engine's turn
-            # isolation handle it instead of disguising it as an observation.
-            record_unexpected_action_error(action_type, e)
-            raise
+        post = CustomVerb(
+            "create_reddit_post",
+            lambda content, _target: {
+                "subreddit": self._default_subreddit,
+                "title": content[:100],
+                "content": content,
+            },
+        )
+        return {"post": post, **_TARGETED_VERBS}
 
     # ------------------------------------------------------------------ #
-    # Helper methods
+    # Lifecycle and checkpoint state
     # ------------------------------------------------------------------ #
-
-    def _get_username(self, display_name: str) -> str:
-        """Look up the platform username for a display name."""
-        if display_name in self._user_mapping:
-            return self._user_mapping[display_name]
-        username = username_for(display_name)
-        if username in set(self._user_mapping.values()):
-            return username
-        raise ValueError(f"No username found for display name: {display_name}")
-
-    @property
-    def default_subreddit(self) -> str:
-        """Subreddit a post targets when none is named (graph_config.default_subreddit)."""
-        return self._default_subreddit
 
     def shutdown(self) -> None:
         """Clean shutdown of the platform engine."""
@@ -402,7 +315,6 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
             "db_snapshot_b64": snapshot_sqlite_database(self.db_path),
             "user_mapping": dict(self._user_mapping),
             "default_subreddit": self._default_subreddit,
-            "last_initialization_stats": dict(getattr(self, "_last_initialization_stats", {})),
             "committed_events": self._committed_events_state(),
         }
 
@@ -421,9 +333,6 @@ class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
             raise TypeError("RedditLikeApp checkpoint user_mapping must be a mapping.")
         self._user_mapping = {str(k): str(v) for k, v in user_mapping.items()}
         self._default_subreddit = str(state.get("default_subreddit") or "general")
-        stats = state.get("last_initialization_stats", {})
-        if isinstance(stats, Mapping):
-            self._last_initialization_stats = dict(stats)
         self._restore_committed_events(state.get("committed_events"))
 
     def _close_platform_for_restore(self) -> None:

@@ -355,20 +355,18 @@ def test_update_component_passes_active_agents_and_skips_empty_steps() -> None:
         def recsys_active_types(self) -> set[str]:
             return {"twitter"}
 
-        def update_recommendations(
-            self, active_user_ids=None, max_posts=10, active_agent_names=None
-        ) -> None:
+        def update_recommendations(self, max_posts=10, active_agent_names=None) -> None:
             calls.append({"active_agent_names": active_agent_names, "max_posts": max_posts})
 
     component = SocialRecommendationUpdateComponent(
-        backend=_Backend(), backend_type="twitter_like", default_recsys_type="twitter"
+        backend=_Backend(), default_recsys_type="twitter"
     )
     component.update(step=1, agents=[_Agent("Alice"), _Agent("Bob")])
     assert calls == [{"active_agent_names": ["Alice", "Bob"], "max_posts": 10}]
 
     # An all-inactive step must not trigger a (full!) recompute.
     component2 = SocialRecommendationUpdateComponent(
-        backend=_Backend(), backend_type="twitter_like", default_recsys_type="twitter"
+        backend=_Backend(), default_recsys_type="twitter"
     )
     calls.clear()
     component2.update(step=1, agents=[])
@@ -377,7 +375,6 @@ def test_update_component_passes_active_agents_and_skips_empty_steps() -> None:
     # lazy=False keeps the original full-population call.
     component3 = SocialRecommendationUpdateComponent(
         backend=_Backend(),
-        backend_type="twitter_like",
         default_recsys_type="twitter",
         lazy=False,
     )
@@ -400,14 +397,11 @@ def test_update_component_accumulates_active_agents_across_skipped_steps() -> No
         def recsys_active_types(self) -> set[str]:
             return {"twitter"}
 
-        def update_recommendations(
-            self, active_user_ids=None, max_posts=10, active_agent_names=None
-        ) -> None:
+        def update_recommendations(self, max_posts=10, active_agent_names=None) -> None:
             calls.append({"active_agent_names": active_agent_names})
 
     component = SocialRecommendationUpdateComponent(
         backend=_Backend(),
-        backend_type="twitter_like",
         default_recsys_type="twitter",
         update_every_n_steps=2,
     )
@@ -426,7 +420,6 @@ def test_update_component_accumulates_active_agents_across_skipped_steps() -> No
     component.update(step=5, agents=[_Agent("Dana")])  # skipped, pending
     restored = SocialRecommendationUpdateComponent(
         backend=_Backend(),
-        backend_type="twitter_like",
         default_recsys_type="twitter",
         update_every_n_steps=2,
     )
@@ -434,25 +427,6 @@ def test_update_component_accumulates_active_agents_across_skipped_steps() -> No
     calls.clear()
     restored.update(step=6, agents=[])  # due after restore
     assert calls == [{"active_agent_names": ["Dana"]}]
-
-
-def test_update_component_falls_back_for_backends_without_scoping() -> None:
-    calls: list[dict[str, Any]] = []
-
-    class _LegacyBackend:
-        action_logger = None
-
-        def recsys_active_types(self) -> set[str]:
-            return {"twitter"}
-
-        def update_recommendations(self, active_user_ids=None, max_posts=10) -> None:
-            calls.append({"active_user_ids": active_user_ids, "max_posts": max_posts})
-
-    component = SocialRecommendationUpdateComponent(
-        backend=_LegacyBackend(), backend_type="twitter_like", default_recsys_type="twitter"
-    )
-    component.update(step=1, agents=[_Agent("Alice")])
-    assert calls == [{"active_user_ids": None, "max_posts": 10}]
 
 
 # ------------------------------------------------------------ probe sampling

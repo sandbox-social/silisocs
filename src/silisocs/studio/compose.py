@@ -188,7 +188,7 @@ def _apply_backend_component_defaults(documents: dict[str, Any], touched: set[st
     # Both imports are per call, not module scope: reading the draft's backend
     # class is the one thing here that needs the backend layer, and only a
     # backend-type edit reaches it.
-    from silisocs.environments.backends.base import SocialBackendApp  # noqa: PLC0415
+    from silisocs.environments.backends.social.app import SocialBackendApp  # noqa: PLC0415
     from silisocs.studio.form_providers import configured_backend  # noqa: PLC0415
 
     names = list(documents)

@@ -6,9 +6,10 @@ import html
 from collections import Counter, defaultdict
 from typing import Any
 
-from silisocs.analysis.inputs import event_frame
+from silisocs.analysis.inputs import ContentIndex, Event, content_index, event_frame
 from silisocs.analysis.panel import Control, Figure, Html, Panel, register_panel
 from silisocs.design.tokens import action_color
+from silisocs.evaluations.content_refs import ContentRef
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 
 _EM_DASH = "—"
@@ -34,19 +35,22 @@ def _entry_html(author: str, episode: int, text: Any, css: str) -> str:
 
 
 def _render_thread(
-    item: dict[str, Any],
-    children: dict[str, list[dict[str, Any]]],
-    ancestors: frozenset[str] = frozenset(),
+    event: Event,
+    index: ContentIndex,
+    ancestors: frozenset[ContentRef] = frozenset(),
 ) -> str:
-    parts = [_entry_html(item["author"], item["episode"], item["text"], item["css"])]
+    css = "feed-reply" if ancestors else "feed-post"
+    parts = [_entry_html(event.actor, event.episode, event.field("content.text"), css)]
     # Ids come from logged event data: a reply naming itself or an ancestor as its
     # parent would otherwise recurse forever. Each id renders once per thread path.
-    path = ancestors | {item["id"]}
-    nested = [child for child in children.get(item["id"], []) if child["id"] not in path]
-    if nested:
-        parts.append('<div class="feed-replies">')
-        parts.extend(_render_thread(child, children, path) for child in nested)
-        parts.append("</div>")
+    ref = event.created_ref()
+    if ref is not None:
+        path = ancestors | {ref}
+        nested = [child for child in index.replies.get(ref, ()) if child.created_ref() not in path]
+        if nested:
+            parts.append('<div class="feed-replies">')
+            parts.extend(_render_thread(child, index, path) for child in nested)
+            parts.append("</div>")
     parts.append("</article>")
     return "".join(parts)
 
@@ -71,40 +75,20 @@ class ContentFeedPanel(Panel):
                 episode = None
         limit = max(1, min(int(params.get("limit", 20)), 100))
 
-        roots: list[dict[str, Any]] = []
-        children: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for event in event_frame(artifact):
-            if "content.root" in event.tags:
-                content_id = event.field("content.id")
-                record = {
-                    "id": str(content_id or f"root-{len(roots)}"),
-                    "author": event.actor,
-                    "episode": event.episode,
-                    "text": event.field("content.text"),
-                    "css": "feed-post",
-                }
-                roots.append(record)
-            elif "content.reply" in event.tags:
-                response_id = event.field("content.response_id")
-                parent_id = event.field("content.parent_id")
-                if parent_id is not None:
-                    children[str(parent_id)].append(
-                        {
-                            "id": str(response_id or f"reply-{sum(map(len, children.values()))}"),
-                            "author": event.actor,
-                            "episode": event.episode,
-                            "text": event.field("content.text"),
-                            "css": "feed-reply",
-                        }
-                    )
-
-        shown = [post for post in roots if episode is None or post["episode"] == episode][:limit]
+        frame = event_frame(artifact)
+        index = content_index(frame)
+        roots = [
+            event
+            for event in frame
+            if "content.root" in event.tags and (episode is None or event.episode == episode)
+        ]
+        shown = roots[:limit]
 
         parts = ['<div class="feed">']
         if not shown:
             parts.append('<p class="feed-empty">No compatible content events in this view.</p>')
         for post in shown:
-            parts.append(_render_thread(post, children))
+            parts.append(_render_thread(post, index))
         parts.append("</div>")
         return Html("".join(parts))
 

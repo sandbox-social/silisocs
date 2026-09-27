@@ -13,7 +13,7 @@ import json
 import math
 from typing import Any
 
-from silisocs.analysis.inputs import Event, event_frame
+from silisocs.analysis.inputs import ContentIndex, Event, content_index, event_frame
 from silisocs.analysis.panel import Control, Html, Panel, register_panel
 from silisocs.design.tokens import HIGHLIGHT, action_color
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
@@ -24,52 +24,6 @@ _PAD = 40.0  # keep every node inside ~[_PAD, _CANVAS - _PAD]
 
 def _str_or_none(value: Any) -> str | None:
     return None if value is None else str(value)
-
-
-# Content owners are stored in separate root/reply namespaces. Backends with one
-# shared ID space resolve across both; typed targets resolve only within the
-# namespace their target kind names, avoiding collisions between independent ID
-# spaces.
-_OwnerMap = dict[tuple[str, str, str], str]
-
-
-def _owner_any(owner: _OwnerMap, backend_type: str, key: Any) -> str | None:
-    """Look an id up in either content namespace (single-id-space backends)."""
-    if key is None:
-        return None
-    ident = str(key)
-    return owner.get((backend_type, "root", ident)) or owner.get((backend_type, "reply", ident))
-
-
-def _reaction_target(event: Event, owner: _OwnerMap) -> str | None:
-    """Resolve the author a reaction (like/upvote/...) is directed at.
-
-    When the backend names a typed target (``interaction.target_type`` +
-    ``interaction.target_id``, e.g. reddit's ``post``/``comment`` votes), resolve
-    against exactly that namespace. Otherwise the reaction addresses a shared ID
-    space through ``content.id``.
-    """
-    target_type = event.field("interaction.target_type")
-    if target_type is not None:
-        target_id = event.field("interaction.target_id")
-        if target_id is None:
-            return None
-        reply_kind = str(target_type) in event.labels_for("content.reply")
-        namespace = "reply" if reply_kind else "root"
-        return owner.get((event.backend_type, namespace, str(target_id)))
-    return _owner_any(owner, event.backend_type, event.field("content.id"))
-
-
-def _interaction_target(
-    event: Event,
-    owner: _OwnerMap,
-    *,
-    is_reaction: bool,
-) -> str | None:
-    """Resolve the author a reply or reaction is directed at."""
-    if is_reaction:
-        return _reaction_target(event, owner)
-    return _owner_any(owner, event.backend_type, event.field("content.parent_id"))
 
 
 def _coerce_episode(value: Any) -> int | None:
@@ -143,20 +97,6 @@ _Edge = tuple[str, str]
 _ColoredEdge = tuple[str, str, str]  # (source, target, color)
 
 
-def _record_owner(owner: _OwnerMap, event: Event, source: str | None) -> None:
-    """Remember who created the root post or reply an event committed."""
-    if source is None:
-        return
-    if "content.root" in event.tags:
-        created = event.field("content.id")
-        if created is not None:
-            owner[(event.backend_type, "root", str(created))] = source
-    elif "content.reply" in event.tags:
-        created = event.field("content.response_id")
-        if created is not None:
-            owner[(event.backend_type, "reply", str(created))] = source
-
-
 def _directed_edge(event: Event, source: str, episode: int | None) -> _ColoredEdge | None:
     """Edge for a directed interaction, which names its target actor outright.
 
@@ -172,15 +112,15 @@ def _directed_edge(event: Event, source: str, episode: int | None) -> _ColoredEd
 
 
 def _content_edge(
-    event: Event, source: str | None, owner: _OwnerMap, episode: int | None
+    event: Event, source: str | None, index: ContentIndex, episode: int | None
 ) -> _ColoredEdge | None:
     """Edge for a reply or reaction, pointing at the owner of the content it targets."""
-    is_reaction = "interaction.reaction" in event.tags
-    if source is None or not ("content.reply" in event.tags or is_reaction):
+    if source is None or not ({"content.reply", "interaction.reaction"} & set(event.tags)):
         return None
     if episode is not None and event.episode != episode:
         return None
-    target = _interaction_target(event, owner, is_reaction=is_reaction)
+    engaged = index.engaged(event)
+    target = index.owner.get(engaged) if engaged is not None else None
     if target is None:  # unresolved target -> skip (self-loops otherwise allowed)
         return None
     return (source, target, action_color(event.label))
@@ -191,17 +131,17 @@ def _collect_graph(
 ) -> tuple[set[str], list[_Edge], list[_ColoredEdge]]:
     """Read the run's events into actor nodes, follow edges, and interaction edges."""
     nodes: set[str] = set()
-    owner: _OwnerMap = {}
+    frame = event_frame(artifact)
+    index = content_index(frame)
     follow_edges: list[_Edge] = []
     interaction_edges: list[_ColoredEdge] = []
 
-    for event in event_frame(artifact):
+    for event in frame:
         if wanted_backend and event.backend_type != wanted_backend:
             continue
         source = _str_or_none(event.actor)
         if source is not None:
             nodes.add(source)
-        _record_owner(owner, event, source)
 
         if "network.follow" in event.tags:
             target = _str_or_none(event.field("network.target_actor"))
@@ -217,7 +157,7 @@ def _collect_graph(
                 interaction_edges.append(edge)
             continue
 
-        edge = _content_edge(event, source, owner, episode)
+        edge = _content_edge(event, source, index, episode)
         if edge is not None:
             interaction_edges.append(edge)
     return nodes, follow_edges, interaction_edges

@@ -706,10 +706,6 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         include_like_trace = bool(include_like_trace)
         include_like_trace_in_context = bool(include_like_trace_in_context)
 
-        # Initialize dict on first call
-        if not hasattr(self, "_recsys_types"):
-            self._recsys_types: dict[str, dict] = {}
-
         # Add this algorithm type to the set (cumulative, not overwriting)
         self._recsys_types[recsys_type] = {
             "type": recsys_type,
@@ -1077,7 +1073,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
         PROPAGATES: the scheduling component counts it as ``recsys_update_failures``
         rather than the caller logging a -1 sentinel into the action log.
         """
-        if not hasattr(self, "_recsys_types") or not self._recsys_types:
+        if not self._recsys_types:
             logger.warning(
                 "update_recommendations called with no live recsys types; recommendations "
                 "will not refresh. After a checkpoint restore the update component should "

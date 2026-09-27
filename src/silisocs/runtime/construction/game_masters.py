@@ -166,7 +166,6 @@ def _backend_config(
     return {
         "backend_type": backend_type,
         "output_dir": str(OmegaConf.select(cfg, "output_dir", default="") or ""),
-        "perform_operations": bool(backend_params.pop("perform_operations", False)),
         "app_description": str(backend_params.pop("app_description", "") or ""),
         "class_path": raw_backend.get("class_path"),
         "params": backend_params,

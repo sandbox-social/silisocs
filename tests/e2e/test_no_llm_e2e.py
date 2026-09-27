@@ -58,10 +58,7 @@ def test_scripted_model_runs_real_runner_engine_backend_path(tmp_path: Path) -> 
                     "simulation": {
                         "built_in": "seed_posts",
                         "class_path": None,
-                        "params": {
-                            "type": "agent",
-                            "params": {},
-                        },
+                        "params": {"provider": {"built_in": "agent"}},
                     },
                 },
             },

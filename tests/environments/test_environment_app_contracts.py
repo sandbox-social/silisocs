@@ -5,10 +5,11 @@ from typing import Any
 
 import pytest
 
-from silisocs.environments.backends.base import BackendApp, SocialBackendApp, app_action
+from silisocs.environments.backends.base import BackendApp, app_action
 from silisocs.environments.backends.factory import create_backend_app
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.app_update import AppUpdateComponent

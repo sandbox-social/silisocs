@@ -248,7 +248,8 @@ def test_reddit_setup_accepts_r_slash_prefixed_subreddit_names(tmp_path) -> None
             graph_config={"subreddits": [{"name": "r/politics", "roles": "all"}]},
         )
 
-        stats = app._last_initialization_stats
+        (setup,) = app.iter_committed_events(labels=["initialize"])
+        stats = setup["data"]
         assert stats["num_subreddits"] == 1
         assert stats["num_subscriptions"] == 2
         # Lookups normalize the prefix too, so an agent's "r/politics" resolves.

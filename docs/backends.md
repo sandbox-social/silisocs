@@ -251,8 +251,7 @@ gm:
   backend:
     type: twitter_like
     class_path: null
-    params:
-      perform_operations: false
+    params: {}
 ```
 
 Features:
@@ -279,8 +278,7 @@ gm:
   backend:
     type: reddit_like
     class_path: null
-    params:
-      perform_operations: false
+    params: {}
 ```
 
 Features:
@@ -323,7 +321,9 @@ EMAIL_PREFIX=user_email_prefix
 USER001_PASSWORD=password_for_user_001
 ```
 
-For public-package and CI usage, `perform_operations: false` constructs the
+`perform_operations` is a Mastodon-only backend param (setting it on any other
+backend fails at build, like every unknown param). For public-package and CI
+usage, `perform_operations: false` constructs the
 Mastodon backend in dry-run mode. This is the packaged default. Dry-run mode is
 non-interactive, does not import the optional Mastodon client dependencies, does
 not clear or mutate a Mastodon server, and returns empty/mock timeline data while
@@ -351,7 +351,10 @@ at it with the environment variables above.
 ## Backend Architecture
 
 All backends implement a common interface defined in
-`silisocs.environments.backends.base`:
+`silisocs.environments.backends.base` (`BackendApp`); the social tier
+(`SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb`) lives in
+`silisocs.environments.backends.social.app`. The old
+`from silisocs.environments.backends.base import SocialBackendApp` path still works:
 
 ```mermaid
 graph TD
@@ -398,22 +401,86 @@ and `tool_calling` resolve components.
 
 Subclass `SocialBackendApp` only when your backend needs to satisfy the
 timeline, feed, parsed-social-action, or recommendation hooks used by the
-social-media-oriented GM components. It is a pure interface: its capability
-methods raise (or return an empty default — `recsys_active_types()` returns an
-empty `set()`) until you implement them, so your backend owns its timeline and
-recommendation implementations outright (the mastodon backend implements them
-against a live server). If your backend instead wraps a local
-platform engine, subclass `PlatformBackedSocialApp` — assign the engine to
-`self._platform` and implement `_get_username` — to inherit working
-`get_timeline_mode` and `update_recommendations`, including their
-`timeline_retrieval` / `recsys_update` action-log rows.
+social-media-oriented GM components. Its timeline methods raise until you
+implement them, so your backend owns its timeline outright (the mastodon backend
+implements it against a live server). Everything else is declared, not written:
 
-An `inject_post` intervention may post as a name no agent has (a news outlet). It
-asks the backend for that account through an optional
-`ensure_account(display_name, bio="")` method, which creates the account or
-raises `ValueError`. A backend without the method refuses such posts. The SQLite
-backends get it from `social/accounts.py::PlatformAccountsMixin`, and Mastodon
-accepts only names in its `user_mapping`.
+- **Custom mode** (`ACTION TYPE` / `TARGET ID` / `CONTENT`, the `parsed_action`
+  resolve): return your verbs from `custom_verbs()` — see
+  [Custom-mode verbs](#custom-mode-verbs). The inherited
+  `parse_and_resolve_action`, `action_aliases()`, `verb_needs_target()` and
+  `post_action()` are derived from them.
+- **Recommenders**: `supported_recsys_types()` (default: none) names what
+  `init_recsys(recsys_type, **options)` accepts; the recommendation-update
+  component validates a configured type against it at build, so no name table
+  anywhere lists your recommenders. `update_recommendations(max_posts,
+  active_agent_names)` refreshes them.
+- **Accounts**: `ensure_account(display_name, bio="")` gives a non-agent author (an
+  `inject_post` from a news outlet) an account. The default accepts only names
+  `_get_username` already knows and otherwise raises `ValueError("<Backend> cannot
+  create accounts ...")` — right for a live server (Mastodon inherits it).
+
+If your backend instead wraps a local platform engine, subclass
+`PlatformBackedSocialApp` — assign the engine to `self._platform` in your
+constructor (after `super().__init__()`) — to inherit platform accounts
+(`_get_username`, `ensure_account`, `_create_accounts`, with the display-name ->
+username mapping in `self._user_mapping`), `get_timeline_mode`, the recommender
+plumbing (`supported_recsys_types()` from the engine's `SUPPORTED_RECSYS_TYPES`,
+`init_recsys` forwarding options the engine's `init_recsys` validates — an option
+it does not take raises — and `recsys_active_types()` from the engine's
+`active_recsys_types()`), and `update_recommendations`, including their
+`timeline_retrieval` / `recsys_init` / `recsys_update` action-log rows. Call
+`self._log_social_setup(summary)` at the end of `setup_social_state` to record the
+one `initialize` row.
+
+#### Custom-mode verbs
+
+A verb is a `CustomVerb(action, arguments, needs_target=False)`: the
+`@app_action` it performs and a function `(content, target) -> kwargs` that fills
+the call. Synonyms map to the same verb; a verb is also reachable by its action's
+own name and any configured alias of it.
+
+```python
+from silisocs.environments.backends.base import app_action
+from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
+
+_LIKE = CustomVerb("like_item", lambda _content, target: {"item_id": target}, needs_target=True)
+
+
+class Board(SocialBackendApp):
+    def name(self) -> str:
+        return "board"
+
+    def description(self) -> str:
+        return "A message board."
+
+    def custom_verbs(self):
+        return {
+            "post": CustomVerb("write", lambda content, _target: {"text": content}),
+            **dict.fromkeys(("like", "upvote"), _LIKE),
+        }
+
+    @app_action
+    def write(self, agent_name: str, text: str) -> str:
+        """Write a post."""
+        return f"{agent_name} wrote: {text}"
+
+    @app_action
+    def like_item(self, agent_name: str, item_id: int) -> str:
+        """Like a post."""
+        return f"{agent_name} liked post {item_id}"
+```
+
+The inherited dispatcher handles the finish tokens (`FINISHED`), rejects a
+`needs_target` verb whose TARGET ID is not numeric (counted as
+`action_invalid_targets`), injects the actor, and calls the action through
+`invoke_action_detailed` — so action filters, the state lock, argument coercion
+(`"7"` -> `7` for an `int` parameter), rejections, `backend_action_errors`
+counting, and the committed-event log behave exactly as for a tool call. The
+`post` verb also backs `post_action(author, text, **arguments)`, the call seed
+posts and `inject_post` publish text with; override `post_action` when a post
+needs more than the verb provides. A backend declaring no verbs has no custom
+mode.
 
 #### Minimal viable custom backend
 
@@ -440,13 +507,13 @@ where the mistake is, rather than showing up as missing output later).
    logged with a traceback and counted in `backend_action_errors`. Add
    `data={...}` when the logged payload needs derived or renamed values. Optional
    parameters you omit get your method's own default. The framework runs every
-   action, every framework observation (`app_observation`, the social timeline
-   observe), and custom-mode dispatch under the backend's state lock, so you
-   never need a lock of your own. Branch routers read backends without that lock,
+   action (tool calls, generic text, and declared custom-mode verbs alike) and
+   every framework observation (`app_observation`, the social timeline observe)
+   under the backend's state lock, so you never need a lock of your own. Branch routers read backends without that lock,
    so a router must only read, never mutate, backend state.
 5. **Accept the runtime's constructor kwargs, or `**kwargs`.** The factory passes
-   `action_logger`, `app_description`, `db_path`, and `perform_operations` to
-   constructors that name them (a dataclass field is the shipped pattern). You do
+   `action_logger`, `app_description`, and `db_path` to constructors that name
+   them (a dataclass field is the shipped pattern). You do
    not have to accept any of them — `action_logger` is wired after construction
    either way — but a constructor that *does* name `action_logger` receives it in
    time for `__post_init__`.
@@ -469,16 +536,18 @@ it (viewer discovery reads it from there).
 
 #### GM components for a non-social backend
 
-Three built-in components call `SocialBackendApp`-only methods, so a generic
-backend must pick the generic ones. Omitting the `observe` slot is safe — the
-default follows the backend (`app_observation` for a generic one,
-`timeline_every_turn` for a social one) — but naming a social component
-explicitly raises a `TypeError` at GM build:
+Four built-in components call `SocialBackendApp`-only methods, so a generic
+backend must pick the generic ones. Omitting the `observe` or `resolve` slot is
+safe — the default follows the backend (`app_observation` / `generic_action` for
+a generic one, `timeline_every_turn` / `parsed_action` for a social one; under
+`sim.action_mode: generic` the resolve default is `generic_action` everywhere) —
+but naming a social component explicitly raises a `TypeError` at GM build:
 
 | Slot | Social built-in | Generic built-in |
 |---|---|---|
 | `initialize` | `social_media` | `app_initialize` (or `none`) |
 | `observe` | `timeline_every_turn` | `app_observation` (or `episode_only`) |
+| `resolve` | `parsed_action` | `generic_action` or `tool_calling` |
 | `update` | `social_recommendation` | `app_update` (or `none`) |
 
 A custom component that needs a social backend declares
@@ -597,6 +666,13 @@ A backend supports checkpoint restore in either (or both) of two ways.
     register_replay_mapper("your_backend", my_event_to_action)
     ```
 
+    The strategy pre-filters the rows: a label the backend class declares in
+    `non_replayable_labels` (a `ClassVar[frozenset[str]]`; declare only your
+    own — the base `BackendApp` adds `finish_action_episode`, the social bases add
+    their setup, timeline and recommender rows) never reaches the mapper, so a
+    mapper may raise on any label it does not know. Declare your backend's read
+    and setup labels there rather than skipping them in the mapper.
+
     Import the module that calls this before a resume runs. The shipped registry
     maps `twitter_like` to a stateless microblog mapper (a worked example of this
     shape: `environments/backends/twitter_like/replay.py`); `reddit_like` has no
@@ -646,9 +722,12 @@ for event in backend.iter_committed_events(labels=["like"], since_episode=3):
 Filters are conjunctive: `labels`, `agent` (`source_user`), `since_episode`
 (inclusive) / `before_episode` (exclusive) episode bounds (an unstamped
 `episode is None` event is excluded whenever a bound is set), and
-`text_contains_any` (case-insensitive substring match against the authored-text
-keys in `data` — `post_text`/`content`/`title`/`status`/`text`/`new_bio` — so it
-works across backends, e.g. Reddit's `content`/`title`). Yielded records are copies:
+`text_contains_any` (case-insensitive substring match against the authored text:
+the payload paths of every `*.text` semantic field the backend class declares —
+`content.text` (posts) and `profile.text` (bio updates) for the social backends,
+`communication.text` for messaging — so
+it works across backends, e.g. Reddit's `content`/`title`; a backend declaring no
+text field never matches). Yielded records are copies:
 mutating a result (including its `data`) never touches the mirror. The mirror
 reflects the log exactly, so system/bookkeeping labels (`init_*`, recsys) appear
 too — pass `labels` to scope to agent actions — and it is per-backend (per game
@@ -751,11 +830,12 @@ To implement a new generic environment:
 
     Use `SocialBackendApp` instead if your backend needs the timeline, feed,
     parsed-social-action, or recommendation capability methods used by the
-    social-media-oriented GM components — it is a pure capability interface, so
-    you implement each method yourself. If those methods would wrap a local
-    platform engine, subclass `PlatformBackedSocialApp` (a `SocialBackendApp`
-    subclass) instead and inherit the shared `get_timeline_mode` /
-    `update_recommendations` / `recsys_active_types` plumbing.
+    social-media-oriented GM components — you implement the timeline methods and
+    declare the rest (`custom_verbs()`, `supported_recsys_types()`; see
+    [Custom Backend Contract](#custom-backend-contract)). If those methods would
+    wrap a local platform engine, subclass `PlatformBackedSocialApp` (a
+    `SocialBackendApp` subclass) instead and inherit accounts, `get_timeline_mode`,
+    and the recommender plumbing.
 
 3. **Configure the class path and params**:
 

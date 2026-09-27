@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent
@@ -142,14 +142,19 @@ class OpenClawAgent(HarnessAgent):
 
     ``silisocs.agents.harness.openclaw.OpenClawAgent`` resolves, but constructing it
     raises: without the live gateway/transport every turn would fail, so a run is
-    refused at build rather than at its first turn.
+    refused at build rather than at its first turn. ``unavailable_reason`` also keeps
+    it out of Studio's class catalogs.
     """
+
+    unavailable_reason: ClassVar[str] = (
+        "the OpenClaw gateway process, its WebSocket client, and an MCP transport "
+        "reachable from it are not implemented (only the transport-free turn logic in "
+        "OpenClawAdapter is)"
+    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         del args, kwargs
         raise NotImplementedError(
-            "OpenClawAgent cannot run yet: the OpenClaw gateway process, its WebSocket "
-            "client, and an MCP transport reachable from it are not implemented (only the "
-            "transport-free turn logic in OpenClawAdapter is). Use HermesAgent or "
+            f"OpenClawAgent cannot run yet: {self.unavailable_reason}. Use HermesAgent or "
             "FakeHarnessAgent; see docs/harness_agents.md."
         )
