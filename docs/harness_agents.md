@@ -56,7 +56,9 @@ Consequences:
   count excludes the rest. Calls the Bridge refuses — an action not in the offered
   tools, arguments that do not match its schema, a reserved actor argument, a
   flow-filtered action — also count toward the `harness_tool_failures` run-health
-  counter. A well-formed call the backend declines (an idempotent re-like, a missing
+  counter, as do a handler-dispatched call whose arguments are not a JSON object and
+  one made with no turn in flight (no bound surface; counted only, since there is no
+  turn log to write it to). A well-formed call the backend declines (an idempotent re-like, a missing
   post) is recorded as `not-committed` in `harness_events.jsonl` but is not a failure,
   exactly as for native turns; an unexpected backend exception counts once, as
   `backend_action_errors`.
@@ -104,9 +106,12 @@ How it works without any GM config:
 | `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes-agent` install (see below). |
 | `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | **Not runnable yet** — construction raises (see below). |
 
-The persona-pipeline fields (`context`, `world_context`, `bio`, `goal`, `style`,
-`instructions`, memories) are folded into the harness's persona — the same declarative
-data native agents use.
+The persona-pipeline fields (`context`, `persona_context`, `world_context`, `bio`,
+`goal`, `style`, `instructions`, memories) plus an explicit `persona` are folded into one
+persona by `HarnessAgent` itself — the same declarative data native agents use. Every
+harness class inherits those params (and `probe_mode` / `observation_history`), and they
+stay strict: a mistyped key in a harness class's `params` fails at build, exactly as for
+a native agent.
 
 ### Mixed native + harness populations
 
@@ -133,7 +138,10 @@ Harness agents answer evaluation probes two ways, selected by `params.probe_mode
   another harness call. Hermes answers from a copy of its conversation so far; the probe
   exchange is never written into its memory. A free-text answer that does not parse as
   the requested choice / number / JSON object fails that probe (recorded like any probe
-  error) instead of defaulting.
+  error) instead of defaulting — the same parser (`silisocs.runtime.text.
+  typed_output_from_text`) the Concordia adapter uses. `probe_mode: harness` with an
+  adapter that has no `run_probe` fails at construction rather than quietly answering
+  through the model.
 
 A turn is exactly a spec carrying a Tool Bridge (the default action-prompt binds one).
 Every other spec — a probe, a seed-post request, an `agent_choice` routing question, or

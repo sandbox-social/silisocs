@@ -9,8 +9,9 @@ behind a ~4-method contract, so a new harness is a new adapter and nothing else.
 
 The contract is a structural :class:`typing.Protocol` — there is no base class to
 subclass. An adapter is any object providing ``run_turn``; ``run_turn_async``,
-``run_probe``, ``snapshot``, and ``restore`` are optional (the base agent supplies
-sensible fallbacks: a thread for async, the model path for probes, empty state).
+``run_probe``, ``snapshot``, ``restore``, ``bind_persona``, and ``bind_model_proxy`` are
+optional (the base agent supplies sensible fallbacks: a thread for async, the model path
+for probes, empty state; ``probe_mode: harness`` requires ``run_probe``).
 """
 
 from __future__ import annotations
@@ -33,6 +34,12 @@ class HarnessTurnRequest:
     surface: ToolSurface
     observations: str = ""
 
+    @property
+    def message(self) -> str:
+        """The turn's user message: buffered observations, then the action prompt."""
+        parts = (self.observations.strip(), self.prompt.strip())
+        return "\n\n".join(part for part in parts if part)
+
 
 @dataclass(frozen=True)
 class HarnessProbeRequest:
@@ -41,6 +48,13 @@ class HarnessProbeRequest:
     agent_name: str
     prompt: str
     options: tuple[str, ...] = ()
+
+    @property
+    def instruction(self) -> str:
+        """The probe prompt, plus the allowed answers when the question has options."""
+        if not self.options:
+            return self.prompt
+        return f"{self.prompt}\nAnswer with exactly one of: {', '.join(self.options)}"
 
 
 @runtime_checkable
@@ -69,4 +83,12 @@ class HarnessAdapter(Protocol):
 
     def restore(self, state: dict[str, Any]) -> None:
         """Restore adapter state from a snapshot (never replay-restored)."""
+        ...
+
+    def bind_persona(self, persona: str) -> None:
+        """Receive the agent's composed persona (e.g. as the harness's system prompt)."""
+        ...
+
+    def bind_model_proxy(self, base_url: str, api_key: str) -> None:
+        """Point the harness's model client at the run's Model Proxy."""
         ...

@@ -1,15 +1,19 @@
-"""Reading a free-text answer as a choice, a yes/no, or a number.
+"""Reading a free-text answer as a choice, a yes/no, a number, or a typed output.
 
 The one implementation every layer shares — probe parsing, the study evaluators,
-Studio panels, branch routers, and harness agents — so an answer means the same
-thing wherever it is read. Pure functions, no silisocs imports (runtime kernel).
+Studio panels, branch routers, harness agents, and the Concordia adapter — so an
+answer means the same thing wherever it is read. Pure functions; the only silisocs
+import is the kernel's own :mod:`silisocs.runtime.types` (runtime kernel).
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
 from typing import Any
+
+from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
 
 _YES = frozenset({"yes", "y", "true", "1"})
 _NO = frozenset({"no", "n", "false", "0"})
@@ -95,3 +99,65 @@ def parse_number(value: Any) -> float | None:
     """Return the first number in an answer (``7``, ``.5``, ``7/10``, ``1e3``), or ``None``."""
     numbers = parse_numbers(value)
     return numbers[0] if numbers else None
+
+
+def parse_json_object(value: Any) -> dict[str, Any] | None:
+    """Return the JSON object an answer carries, or ``None``.
+
+    The whole answer is tried first, then its outermost ``{...}`` span (a model that
+    wraps the object in prose or a code fence). Anything that is not a JSON object
+    (a list, a number, malformed JSON) is ``None``.
+    """
+    raw = _text(value)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if match is None:
+            return None
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def typed_output_from_text(spec: ActionSpec, text: Any) -> ActionOutput:
+    """Read a free-text answer as the typed :class:`ActionOutput` ``spec`` asks for.
+
+    For callers whose answer arrives as text rather than through the matching
+    ``LanguageModel`` sampling method (a harness probe, a Concordia entity's act).
+    Fails loudly — an answer that is not what the spec asks for raises ``ValueError``
+    instead of degrading to plain text:
+
+    - ``CHOICE``: :func:`match_choice` against ``spec.options``; none or several named
+      raises.
+    - ``FLOAT``: :func:`parse_number`; no number raises.
+    - ``STRUCTURED``: :func:`parse_json_object`; no JSON object raises.
+    - ``TOOL_CALLS``: text carries no typed tool calls, so it always raises.
+    - ``SKIP``: a skip; ``TEXT``: the text unchanged.
+    """
+    answer = "" if text is None else str(text)
+    output_type = OutputType(spec.output_type)
+    if output_type == OutputType.SKIP:
+        return ActionOutput.skip()
+    if output_type == OutputType.CHOICE:
+        choice = match_choice(answer, spec.options)
+        if choice is None:
+            raise ValueError(f"Answer names none or several of {list(spec.options)}: {answer!r}")
+        return ActionOutput.choice_response(choice, raw=text)
+    if output_type == OutputType.FLOAT:
+        number = parse_number(answer)
+        if number is None:
+            raise ValueError(f"Answer has no number: {answer!r}")
+        return ActionOutput.float_response(number, raw=text)
+    if output_type == OutputType.STRUCTURED:
+        payload = parse_json_object(answer)
+        if payload is None:
+            raise ValueError(f"Answer is not a JSON object: {answer!r}")
+        return ActionOutput.structured_response(payload, raw=text)
+    if output_type == OutputType.TOOL_CALLS:
+        raise ValueError("A TOOL_CALLS action spec cannot be answered with free text.")
+    return ActionOutput.from_text(answer, raw=text)

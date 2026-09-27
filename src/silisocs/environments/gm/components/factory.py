@@ -127,7 +127,26 @@ def _build_from_slot(
     role named — instead of as a late ``AttributeError`` mid-run. Built-ins are trusted
     and never re-checked.
     """
-    built_in, class_path, params = slot_parts(slot_cfg or {})
+    cls = _slot_class(
+        slot_cfg,
+        built_ins=built_ins,
+        default_built_in=default_built_in,
+        expected_base=expected_base,
+    )
+    params = slot_parts(slot_cfg or {})[2]
+    all_kwargs = {**(runtime_kwargs or {}), **params}
+    return _instantiate_with_supported_kwargs(cls, all_kwargs, config_param_keys=params.keys())
+
+
+def _slot_class(
+    slot_cfg: Mapping[str, Any] | None,
+    *,
+    built_ins: Mapping[str, type[Any] | str],
+    default_built_in: str,
+    expected_base: type[Any] | None = None,
+) -> type[Any]:
+    """Return the class a slot selects (``class_path`` wins over ``built_in``)."""
+    built_in, class_path, _ = slot_parts(slot_cfg or {})
     if class_path:
         cls = _load_class(class_path)
         if expected_base is not None and not issubclass(cls, expected_base):
@@ -135,15 +154,13 @@ def _build_from_slot(
                 f"Component class_path '{class_path}' must subclass "
                 f"{expected_base.__name__} to fill this slot."
             )
-    else:
-        built_in = built_in or default_built_in
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
-        target = built_ins[built_in]
-        cls = _load_class(target) if isinstance(target, str) else target
-    all_kwargs = {**(runtime_kwargs or {}), **params}
-    return _instantiate_with_supported_kwargs(cls, all_kwargs, config_param_keys=params.keys())
+        return cls
+    built_in = built_in or default_built_in
+    if built_in not in built_ins:
+        options = ", ".join(sorted(built_ins))
+        raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
+    target = built_ins[built_in]
+    return _load_class(target) if isinstance(target, str) else target
 
 
 def _instantiate_with_supported_kwargs(
@@ -350,16 +367,44 @@ def build_observe_component(
     )
 
 
-def default_resolve_built_in(backend: Any) -> str:
+def default_resolve_built_in(backend: Any, *, action_mode: str = "custom") -> str:
     """Return the resolve built-in for a slot naming none, chosen by backend capability.
 
+    ``backend`` is a backend instance or class. Generic action mode always reads
+    the domain-neutral ``generic_action`` (``ACTION: <name>`` / ``<param>: <value>``).
     Custom mode's ACTION TYPE / TARGET ID / CONTENT format is the social custom
     mode (``parsed_action``, dispatched through the backend's declared custom
     verbs), so it is the default only on a SocialBackendApp; any other backend
-    gets the domain-neutral ``generic_action`` (``ACTION: <name>`` /
-    ``<param>: <value>``) — the same capability rule as the observe default.
+    gets ``generic_action`` too — the same capability rule as the observe default.
     """
-    return "parsed_action" if isinstance(backend, SocialBackendApp) else "generic_action"
+    if str(action_mode or "custom").strip().lower() == "generic":
+        return "generic_action"
+    backend_cls = backend if isinstance(backend, type) else type(backend)
+    return "parsed_action" if issubclass(backend_cls, SocialBackendApp) else "generic_action"
+
+
+def resolve_component_class(
+    slot_cfg: Mapping[str, Any] | None,
+    *,
+    backend: Any,
+    action_mode: str = "custom",
+) -> type[ResolveComponent]:
+    """Return the resolve class a slot selects, without building it.
+
+    ``class_path`` wins over ``built_in``; a slot naming neither gets
+    :func:`default_resolve_built_in` for ``backend`` (an instance or class). Lets
+    config validation ask the selected class for its declared capabilities
+    (``consumes_tool_calls``) before any game master exists.
+    """
+    return cast(
+        type[ResolveComponent],
+        _slot_class(
+            slot_cfg,
+            built_ins=_RESOLVE_BUILT_INS,
+            default_built_in=default_resolve_built_in(backend, action_mode=action_mode),
+            expected_base=ResolveComponent,
+        ),
+    )
 
 
 def build_resolve_component(

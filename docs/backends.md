@@ -551,7 +551,7 @@ but naming a social component explicitly raises a `TypeError` at GM build:
 | `update` | `social_recommendation` | `app_update` (or `none`) |
 
 A custom component that needs a social backend declares
-`requires_social_backend = True` and is checked the same way.
+`required_backend = SocialBackendApp` and is checked the same way.
 
 Because a scenario's flat `env.yaml` is *merged* over the default (social) env
 group, clearing an inherited params block needs `params: null` — `params: {}`

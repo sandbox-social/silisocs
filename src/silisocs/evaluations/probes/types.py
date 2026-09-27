@@ -10,13 +10,23 @@ Supported types
 - ``ChoiceProbe``         -- expects one of a fixed set of choices
 - ``StructuredProbe``     -- expects a JSON object matching a schema
 - ``FreeTextProbe``       -- accepts any text answer
+
+A config entry names its class by ``probe_type`` (a built-in name, a class in the
+run's ``probe_lib_module``, or any imported ``ProbeBase`` subclass's bare name) or
+by ``class_path`` (a fully-qualified import path, which wins). Every probe row the
+deployer writes carries the class's identity (:func:`probe_row_fields`), so
+evaluators score a row from the row itself.
 """
 
 from __future__ import annotations
 
+import importlib
 from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from silisocs.runtime.class_loading import load_class
 from silisocs.runtime.text import match_choice, normalize_binary, parse_numbers
 from silisocs.runtime.types import ActionSpec, OutputType
 
@@ -31,16 +41,76 @@ def _get_agent_name(agent: Any) -> str:
 
 PROBE_ANALYSIS_KINDS = ("binary", "numeric", "choice", "freetext")
 
-# probe_type name -> analysis kind, filled by ProbeBase.__init_subclass__ from
-# each class's declared ``analysis_kind`` — so importing a custom probe module
-# (e.g. via the ``plugins:`` config list) is all it takes for its responses to
-# be scored by the built-in evaluators instead of silently dropped.
-_PROBE_ANALYSIS_KINDS: dict[str, str] = {}
+# Qualified class name -> class, filled by ProbeBase.__init_subclass__. Importing
+# a custom probe module (e.g. via the ``plugins:`` config list) registers it, so
+# a config may name it by bare ``probe_type`` and the evaluators can read the
+# ``analysis_kind`` of an older run's configured type name.
+_PROBE_CLASSES: dict[str, type[ProbeBase]] = {}
+
+
+def probe_class_path(cls: type) -> str:
+    """The qualified name probe rows record for ``cls`` (``module.QualName``)."""
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def registered_probe_class(name: str) -> type[ProbeBase] | None:
+    """The registered probe class a qualified or bare class name denotes (None = unknown).
+
+    A bare name must be unique among the registered classes: two imported probe
+    classes sharing one ``__name__`` raise rather than one silently shadowing the
+    other.
+    """
+    if name in _PROBE_CLASSES:
+        return _PROBE_CLASSES[name]
+    matches = [cls for cls in _PROBE_CLASSES.values() if cls.__name__ == name]
+    if len(matches) > 1:
+        paths = sorted(probe_class_path(cls) for cls in matches)
+        raise ValueError(
+            f"Probe type {name!r} is ambiguous: {paths}. Name the class by its "
+            "fully-qualified `class_path` instead."
+        )
+    return matches[0] if matches else None
 
 
 def probe_analysis_kind(probe_type: str) -> str | None:
-    """The registered analysis kind for a probe type name (None = unscored)."""
-    return _PROBE_ANALYSIS_KINDS.get(probe_type)
+    """The declared analysis kind of a registered probe class name (None = unscored).
+
+    Scoring only needs the kind, so a bare name several registered classes share
+    resolves when they all declare the same kind; it raises only when they
+    disagree. (Building a probe from config still requires a unique name, see
+    :func:`registered_probe_class`.)
+    """
+    if probe_type in _PROBE_CLASSES:
+        return _PROBE_CLASSES[probe_type].analysis_kind
+    matches = [cls for cls in _PROBE_CLASSES.values() if cls.__name__ == probe_type]
+    kinds = {cls.analysis_kind for cls in matches}
+    if len(kinds) > 1:
+        paths = sorted(probe_class_path(cls) for cls in matches)
+        raise ValueError(
+            f"Probe type {probe_type!r} is ambiguous: {paths} declare different "
+            f"analysis kinds ({sorted(kinds, key=str)}), so its rows cannot be scored. "
+            "Name the class by its fully-qualified `class_path` instead."
+        )
+    return matches[0].analysis_kind if matches else None
+
+
+def probe_row_fields(probe: Any) -> dict[str, Any]:
+    """The probe's declaration every probe row carries.
+
+    ``probe_class`` (qualified class name), ``analysis_kind`` (how the evaluators
+    score it; ``None`` = unscored) and, when the probe declares a fixed answer set,
+    ``choices``. Read with ``getattr`` so a duck-typed probe class from a
+    ``probe_lib_module`` is stamped too.
+    """
+    fields: dict[str, Any] = {
+        "probe_class": probe_class_path(type(probe)),
+        "analysis_kind": getattr(probe, "analysis_kind", None),
+    }
+    answer_choices = getattr(probe, "answer_choices", None)
+    choices = answer_choices() if callable(answer_choices) else None
+    if choices is not None:
+        fields["choices"] = [str(choice) for choice in choices]
+    return fields
 
 
 class ProbeBase(ABC):
@@ -62,14 +132,20 @@ class ProbeBase(ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        kind = cls.__dict__.get("analysis_kind", cls.analysis_kind)
-        if kind is None:
-            return
-        if kind not in PROBE_ANALYSIS_KINDS:
+        kind = cls.analysis_kind
+        if kind is not None and kind not in PROBE_ANALYSIS_KINDS:
             raise ValueError(
                 f"{cls.__name__}.analysis_kind {kind!r} is not one of {PROBE_ANALYSIS_KINDS}."
             )
-        _PROBE_ANALYSIS_KINDS[cls.__name__] = kind
+        _PROBE_CLASSES[probe_class_path(cls)] = cls
+
+    def answer_choices(self) -> list[str] | None:
+        """The fixed answer set, if the probe declares one (``choice`` probes).
+
+        Stamped into each row as ``choices``, it is the vocabulary the evaluators
+        zero-fill answer shares over. ``None`` = no fixed set.
+        """
+        return None
 
     # ------------------------------------------------------------------
     # Prompt rendering
@@ -240,6 +316,9 @@ class ChoiceProbe(ProbeBase):
         parts.append(self._question.format(**subs))
         return " ".join(parts)
 
+    def answer_choices(self) -> list[str] | None:
+        return list(self._choices)
+
     def parse_answer(self, raw: str) -> str | None:
         return match_choice(raw, self._choices)
 
@@ -324,7 +403,8 @@ class StructuredProbe(ProbeBase):
         raise TypeError("StructuredProbe expects a typed dict response.")
 
 
-# Registry for YAML-driven instantiation.
+# The built-in probe types a config names by bare ``probe_type``. They take
+# precedence over a same-named class in a ``probe_lib_module``.
 PROBE_TYPES: dict[str, type[ProbeBase]] = {
     "NumericRatingProbe": NumericRatingProbe,
     "BinaryProbe": BinaryProbe,
@@ -332,3 +412,109 @@ PROBE_TYPES: dict[str, type[ProbeBase]] = {
     "StructuredProbe": StructuredProbe,
     "FreeTextProbe": FreeTextProbe,
 }
+
+
+# ======================================================================
+# Config entries -> probe objects
+# ======================================================================
+
+
+@dataclass(frozen=True)
+class ProbeConfig:
+    """One ``eval.probes.probes`` entry, read once for every consumer.
+
+    The deployer and the evaluators' config fallback for older runs both read
+    entries through :func:`iter_probe_configs`.
+    """
+
+    probe_type: str | None
+    class_path: str | None
+    probe_data: Mapping[str, Any]
+    probe_name: str | None
+    deployment: Mapping[str, Any] | None
+
+    @property
+    def name(self) -> str | None:
+        """The label the probe's rows carry: ``probe_name``, else ``probe_data.name``."""
+        return self.probe_name or _label_or_none(self.probe_data.get("name"))
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        """Every label a row of this probe may carry (``probe_name`` and ``probe_data.name``)."""
+        names = (self.probe_name, _label_or_none(self.probe_data.get("name")))
+        return tuple(dict.fromkeys(name for name in names if name))
+
+    @property
+    def label(self) -> str:
+        """A name for messages: the probe's label, else how its class is named."""
+        return self.name or self.class_path or self.probe_type or "probe"
+
+
+def _label_or_none(value: Any) -> str | None:
+    return str(value) if value else None
+
+
+def iter_probe_configs(probes_config: Mapping[str, Any] | None) -> Iterator[ProbeConfig]:
+    """Yield each entry of a probes config's ``probes`` block (a mapping or a list).
+
+    Non-mapping entries are skipped here; config validation rejects them up front.
+    """
+    raw = (probes_config or {}).get("probes") or {}
+    if isinstance(raw, Mapping):
+        entries = list(raw.values())
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        entries = list(raw)
+    else:
+        entries = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        probe_data = entry.get("probe_data")
+        deployment = entry.get("deployment")
+        yield ProbeConfig(
+            probe_type=_label_or_none(entry.get("probe_type")),
+            class_path=_label_or_none(entry.get("class_path")),
+            probe_data=probe_data if isinstance(probe_data, Mapping) else {},
+            probe_name=_label_or_none(entry.get("probe_name")),
+            deployment=deployment if isinstance(deployment, Mapping) else None,
+        )
+
+
+def resolve_probe_class(probe_type: str, probe_lib_module: str | None) -> type:
+    """Resolve a bare ``probe_type`` name to its class.
+
+    Built-in types first, then the run's ``probe_lib_module``, then any registered
+    (imported) ``ProbeBase`` subclass of that name.
+    """
+    if probe_type in PROBE_TYPES:
+        return PROBE_TYPES[probe_type]
+    if probe_lib_module:
+        cls = getattr(importlib.import_module(probe_lib_module), probe_type, None)
+        if cls is not None:
+            return cls
+    registered = registered_probe_class(probe_type)
+    if registered is not None:
+        return registered
+    raise ImportError(
+        f"Unknown probe type '{probe_type}'. Built-in types: {list(PROBE_TYPES)}; "
+        "otherwise name a class in `probe_lib_module`, or give the entry a `class_path`."
+    )
+
+
+def probe_config_class(config: ProbeConfig, probe_lib_module: str | None) -> type:
+    """The class a config entry names: its ``class_path`` (wins), else its ``probe_type``."""
+    if config.class_path:
+        return load_class(config.class_path, what="probe class")
+    if config.probe_type:
+        return resolve_probe_class(config.probe_type, probe_lib_module)
+    raise ValueError(
+        f"eval.probes.probes.{config.label}: declare a `probe_type` or a `class_path`."
+    )
+
+
+def build_probe(config: ProbeConfig, probe_lib_module: str | None) -> Any:
+    """Instantiate a config entry's probe (``cls(probe_data)``), labelled by its name."""
+    probe = probe_config_class(config, probe_lib_module)(dict(config.probe_data))
+    if config.name:
+        probe.probe_name = config.name
+    return probe

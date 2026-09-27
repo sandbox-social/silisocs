@@ -17,7 +17,12 @@ from typing import Any
 
 from silisocs.design.matplotlib import apply_matplotlib_theme
 from silisocs.evaluations.normalize import metric_slug
-from silisocs.evaluations.probe_scoring import PROBE_FILTER_BY_MODE, TOKEN_RE, extract_probe_records
+from silisocs.evaluations.probe_scoring import (
+    PROBE_FILTER_BY_MODE,
+    RECORD_BUCKETS,
+    TOKEN_RE,
+    extract_probe_records,
+)
 
 
 @functools.cache
@@ -135,6 +140,16 @@ def _write_freetext_plots(records: list[dict[str, Any]], out_dir: Path) -> list[
     return written
 
 
+#: Plot-record group (see probe_scoring's per-kind handler table) -> its plot writer.
+_BUCKET_PLOTTERS: dict[str, Callable[[list[dict[str, Any]], Path], list[str]]] = {
+    "choice": _write_choice_plots,
+    "numeric": _write_numeric_plots,
+    "freetext": _write_freetext_plots,
+}
+if set(_BUCKET_PLOTTERS) != set(RECORD_BUCKETS):
+    raise RuntimeError("plots._BUCKET_PLOTTERS must cover exactly probe_scoring.RECORD_BUCKETS.")
+
+
 def load_postprocessor(
     ref: str,
 ) -> Callable[[dict[str, list[dict[str, Any]]], Path, dict[str, Any]], Any]:
@@ -193,7 +208,7 @@ def build_probe_plots(
         return {
             "generated_files": [],
             "plot_dir": None,
-            "record_counts": {"choice": 0, "numeric": 0, "freetext": 0},
+            "record_counts": dict.fromkeys(RECORD_BUCKETS, 0),
             "extensions": [],
         }
 
@@ -201,13 +216,11 @@ def build_probe_plots(
     out_dir = output_json.parent / f"{output_json.stem}_plots"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # The records are already restricted to the mode's kind, so every group plots
+    # whatever it holds (an empty group writes nothing).
     generated: list[str] = []
-    if mode in {"probe_metrics", "probe_binary", "probe_choice"}:
-        generated.extend(_write_choice_plots(probe_records["choice"], out_dir))
-    if mode in {"probe_metrics", "probe_numeric"}:
-        generated.extend(_write_numeric_plots(probe_records["numeric"], out_dir))
-    if mode in {"probe_metrics", "probe_freetext"}:
-        generated.extend(_write_freetext_plots(probe_records["freetext"], out_dir))
+    for bucket in RECORD_BUCKETS:
+        generated.extend(_BUCKET_PLOTTERS[bucket](probe_records[bucket], out_dir))
 
     extensions: list[dict[str, Any]] = []
     context = {

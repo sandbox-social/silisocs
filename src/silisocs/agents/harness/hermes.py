@@ -33,16 +33,14 @@ Dependency note: ``hermes-agent`` exact-pins ``openai==2.24.0``, inside the sili
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
-from silisocs.agents.harness.base import HarnessAgent, compose_persona
-from silisocs.agents.harness.bridge import HARNESS_TOOL_FAILURES_COUNTER, SurfaceRegistry
+from silisocs.agents.harness.base import HarnessAgent
+from silisocs.agents.harness.bridge import SurfaceRegistry
 from silisocs.agents.harness.types import HarnessTurnResult, extract_text, extract_usage
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 # The ToolSurface bound for each Hermes session's in-flight turn, keyed by session_id.
 _SURFACES = SurfaceRegistry()
@@ -94,27 +92,29 @@ def _silisocs_action(args: Mapping[str, Any], **kwargs: Any) -> str:
     """Hermes handler for ``silisocs_action``: run it on the calling session's surface.
 
     Hermes calls ``handler(args, **kwargs)`` with the agent's ``session_id`` in kwargs,
-    possibly from a tool worker thread. A call refused before reaching the surface is
-    counted like any Tool Bridge refusal.
+    possibly from a tool worker thread. The registry counts (and, inside a turn, logs)
+    every refusal, like any Tool Bridge refusal.
     """
+    call = _SURFACES.execute(
+        str(kwargs.get("session_id") or ""),
+        str(args.get("action_name") or ""),
+        args.get("arguments"),
+    )
+    return call.result
 
-    def refused(message: str) -> str:
-        SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
-        return message
 
-    surface = _SURFACES.get(str(kwargs.get("session_id") or ""))
-    if surface is None:
-        return refused("No active tool surface; the harness may only act during its turn.")
-    action_name = str(args.get("action_name") or "")
-    arguments = args.get("arguments") or {}
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments) if arguments.strip() else {}
-        except json.JSONDecodeError:
-            return refused(f"Could not parse arguments for '{action_name}': expected JSON.")
-    if not isinstance(arguments, dict):
-        return refused(f"Arguments for '{action_name}' must be a JSON object.")
-    return surface.execute(action_name, arguments).result
+_DEFAULT_HERMES_MODEL = "gpt-4o-mini"
+
+
+def _endpoint_model(model: Any) -> str:
+    """The model id the Model Proxy forwards to, or ``""`` for a model with no endpoint.
+
+    ``model_name`` is not used: it is a telemetry label that falls back to the class
+    name, so a scripted/offline model would hand Hermes a bogus model id.
+    """
+    chat_endpoint = getattr(model, "chat_endpoint", None)
+    endpoint = chat_endpoint() if callable(chat_endpoint) else None
+    return str(getattr(endpoint, "model", "") or "") if endpoint is not None else ""
 
 
 def _default_aiagent_factory(**kwargs: Any) -> Any:
@@ -159,7 +159,7 @@ class HermesAdapter:
         *,
         name: str,
         persona: str = "",
-        model_name: str = "gpt-4o-mini",
+        model_name: str = _DEFAULT_HERMES_MODEL,
         max_iterations: int = 4,
         api_mode: str = "chat_completions",
         aiagent_factory: AIAgentFactory | None = None,
@@ -180,6 +180,10 @@ class HermesAdapter:
         self._api_key = str(api_key)
         self._agent = None  # rebuild against the proxy on next turn
 
+    def bind_persona(self, persona: str) -> None:
+        self._persona = str(persona or "")
+        self._agent = None  # rebuild with the new system prompt on next turn
+
     @property
     def session_id(self) -> str:
         return f"silisocs-{self._name}"
@@ -199,27 +203,21 @@ class HermesAdapter:
 
     @staticmethod
     def _compose_message(request: HarnessTurnRequest) -> str:
-        parts: list[str] = []
-        if request.observations.strip():
-            parts.append(request.observations.strip())
-        if request.prompt.strip():
-            parts.append(request.prompt.strip())
+        # Hermes' tool is the generic silisocs_action, so the message names the actions.
         names = [n for n in request.surface.tool_names() if n]
-        if names:
-            parts.append(
-                "Available actions (call the silisocs_action tool with one of these "
-                "names and its arguments): " + ", ".join(names)
-            )
-        return "\n\n".join(parts)
+        if not names:
+            return request.message
+        actions = (
+            "Available actions (call the silisocs_action tool with one of these "
+            "names and its arguments): " + ", ".join(names)
+        )
+        return "\n\n".join(part for part in (request.message, actions) if part)
 
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         agent = self._ensure_agent()
         message = self._compose_message(request)
-        _SURFACES.bind(self.session_id, request.surface)
-        try:
+        with _SURFACES.bound(self.session_id, request.surface):
             result = agent.run_conversation(message, conversation_history=self._history)
-        finally:
-            _SURFACES.clear(self.session_id)
         if isinstance(result, dict) and isinstance(result.get("messages"), list):
             self._history = list(result["messages"])
         return HarnessTurnResult(
@@ -234,10 +232,9 @@ class HermesAdapter:
         is never kept in its memory). No surface is bound, so tools are refused.
         """
         agent = self._ensure_agent()
-        instruction = request.prompt
-        if request.options:
-            instruction += "\nAnswer with exactly one of: " + ", ".join(request.options)
-        result = agent.run_conversation(instruction, conversation_history=list(self._history))
+        result = agent.run_conversation(
+            request.instruction, conversation_history=list(self._history)
+        )
         return _hermes_final_text(result)
 
     def snapshot(self) -> dict[str, Any]:
@@ -261,47 +258,20 @@ class HermesAgent(HarnessAgent):
         model: LanguageModel,
         *,
         name: str,
-        persona: str = "",
-        probe_mode: str = "model",
         hermes_model: str | None = None,
         max_iterations: int = 4,
         api_mode: str = "chat_completions",
         aiagent_factory: AIAgentFactory | None = None,
-        observation_history: int | None = 100,
-        context: str = "",
-        world_context: str = "",
-        bio: str = "",
-        goal: str = "",
-        style: str = "",
-        instructions: str = "",
-        shared_memories: Sequence[str] = (),
-        specific_memories: Sequence[str] = (),
+        **harness: Any,
     ) -> None:
-        model_name = str(hermes_model or getattr(model, "_model_name", "") or "gpt-4o-mini")
-        composed_persona = compose_persona(
-            persona,
-            context=context,
-            world_context=world_context,
-            bio=bio,
-            goal=goal,
-            style=style,
-            instructions=instructions,
-            shared_memories=shared_memories,
-            specific_memories=specific_memories,
-        )
+        # ``**harness`` = HarnessAgent's own params (persona fields, probe_mode,
+        # observation_history); HarnessAgent hands the composed persona to the adapter.
+        model_name = str(hermes_model or _endpoint_model(model) or _DEFAULT_HERMES_MODEL)
         adapter = HermesAdapter(
             name=name,
-            persona=composed_persona,
             model_name=model_name,
             max_iterations=max_iterations,
             api_mode=api_mode,
             aiagent_factory=aiagent_factory,
         )
-        super().__init__(
-            model,
-            name=name,
-            adapter=adapter,
-            persona=composed_persona,
-            probe_mode=probe_mode,
-            observation_history=observation_history,
-        )
+        super().__init__(model, name=name, adapter=adapter, **harness)

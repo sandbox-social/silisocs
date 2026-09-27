@@ -272,8 +272,8 @@ class ComponentGameMaster(BaseGameMaster):
                 f"{type(replacement).__name__} (non-empty get_state() at construction)."
             )
         # The backend-compatibility guard runs only in _build_components; re-run it
-        # here so a mid-run swap of a social-only component (requires_social_backend)
-        # onto a non-social backend fails at swap time with the actionable TypeError,
+        # here so a mid-run swap of a component whose required_backend this backend
+        # is not fails at swap time with the actionable TypeError,
         # not with a deep AttributeError on the next scheduled turn/update.
         _validate_backend_compatibility(
             {target_key: replacement}, backend=self.backend, backend_type=self.backend_type
@@ -753,9 +753,7 @@ def _action_output_mode(components: Mapping[str, Any], action_mode: str, *, back
     built_in = resolve_slot.get("built_in")
     if built_in:
         return str(built_in)
-    if str(action_mode or "custom").strip().lower() == "generic":
-        return "generic_action"
-    return default_resolve_built_in(backend)
+    return default_resolve_built_in(backend, action_mode=action_mode)
 
 
 def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
@@ -763,8 +761,8 @@ def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
         raise ValueError(f"Native game masters require env.gm.components.{slot}.")
 
 
-# Generic stand-ins for each social component slot, named in the error below so a
-# non-social run is told what to pick rather than what it did wrong.
+# Backend-agnostic built-ins for each slot, named in the error below so a run whose
+# backend lacks a component's required interface is told what to pick instead.
 _GENERIC_SLOT_ALTERNATIVES = {
     "initialize": "app_initialize",
     "observe": "app_observation",
@@ -773,30 +771,51 @@ _GENERIC_SLOT_ALTERNATIVES = {
 }
 
 
+def _required_backend(component: Any) -> type | None:
+    """The backend interface ``component`` declares it needs (None: any BackendApp).
+
+    Reads the ``required_backend`` class attribute. The deprecated
+    ``requires_social_backend`` flag is honoured where it is declared: the nearest
+    class in the MRO that declares either attribute decides (``required_backend``
+    wins when one class declares both), so ``requires_social_backend = True`` means
+    ``SocialBackendApp`` and an explicit ``requires_social_backend = False`` on a
+    subclass of a social component opts out (any backend).
+    """
+    is_class = isinstance(component, type)
+    owner = component if is_class else type(component)
+    instance_attrs = [] if is_class else [getattr(component, "__dict__", {})]
+    for attrs in (*instance_attrs, *(vars(klass) for klass in owner.__mro__)):
+        if "required_backend" in attrs:
+            return cast(type | None, attrs["required_backend"])
+        if "requires_social_backend" in attrs:
+            return SocialBackendApp if attrs["requires_social_backend"] else None
+    return None
+
+
 def _validate_backend_compatibility(
     registry: Mapping[str, Any],
     *,
     backend: Any,
     backend_type: str,
 ) -> None:
-    """Refuse social-only components on a backend that is not social.
+    """Refuse a component whose declared ``required_backend`` this backend is not.
 
-    Components declare ``requires_social_backend``; without this check they fail
-    on a SocialBackendApp-only method call at run time (an AttributeError deep in
-    a step, or worse, at the first scheduled update), long after the config that
-    caused it. Custom components opt in with the same class attribute.
+    Without this check such a component fails on a method its backend lacks at run
+    time (an AttributeError deep in a step, or worse, at the first scheduled update),
+    long after the config that caused it. Custom components opt in by declaring the
+    same class attribute.
     """
-    if isinstance(backend, SocialBackendApp):
-        return
     for key, component in registry.items():
-        if not getattr(component, "requires_social_backend", False):
+        required = _required_backend(component)
+        if required is None or isinstance(backend, required):
             continue
         role = key.split("__", 1)[0]
         alternative = _GENERIC_SLOT_ALTERNATIVES.get(role)
         hint = f" Use a generic built-in for this slot ({alternative})." if alternative else ""
         raise TypeError(
-            f"Component {key!r} ({type(component).__name__}) requires a SocialBackendApp, but "
-            f"backend {backend_type!r} is {type(backend).__name__}.{hint}"
+            f"Component {key!r} ({type(component).__name__}) requires a "
+            f"{required.__name__} backend, but backend {backend_type!r} is "
+            f"{type(backend).__name__}.{hint}"
         )
 
 

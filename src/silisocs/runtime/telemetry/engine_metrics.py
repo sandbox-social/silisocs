@@ -8,6 +8,14 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
+from silisocs.runtime.language_models.telemetry import PHASES, RETRY_FIELDS, USAGE_FIELDS
+
+# Models are read through the public telemetry surface every ``LanguageModel`` (and
+# every ``ModelTelemetry``, e.g. the harness proxy's accumulators) guarantees:
+# ``model_name``, ``get_retry_counters(phase)``, ``get_usage_counters(phase)``,
+# ``retry_history()``, ``max_retries``. Callers also hand in arbitrary objects found
+# on agents' ``model`` attribute, so a missing surface reads as zeros, never raises.
+
 
 def resolve_configured_worker_cap(cfg: Any) -> int | None:
     """Read optional worker cap from config. `null` keeps existing behavior."""
@@ -137,41 +145,39 @@ def update_adaptive_worker_cap(
     return max(1, min(cap, requested_workers))
 
 
+def _model_label(model: Any) -> str:
+    return str(getattr(model, "model_name", "") or type(model).__name__)
+
+
+def _read_counters(
+    model: Any, getter_name: str, fields: Sequence[str], phase: str
+) -> dict[str, int]:
+    getter = getattr(model, getter_name, None)
+    if not callable(getter):
+        return dict.fromkeys(fields, 0)
+    try:
+        counters = getter(phase=phase)
+    except TypeError:
+        # A provider whose counter method predates the phase split takes no ``phase``.
+        counters = getter()
+    if not isinstance(counters, Mapping):
+        counters = {}
+    return {name: int(counters.get(name, 0)) for name in fields}
+
+
 def _read_retry_counters(model: Any, phase: str = "all") -> dict[str, int]:
-    """Read cumulative retry counters from model."""
-    counters_getter = getattr(model, "get_retry_counters", None)
-    if callable(counters_getter):
-        try:
-            counters = counters_getter(phase=phase)
-        except TypeError:
-            counters = counters_getter()
-        return {
-            "calls_total": int(counters.get("calls_total", 0)),
-            "failed_calls_total": int(counters.get("failed_calls_total", 0)),
-            "retries_total": int(counters.get("retries_total", 0)),
-        }
-    return {"calls_total": 0, "failed_calls_total": 0, "retries_total": 0}
-
-
-_USAGE_FIELDS = (
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "calls_with_usage",
-    "calls_without_usage",
-)
+    """A model's cumulative ``calls_total``/``failed_calls_total``/``retries_total``."""
+    return _read_counters(model, "get_retry_counters", RETRY_FIELDS, phase)
 
 
 def _read_usage_counters(model: Any, phase: str = "all") -> dict[str, int]:
-    """Read token-usage counters from a model (duck-typed; zeros if unsupported)."""
-    getter = getattr(model, "get_usage_counters", None)
-    if callable(getter):
-        try:
-            counters = getter(phase=phase)
-        except TypeError:
-            counters = getter()
-        return {field: int(counters.get(field, 0)) for field in _USAGE_FIELDS}
-    return dict.fromkeys(_USAGE_FIELDS, 0)
+    """A model's token-usage counters (zeros for an object without the surface)."""
+    return _read_counters(model, "get_usage_counters", USAGE_FIELDS, phase)
+
+
+def _read_retry_history(model: Any) -> list[int]:
+    reader = getattr(model, "retry_history", None)
+    return [int(value) for value in reader()] if callable(reader) else []
 
 
 def capture_retry_counters(models: Sequence[Any]) -> dict[str, dict[str, Any]]:
@@ -180,7 +186,7 @@ def capture_retry_counters(models: Sequence[Any]) -> dict[str, dict[str, Any]]:
     for model in models:
         model_key = str(id(model))
         snapshot[model_key] = {
-            "model": str(getattr(model, "_model_name", model.__class__.__name__)),
+            "model": _model_label(model),
             **_read_retry_counters(model),
         }
     return snapshot
@@ -233,7 +239,7 @@ def collect_retry_telemetry(
     retries_total = 0
     retry_samples = 0
     retry_sum = 0
-    usage_total = dict.fromkeys(_USAGE_FIELDS, 0)
+    usage_total = dict.fromkeys(USAGE_FIELDS, 0)
 
     for model in models:
         counters = _read_retry_counters(model, phase=phase)
@@ -244,18 +250,18 @@ def collect_retry_telemetry(
         model_failure_ratio = (model_failed / model_calls) if model_calls else 0.0
 
         # Use the rolling window for the "samples/avg" view when available.
-        retry_hist = list(getattr(model, "_retry_history", []))
+        retry_hist = _read_retry_history(model)
         retry_len = len(retry_hist)
         retry_avg = (sum(retry_hist) / retry_len) if retry_len else 0.0
 
         usage = _read_usage_counters(model, phase=phase)
         per_model.append(
             {
-                "model": str(getattr(model, "_model_name", model.__class__.__name__)),
+                "model": _model_label(model),
                 "retry_samples": retry_len,
                 "retry_avg": round(retry_avg, 4),
                 "failure_ratio": round(model_failure_ratio, 4),
-                "max_retries": getattr(model, "_max_retries", None),
+                "max_retries": getattr(model, "max_retries", None),
                 "calls_total": model_calls,
                 "failed_calls_total": model_failed,
                 "retries_total": model_retries,
@@ -269,7 +275,7 @@ def collect_retry_telemetry(
         calls_total += model_calls
         failed_calls_total += model_failed
         retries_total += model_retries
-        for field in _USAGE_FIELDS:
+        for field in USAGE_FIELDS:
             usage_total[field] += usage[field]
 
     retry_avg_global = (retry_sum / retry_samples) if retry_samples else 0.0
@@ -287,9 +293,6 @@ def collect_retry_telemetry(
         "retry_per_call": round(retry_per_call, 4),
         "usage": usage_total,
     }
-
-
-_USAGE_PHASES = ("probe", "action", "other")
 
 
 def collect_usage_summary(
@@ -316,15 +319,15 @@ def collect_usage_summary(
         )
 
     per_model: list[dict[str, Any]] = []
-    totals = dict.fromkeys(_USAGE_FIELDS, 0)
+    totals = dict.fromkeys(USAGE_FIELDS, 0)
     by_phase: dict[str, dict[str, Any]] = {
-        phase: dict.fromkeys(_USAGE_FIELDS, 0) for phase in _USAGE_PHASES
+        phase: dict.fromkeys(USAGE_FIELDS, 0) for phase in PHASES
     }
     total_cost = 0.0
     for model in models:
         usage = _read_usage_counters(model, phase="all")
         entry: dict[str, Any] = {
-            "model": str(getattr(model, "_model_name", model.__class__.__name__)),
+            "model": _model_label(model),
             **usage,
         }
         if has_pricing:
@@ -332,11 +335,11 @@ def collect_usage_summary(
             entry["estimated_cost_usd"] = round(cost, 6)
             total_cost += cost
         per_model.append(entry)
-        for field in _USAGE_FIELDS:
+        for field in USAGE_FIELDS:
             totals[field] += usage[field]
-        for phase in _USAGE_PHASES:
+        for phase in PHASES:
             phase_usage = _read_usage_counters(model, phase=phase)
-            for field in _USAGE_FIELDS:
+            for field in USAGE_FIELDS:
                 by_phase[phase][field] += phase_usage[field]
     summary: dict[str, Any] = {
         "per_model": per_model,

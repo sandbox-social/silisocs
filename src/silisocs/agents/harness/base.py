@@ -19,19 +19,18 @@ records. Everything harness-specific lives behind the :class:`HarnessAdapter`.
 from __future__ import annotations
 
 import asyncio
-import json
-from collections.abc import Iterator
+import inspect
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from silisocs.agents.base_agent import Agent
+from silisocs.agents.base_agent import Agent, ObservationWindow, history_size
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
-from silisocs.agents.native import history_size
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.text import match_choice, parse_number
+from silisocs.runtime.text import typed_output_from_text
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
 
 
@@ -43,10 +42,9 @@ def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
     return "Executed: " + ", ".join(parts)
 
 
-# Persona-pipeline fields a concrete harness agent folds into its persona/SOUL text, in
-# render order. Concrete agents (FakeHarnessAgent, HermesAgent, ...) declare the ones they
-# use and call this so the harness's identity is seeded from the same declarative persona
-# data native agents use.
+# Persona-pipeline fields HarnessAgent folds into its persona/SOUL text, in render order,
+# so a harness's identity is seeded from the same declarative persona data native agents
+# use. Every one is a HarnessAgent constructor param that subclasses inherit.
 _PERSONA_FIELDS = (
     "context",
     "persona_context",
@@ -94,20 +92,82 @@ class HarnessAgent(Agent):
         persona: str = "",
         probe_mode: str = "model",
         observation_history: int | None = 100,
+        context: str = "",
+        persona_context: str = "",
+        world_context: str = "",
+        bio: str = "",
+        goal: str = "",
+        style: str = "",
+        instructions: str = "",
+        shared_memories: Sequence[str] = (),
+        specific_memories: Sequence[str] = (),
     ) -> None:
         super().__init__(model)
         self._name = str(name)
         self._adapter = adapter
-        self._persona = str(persona or "")
         self._probe_mode = str(probe_mode or "model").strip().lower()
         if self._probe_mode not in {"model", "harness"}:
             raise ValueError("probe_mode must be 'model' or 'harness'.")
+        if self._probe_mode == "harness" and not callable(getattr(adapter, "run_probe", None)):
+            raise ValueError(
+                f"probe_mode: harness needs an adapter with run_probe(); "
+                f"{type(adapter).__name__} has none. Use probe_mode: model."
+            )
+        # The persona-pipeline fields fold into one persona, handed to the adapter
+        # (e.g. Hermes' system prompt) and used as the model-mode probe context.
+        self._persona = compose_persona(
+            persona,
+            context=context,
+            persona_context=persona_context,
+            world_context=world_context,
+            bio=bio,
+            goal=goal,
+            style=style,
+            instructions=instructions,
+            shared_memories=shared_memories,
+            specific_memories=specific_memories,
+        )
+        binder = getattr(adapter, "bind_persona", None)
+        if callable(binder):
+            binder(self._persona)
         # Observations buffer between turns; an agent that rarely acts keeps only the
         # most recent ones (same knob and default as NativeAgent).
-        self._observation_history = history_size(observation_history, 100)
-        self._pending_observations: list[str] = []
+        self._observations = ObservationWindow(history_size(observation_history, 100))
         self._last_turn_summary: str = ""
         self._proxy_route: Upstream | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Let a subclass inherit these constructor params through ``**kwargs``.
+
+        A concrete harness agent declares only its own params and forwards the rest
+        (``def __init__(self, model, *, name, knob=1, **harness: Any)``). The strict
+        ``class_path`` builder reads constructor signatures, so the subclass's
+        ``**harness`` is published as the parent's defaulted keyword-only params (the
+        persona fields, ``probe_mode``, ...) it does not declare itself: configs are
+        validated as strictly as if the subclass had spelled them out.
+        """
+        super().__init_subclass__(**kwargs)
+        init = cls.__dict__.get("__init__")
+        if init is None:
+            return
+        signature = inspect.signature(init)
+        params = list(signature.parameters.values())
+        if not params or params[-1].kind is not inspect.Parameter.VAR_KEYWORD:
+            return
+        declared = {param.name for param in params}
+        inherited = [
+            param
+            for param in inspect.signature(super(cls, cls).__init__).parameters.values()
+            if param.kind is inspect.Parameter.KEYWORD_ONLY
+            and param.default is not inspect.Parameter.empty
+            and param.name not in declared
+        ]
+        init.__signature__ = signature.replace(parameters=[*params[:-1], *inherited])
+
+    @property
+    def persona(self) -> str:
+        """The composed persona text (explicit ``persona`` plus the pipeline fields)."""
+        return self._persona
 
     @property
     def name(self) -> str:
@@ -136,15 +196,7 @@ class HarnessAgent(Agent):
     # ------------------------------------------------------------------ #
 
     def observe(self, observation: str) -> None:
-        text = str(observation or "").strip()
-        if text:
-            self._pending_observations.append(text)
-            del self._pending_observations[: -self._observation_history]
-
-    def _drain_observations(self) -> str:
-        text = "\n".join(self._pending_observations)
-        self._pending_observations = []
-        return text
+        self._observations.add(observation)
 
     # ------------------------------------------------------------------ #
     # Acting
@@ -178,7 +230,7 @@ class HarnessAgent(Agent):
         return HarnessTurnRequest(
             agent_name=self._name,
             prompt=action_spec.prompt,
-            observations=self._drain_observations(),
+            observations=self._observations.drain(),
             surface=surface,
         )
 
@@ -211,8 +263,7 @@ class HarnessAgent(Agent):
     # ------------------------------------------------------------------ #
 
     def _act_probe(self, action_spec: ActionSpec) -> ActionOutput:
-        run_probe = getattr(self._adapter, "run_probe", None)
-        if self._probe_mode == "harness" and callable(run_probe):
+        if self._probe_mode == "harness":
             request = HarnessProbeRequest(
                 agent_name=self._name,
                 prompt=action_spec.prompt,
@@ -220,8 +271,10 @@ class HarnessAgent(Agent):
             )
             # One-shot answers are evaluation-style spend, not simulation turns.
             with self._proxy_phase("probe"):
-                answer = str(run_probe(request) or "")
-            return self._probe_answer_to_output(action_spec, answer)
+                answer = str(self._adapter.run_probe(request) or "")
+            # An unparseable answer raises (the probe runner records a failed probe)
+            # instead of being coerced to a default.
+            return typed_output_from_text(action_spec, answer)
         # Default 'model' mode: answer through our own LanguageModel with a summary of
         # the agent's state as context, so probe usage is fully telemetered.
         return self._call_model(self._probe_context(), action_spec)
@@ -242,39 +295,14 @@ class HarnessAgent(Agent):
         finally:
             route.phase = previous
 
-    def _probe_answer_to_output(self, action_spec: ActionSpec, answer: str) -> ActionOutput:
-        """Parse a free-text harness answer; an unparseable one raises (the probe runner
-        records it as a failed probe) instead of being coerced to a default.
-        """
-        output_type = action_spec.output_type
-        if output_type == OutputType.CHOICE:
-            choice = match_choice(answer, action_spec.options)
-            if choice is None:
-                raise ValueError(
-                    f"Harness probe answer names none or several of {list(action_spec.options)}: "
-                    f"{answer!r}"
-                )
-            return ActionOutput.choice_response(choice, raw=answer)
-        if output_type == OutputType.FLOAT:
-            value = parse_number(answer)
-            if value is None:
-                raise ValueError(f"Harness probe answer has no number: {answer!r}")
-            return ActionOutput.float_response(value, raw=answer)
-        if output_type == OutputType.STRUCTURED:
-            parsed = json.loads(answer)
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Harness probe answer is not a JSON object: {answer!r}")
-            return ActionOutput.structured_response(parsed, raw=answer)
-        return ActionOutput.from_text(answer, raw=answer)
-
     def _probe_context(self) -> str:
         parts: list[str] = []
         if self._persona:
             parts.append(self._persona)
         if self._last_turn_summary:
             parts.append(f"Your most recent activity: {self._last_turn_summary}")
-        if self._pending_observations:
-            parts.append("Recent observations:\n" + "\n".join(self._pending_observations[-5:]))
+        if len(self._observations):
+            parts.append("Recent observations:\n" + self._observations.text(last=5))
         return "\n\n".join(parts)
 
     # ------------------------------------------------------------------ #
@@ -285,7 +313,7 @@ class HarnessAgent(Agent):
         snapshot = getattr(self._adapter, "snapshot", None)
         adapter_state = dict(snapshot()) if callable(snapshot) else {}
         return {
-            "observations": list(self._pending_observations),
+            "observations": self._observations.items,
             "last_turn_summary": self._last_turn_summary,
             "adapter": adapter_state,
         }
@@ -293,9 +321,7 @@ class HarnessAgent(Agent):
     def set_state(self, state: dict[str, Any]) -> None:
         if not state:
             return
-        self._pending_observations = [str(item) for item in state.get("observations", [])][
-            -self._observation_history :
-        ]
+        self._observations.restore(state.get("observations", ()))
         self._last_turn_summary = str(state.get("last_turn_summary", "") or "")
         restore = getattr(self._adapter, "restore", None)
         adapter_state = state.get("adapter")

@@ -75,6 +75,23 @@ def policy_built_ins() -> dict[str, tuple[str, ...]]:
     return {role: tuple(sorted(values)) for role, values in catalogs.items()}
 
 
+def _policy_class(
+    slot_cfg: Mapping[str, Any] | None,
+    *,
+    built_ins: Mapping[str, type[Any]],
+    default_built_in: str,
+) -> type[Any]:
+    """The class a slot names (``class_path`` wins over ``built_in``), not instantiated."""
+    built_in, class_path, _ = slot_parts(slot_cfg or {})
+    if class_path:
+        return _load_class(class_path)
+    built_in = built_in or default_built_in
+    if built_in not in built_ins:
+        options = ", ".join(sorted(built_ins))
+        raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
+    return built_ins[built_in]
+
+
 def _build_policy(
     slot_cfg: Mapping[str, Any] | None,
     *,
@@ -90,16 +107,8 @@ def _build_policy(
     explicit ``params`` don't already set it, so custom ``class_path`` policies
     never have to declare parameters they don't use.
     """
-    built_in, class_path, params = slot_parts(slot_cfg or {})
-    if class_path:
-        cls = _load_class(class_path)
-    else:
-        built_in = built_in or default_built_in
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(f"Unknown built_in '{built_in}'. Available: {options}")
-        cls = built_ins[built_in]
-
+    _, _, params = slot_parts(slot_cfg or {})
+    cls = _policy_class(slot_cfg, built_ins=built_ins, default_built_in=default_built_in)
     if runtime_kwargs:
         # Inject only into explicitly named constructor params: a policy opts in
         # to an injection by declaring it (a bare **kwargs or no __init__ at all
@@ -109,6 +118,15 @@ def _build_policy(
             if key not in params and key in declared:
                 params[key] = value
     return _instantiate_with_supported_kwargs(cls, params, config_path=config_path)
+
+
+def turn_policy_class(slot_cfg: Mapping[str, Any] | None = None) -> type[Any]:
+    """The turn-policy class a slot selects, WITHOUT constructing it.
+
+    For reading class-level declarations (e.g. ``uses_finish_action``) at config
+    build time, before the engine builds the policy with its params.
+    """
+    return _policy_class(slot_cfg, built_ins=_TURN_BUILT_INS, default_built_in="single_action")
 
 
 def build_turn_policy(

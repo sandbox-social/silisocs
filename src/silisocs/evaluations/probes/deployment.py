@@ -13,7 +13,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from silisocs.evaluations.probes.agent_speech import _resolve_probe_class, deploy_probes
+from silisocs.evaluations.probes.agent_speech import deploy_probes
+from silisocs.evaluations.probes.types import build_probe, iter_probe_configs
 from silisocs.runtime.io import EventLogger
 from silisocs.simulation_engines.policies.factory import build_probe_schedule_policy
 from silisocs.simulation_engines.runtime_base import ProbeSchedulePolicy
@@ -209,27 +210,14 @@ class ProbeDeploymentOrchestrator:
         if self._cached_entries is not None:
             return self._cached_entries
         probe_lib_module = self._probes_config.get("probe_lib_module")
-        raw_probes = self._probes_config.get("probes", {})
-        if isinstance(raw_probes, Mapping):
-            probe_configs = list(raw_probes.values())
-        elif isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
-            probe_configs = list(raw_probes)
-        else:
-            probe_configs = []
         entries: list[_ProbeEntry] = []
-        for probe_config in probe_configs:
-            if not isinstance(probe_config, Mapping):
-                continue
-            probe_data = probe_config.get("probe_data", {})
-            if not isinstance(probe_data, Mapping):
-                probe_data = {}
-            probe_name = probe_config.get("probe_name") or probe_data.get("name")
+        for probe_config in iter_probe_configs(self._probes_config):
             # Resolve the effective policy FIRST (config-only, no probe object) so a
             # disabled probe stays dormant: it is never built, so a deliberately
             # disabled probe with an unimportable probe_type/lib does not abort the run.
-            label = str(probe_name or probe_config.get("probe_type", "probe"))
-            override = probe_config.get("deployment")
-            if isinstance(override, Mapping) and override:
+            label = probe_config.label
+            override = probe_config.deployment
+            if override:
                 policy = ProbeDeploymentPolicy.from_deployment_cfg(
                     {**self._global_deployment_cfg, **dict(override)},
                     context=f"probes.probes.{label}.deployment",
@@ -240,11 +228,7 @@ class ProbeDeploymentOrchestrator:
                 salt = ""
             if not policy.enabled:
                 continue
-            probe_class = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
-            probe_obj = probe_class(dict(probe_data))
-            if probe_name:
-                probe_obj.probe_name = str(probe_name)
-            entries.append(_ProbeEntry(probe_obj, policy, salt))
+            entries.append(_ProbeEntry(build_probe(probe_config, probe_lib_module), policy, salt))
         self._cached_entries = entries
         return entries
 
@@ -397,10 +381,9 @@ class ProbeDeploymentOrchestrator:
         for targets, probes in groups.values():
             deploy_probes(
                 targets,
-                self._probes_config,
+                probes,
                 self._probe_event_logger,
                 worker_limit=worker_limit,
-                prebuilt_probes=probes,
                 anchor=anchor,
             )
             probed.update(_agent_name(agent) for agent in targets)

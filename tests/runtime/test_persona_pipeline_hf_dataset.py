@@ -809,15 +809,11 @@ def test_fixed_action_set_renders_into_fixed_agent_plan() -> None:
 
     agents = _TestBuilder(world_cfg).build_agent_configs()
 
-    assert agents[0].params["fixed_action_plan"] == {
-        0: [
-            {
-                "action_type": "create_tweet",
-                "target_id": "",
-                "content": "Breaking: river cleanup",
-                "reasoning": "Fixed action set item.",
-                "tool_kwargs": {"status": "Breaking: river cleanup"},
-            }
-        ]
-    }
-    assert agents[0].params["emit_finished_on_episode_end"] is True
+    # The builder passes the rendered block for every class (no class-path compare);
+    # FixedAgent builds its own plan from it.
+    fixed_action = agents[0].params["fixed_action"]
+    assert "fixed_action_plan" not in agents[0].params
+    assert fixed_action["actions"] == [
+        {"action": "create_tweet", "args": {"status": "Breaking: river cleanup"}}
+    ]
+    assert fixed_action["on_exhaustion"] == "finish"

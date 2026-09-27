@@ -12,8 +12,28 @@ from __future__ import annotations
 
 from typing import Any
 
+from silisocs.evaluations.probe_scoring import PROBE_FILTER_BY_MODE
+
 #: Placeholder for the study's resolved Python interpreter.
 PYTHON_TOKEN = "{python}"
+
+
+def _default_evaluator_preset(mode: str) -> dict[str, Any]:
+    """The preset running ``default_evaluators --mode <mode>`` into ``<mode>_detailed.json``."""
+    return {
+        "command": [
+            PYTHON_TOKEN,
+            "-m",
+            "silisocs.evaluations.default_evaluators",
+            "--mode",
+            mode,
+        ],
+        "input_mode": "run_dir",
+        "run_dir_arg": "--run-dir",
+        "output_arg": "--output",
+        "output_subpath": f"{mode}_detailed.json",
+    }
+
 
 BUILTIN_EVAL_PRESETS: dict[str, dict[str, Any]] = {
     "builtin.activity_summary": {
@@ -36,83 +56,11 @@ BUILTIN_EVAL_PRESETS: dict[str, dict[str, Any]] = {
         "output_arg": "--output",
         "output_subpath": "probe_summary.json",
     },
-    "builtin.action_metrics_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "action_metrics",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "action_metrics_detailed.json",
-    },
-    "builtin.probe_metrics_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "probe_metrics",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_metrics_detailed.json",
-    },
-    "builtin.probe_binary_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "probe_binary",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_binary_detailed.json",
-    },
-    "builtin.probe_numeric_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "probe_numeric",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_numeric_detailed.json",
-    },
-    "builtin.probe_choice_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "probe_choice",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_choice_detailed.json",
-    },
-    "builtin.probe_freetext_detailed": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            "probe_freetext",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_freetext_detailed.json",
+    "builtin.action_metrics_detailed": _default_evaluator_preset("action_metrics"),
+    # One detailed preset per probe evaluator mode: probe_metrics (all kinds),
+    # then one per analysis kind — generated from PROBE_ANALYSIS_KINDS.
+    **{
+        f"builtin.{mode}_detailed": _default_evaluator_preset(mode) for mode in PROBE_FILTER_BY_MODE
     },
     "builtin.study_eval": {
         "command": [PYTHON_TOKEN, "./eval.py"],

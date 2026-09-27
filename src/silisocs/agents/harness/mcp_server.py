@@ -49,12 +49,13 @@ class OpenClawMcpTools:
             return []
         return [_to_mcp_tool(schema) for schema in surface.schemas()]
 
-    def call_tool(self, agent_name: str, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
-        """Execute one tool; return (text_result, is_error)."""
-        surface = self._registry.get(agent_name)
-        if surface is None:
-            return ("No active tool surface for this agent's turn.", True)
-        call = surface.execute(str(name), dict(arguments or {}))
+    def call_tool(self, agent_name: str, name: str, arguments: Any) -> tuple[str, bool]:
+        """Execute one tool; return (text_result, is_error).
+
+        Routed through :meth:`SurfaceRegistry.execute`, so a call outside the agent's
+        turn or with non-object arguments is counted as a harness tool failure.
+        """
+        call = self._registry.execute(agent_name, str(name), arguments)
         return (call.result, not call.ok)
 
     def handle_rpc(self, request: dict[str, Any], *, agent_name: str) -> dict[str, Any]:
@@ -85,7 +86,7 @@ class OpenClawMcpTools:
             return {"tools": self.list_tools(agent_name)}
         if method == "tools/call":
             text, is_error = self.call_tool(
-                agent_name, str(params.get("name") or ""), params.get("arguments") or {}
+                agent_name, str(params.get("name") or ""), params.get("arguments")
             )
             return {"content": [{"type": "text", "text": text}], "isError": is_error}
         return None

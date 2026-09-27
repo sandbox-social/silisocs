@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 from collections.abc import Mapping, Sequence
@@ -9,12 +10,12 @@ from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from silisocs.environments.backends.factory import resolve_backend_db_path
-from silisocs.runtime.class_loading import slot_parts
+from silisocs.environments.backends.factory import resolve_backend_class, resolve_backend_db_path
 from silisocs.runtime.configuration.projection import (
     RuntimeProjection,
     normalize_action_mode,
     normalize_tool_calling_mode,
+    selected_resolve_class,
     validate_resolve_tool_calling,
 )
 from silisocs.runtime.configuration.validation import (
@@ -24,6 +25,7 @@ from silisocs.runtime.configuration.validation import (
     validate_runtime_structure,
 )
 from silisocs.runtime.construction.specs import GameMasterConfig
+from silisocs.simulation_engines.policies.factory import turn_policy_class
 from silisocs.simulation_engines.policies.routers import BranchSpec
 
 DEFAULT_FLOW_TAG = "default"
@@ -125,13 +127,14 @@ def _gm_components_cfg(cfg: DictConfig) -> dict[str, Any]:
     return components
 
 
-def _may_run_open_ended(cfg: DictConfig, gm_name: str) -> bool:
-    """Whether any turn policy that can drive ``gm_name`` is the built-in ``open_ended``.
+def _may_use_finish_action(cfg: DictConfig, gm_name: str) -> bool:
+    """Whether any turn policy that can drive ``gm_name`` declares ``uses_finish_action``.
 
     Covers the global policy, this GM's ``gm_turn_policies`` entry, every per-flow
     policy (a flow may hop onto any GM), and ``set_turn_policy`` interventions that
     can reach this GM — the FINISHED control action must stay callable for all of
-    them, not only when the global policy is open_ended.
+    them. Each slot's policy class (built-in or ``class_path``) is asked for the
+    flag, so a custom multi-action policy keeps FINISHED by declaring it.
     """
     step_params = _plain_mapping(OmegaConf.select(cfg, "sim.engine.step.params", default={}))
     slots: list[Any] = [
@@ -146,8 +149,13 @@ def _may_run_open_ended(cfg: DictConfig, gm_name: str) -> bool:
         for action in dict(entry or {}).get("actions") or []:
             if action.get("kind") == "set_turn_policy" and action.get("gm") in (None, gm_name):
                 slots.append(action.get("slot"))
-    # (built_in, class_path): a class_path wins, so only a bare open_ended counts.
-    return any(slot_parts(slot)[:2] == ("open_ended", "") for slot in slots if slot is not None)
+    # Read the class-level flag without constructing the policy: the engine builds
+    # (and validates the params of) each policy later.
+    return any(
+        bool(getattr(turn_policy_class(slot), "uses_finish_action", False))
+        for slot in slots
+        if slot is not None
+    )
 
 
 def _backend_config(
@@ -260,7 +268,7 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
             path="env.gm",
         ),
         "index": 0,
-        "resolve_path": "env.gm.components.resolve.built_in",
+        "resolve_path": "env.gm.components.resolve",
     }
 
     gm_orchestration_cfg = getattr(cfg.env, "gm_orchestration", None)
@@ -337,7 +345,7 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
                     path=f"env.gm_orchestration.gms[{idx}]",
                 ),
                 "index": idx,
-                "resolve_path": (f"env.gm_orchestration.gms[{idx}].components.resolve.built_in"),
+                "resolve_path": f"env.gm_orchestration.gms[{idx}].components.resolve",
             }
         )
         if not spec["gm_name"]:
@@ -572,7 +580,7 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             str(spec["gm_name"]),
             {
                 **_backend_config(cfg, spec["backend"], path=str(spec["backend_path"])),
-                "keep_finished": _may_run_open_ended(cfg, str(spec["gm_name"])),
+                "keep_finished": _may_use_finish_action(cfg, str(spec["gm_name"])),
             },
         )
         for spec in gm_specs
@@ -599,12 +607,19 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             normalize_tool_calling_mode(spec.get("tool_calling_mode"))
             or projection.tool_calling_mode
         )
-        resolve_built_in, resolve_class_path, _ = slot_parts(gm_components_cfg.get("resolve") or {})
+        _, resolve_class = selected_resolve_class(
+            gm_components_cfg.get("resolve"),
+            backend=functools.partial(
+                resolve_backend_class,
+                str(spec["backend"].get("type") or ""),
+                class_path=spec["backend"].get("class_path") or None,
+            ),
+            action_mode=eff_action_mode,
+        )
         validate_resolve_tool_calling(
             tool_calling_mode=eff_tool_calling_mode,
-            resolve_built_in=resolve_built_in or "parsed_action",
+            resolve_class=resolve_class,
             resolve_path=str(spec["resolve_path"]),
-            resolve_class_path=resolve_class_path,
         )
         action_prompt = _build_action_prompt(
             cfg,

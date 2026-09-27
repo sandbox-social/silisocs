@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
-from silisocs.agents.harness.base import HarnessAgent, compose_persona
+from silisocs.agents.harness.base import HarnessAgent
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.types import HarnessTurnResult
 from silisocs.runtime.language_models import LanguageModel
@@ -128,45 +128,18 @@ class FakeHarnessAgent(HarnessAgent):
         model: LanguageModel,
         *,
         name: str,
-        persona: str = "",
-        probe_mode: str = "model",
         script: Sequence[Mapping[str, Any]] | None = None,
         post_content: str = "Hello from a scripted harness agent.",
         read_first: bool = True,
         final_text: str = "",
-        observation_history: int | None = 100,
-        context: str = "",
-        world_context: str = "",
-        bio: str = "",
-        goal: str = "",
-        style: str = "",
-        instructions: str = "",
-        shared_memories: Sequence[str] = (),
-        specific_memories: Sequence[str] = (),
+        **harness: Any,
     ) -> None:
-        # The persona-pipeline fields fold into the harness persona, seeded from the
-        # same declarative data native agents use.
+        # ``**harness`` = HarnessAgent's own params (persona fields, probe_mode,
+        # observation_history), published in this signature by HarnessAgent.
         adapter = FakeHarnessAdapter(
             script=script,
             post_content=post_content,
             read_first=read_first,
             final_text=final_text,
         )
-        super().__init__(
-            model,
-            name=name,
-            adapter=adapter,
-            persona=compose_persona(
-                persona,
-                context=context,
-                world_context=world_context,
-                bio=bio,
-                goal=goal,
-                style=style,
-                instructions=instructions,
-                shared_memories=shared_memories,
-                specific_memories=specific_memories,
-            ),
-            probe_mode=probe_mode,
-            observation_history=observation_history,
-        )
+        super().__init__(model, name=name, adapter=adapter, **harness)

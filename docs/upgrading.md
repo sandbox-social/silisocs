@@ -510,6 +510,32 @@ config keeps its behavior.
   offered tool whose required parameters are all strings (filled with
   `text_response`) and raises when none qualifies, instead of always calling
   `create_tweet`.
+- **Component capabilities are declared flags.** Declare
+  `required_backend = SocialBackendApp` instead of `requires_social_backend = True`
+  (still honoured, with a `DeprecationWarning`); a custom resolver that reads
+  `OutputType.TOOL_CALLS` declares `consumes_tool_calls = True` (custom `class_path`
+  resolves are now validated against `sim.tool_calling.mode`); a custom turn
+  policy that ends turns on FINISHED declares `uses_finish_action = True`.
+  `validate_resolve_tool_calling` takes `resolve_class=` instead of
+  `resolve_built_in=` / `resolve_class_path=`.
+- **Fixed-action-set args are passed verbatim.** Under the `parsed_action` text
+  format, spell `content:` / `target_id:` (the old `status:` / `post_id:` renaming
+  is gone); tool calls use the args as given. `FixedActionBuilder.
+  normalize_fixed_action_plan` moved to `silisocs.agents.fixed.plan_from_action_list`.
+- **Concordia prefab path.** `silisocs.agents.concordia.ConcordiaAgent` moved to
+  `silisocs.adapters.concordia.prefab.ConcordiaAgent` (the old path re-exports it), which declares `silisocs_compat = "concordia"`.
+  A Concordia result that names an invalid choice or no number now raises instead
+  of silently becoming free text. `get_last_log()` was removed from the native,
+  fixed and Concordia agents (nothing read it).
+- **Custom LLM providers inherit telemetry and retries.** Private reads of
+  `_model_name`, `_retry_history` or `_max_retries` are gone: use `model_name`,
+  `retry_history()`, `max_retries`. A provider that should serve harness agents
+  returns a `ChatEndpoint` from `chat_endpoint()` instead of subclassing
+  `OpenAILanguageModel`.
+- **Probe rows are self-describing.** New `probe_events.jsonl` rows carry
+  `probe_class`, `analysis_kind` and `choices`; detailed probe payloads report
+  `filter_analysis_kind` (was `filter_probe_type`). `deploy_probes` takes built
+  probe objects (the `prebuilt_probes=` parameter is gone).
 - **NativeAgent prompts changed — runs are not reproducible against 0.4.0.** An
   observation now enters memory only when it scrolls out of the "Recent
   observations" window (`observation_history`), so the Memory section no longer

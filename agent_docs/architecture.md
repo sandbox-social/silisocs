@@ -433,7 +433,7 @@ Common native classes:
 |---|---|
 | `silisocs.agents.native.NativeAgent` | Normal LLM-driven social agents |
 | `silisocs.agents.fixed.FixedAgent` | Deterministic scripted agents |
-| `silisocs.agents.concordia.ConcordiaAgent` with `compat: concordia` | Explicit legacy compatibility |
+| `silisocs.adapters.concordia.prefab.ConcordiaAgent` with `compat: concordia` (the class declares `compat`; the old `silisocs.agents.concordia` path re-exports it) | Explicit legacy compatibility |
 
 Native agents receive typed observations and call `Agent._call_model(context,
 action_spec)` inside their `act(...)` method. Concordia compatibility is wrapped

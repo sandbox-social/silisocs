@@ -504,13 +504,19 @@ fixed_action_sets:
       actions:
         - action: create_tweet
           args:
-            status: "Breaking: {topic}"
+            content: "Breaking: {topic}"
           weight: 1.0
         - action: create_tweet
           args:
-            status: "Update on {topic}"
+            content: "Update on {topic}"
           weight: 1.0
 ```
+
+Under the default `parsed_action` format a fixed action's `args` fill only
+`content`, `target_id`, and `reasoning`; any other key raises (the text format
+has no field for it). Under tool calling (`sim.tool_calling.mode: single|multi`)
+or the `generic` format, `args` pass to the action verbatim, so they may use the
+action's own parameter names.
 
 ---
 

@@ -21,6 +21,7 @@ from silisocs.agents.harness.base import HarnessAgent
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.hermes import HermesAdapter, HermesAgent, _silisocs_action
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
 
 
 class _FakeAIAgent:
@@ -153,7 +154,7 @@ def test_tool_handler_without_active_surface_is_refused_and_counted() -> None:
 
 def test_hermes_agent_is_harness_agent_and_composes_persona() -> None:
     class _Model:
-        _model_name = "gpt-4o-mini"
+        model_name = "gpt-4o-mini"
 
     agent = HermesAgent(
         _Model(),
@@ -165,3 +166,22 @@ def test_hermes_agent_is_harness_agent_and_composes_persona() -> None:
     assert isinstance(agent, HarnessAgent)
     assert "Alice is a teacher." in agent._persona
     assert "Loves civics." in agent._persona
+
+
+@pytest.mark.parametrize(
+    ("model_factory", "hermes_model", "expected"),
+    [
+        # Regression: ``model_name`` falls back to the class name, so a scripted model
+        # used to hand Hermes the bogus id "ScriptedLanguageModel".
+        (ScriptedLanguageModel, None, "gpt-4o-mini"),
+        (lambda: OpenAILanguageModel("my-served-model", api_key="k"), None, "my-served-model"),
+        (lambda: OpenAILanguageModel("my-served-model", api_key="k"), "override", "override"),
+    ],
+)
+def test_hermes_model_id_comes_from_the_endpoint(
+    model_factory: Any, hermes_model: str | None, expected: str
+) -> None:
+    agent = HermesAgent(
+        model_factory(), name="Alice", hermes_model=hermes_model, aiagent_factory=_FakeAIAgent
+    )
+    assert agent._adapter._model_name == expected

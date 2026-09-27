@@ -121,6 +121,16 @@ def test_probe_entry_without_probe_type_raises() -> None:
         validate_cross_references(cfg)
 
 
+def test_probe_entry_with_only_a_class_path_passes() -> None:
+    cfg = _cfg()
+    OmegaConf.update(
+        cfg,
+        "eval.probes.probes",
+        {"vote": {"class_path": "my_probes.VoteProbe", "probe_data": {"name": "Vote"}}},
+    )
+    validate_cross_references(cfg)
+
+
 def test_disabled_probe_stub_without_probe_type_passes() -> None:
     """The deployer skips a disabled entry before reading `probe_type`; so does this.
 

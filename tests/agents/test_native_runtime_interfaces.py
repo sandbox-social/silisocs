@@ -326,7 +326,7 @@ def test_concordia_agent_compat_builds_through_adapter() -> None:
     from silisocs.adapters.concordia import ConcordiaAgentAdapter
 
     spec = AgentConfig(
-        class_path="silisocs.agents.concordia.ConcordiaAgent",
+        class_path="silisocs.adapters.concordia.prefab.ConcordiaAgent",
         params={
             "name": "Alice",
             "context": "Alice is a compat test participant.",
@@ -356,7 +356,7 @@ def test_concordia_agent_compat_supports_associative_memory() -> None:
     from silisocs.adapters.concordia import ConcordiaAgentAdapter
 
     spec = AgentConfig(
-        class_path="silisocs.agents.concordia.ConcordiaAgent",
+        class_path="silisocs.adapters.concordia.prefab.ConcordiaAgent",
         params={
             "name": "Alice",
             "context": "Alice is a compat associative-memory participant.",
@@ -381,7 +381,7 @@ def test_concordia_agent_compat_supports_associative_memory() -> None:
 def test_concordia_agent_compat_rejects_unknown_memory_backend() -> None:
     pytest.importorskip("concordia")
     spec = AgentConfig(
-        class_path="silisocs.agents.concordia.ConcordiaAgent",
+        class_path="silisocs.adapters.concordia.prefab.ConcordiaAgent",
         params={"name": "Alice", "memory_backend": "mystery"},
         compat="concordia",
     )
@@ -398,7 +398,7 @@ def test_concordia_agent_compat_rejects_unknown_memory_backend() -> None:
 def test_concordia_agent_requires_explicit_compat() -> None:
     pytest.importorskip("concordia")
     spec = AgentConfig(
-        class_path="silisocs.agents.concordia.ConcordiaAgent",
+        class_path="silisocs.adapters.concordia.prefab.ConcordiaAgent",
         params={"name": "Alice"},
     )
 
@@ -484,11 +484,11 @@ def test_observation_window_actually_trims_to_the_configured_size() -> None:
     agent = NativeAgent(name="A", model=NoLanguageModel(), observation_history=2)
     for text in ("one", "two", "three"):
         agent.observe(text)
-    assert agent._observations == ["two", "three"]
+    assert agent.get_state()["observations"] == ["two", "three"]
 
 
 def test_history_size_helper_matches_the_agent_rule() -> None:
-    from silisocs.agents.native import history_size
+    from silisocs.agents.base_agent import history_size
 
     assert history_size(None, 100) == 100
     assert history_size(0, 100) == 1
@@ -506,7 +506,7 @@ def test_concordia_prefab_resolves_observation_history_like_the_native_agent() -
     pytest.importorskip("concordia")
 
     from silisocs.adapters.concordia import make_concordia_memory_bank, observation
-    from silisocs.agents.concordia import ConcordiaAgent
+    from silisocs.adapters.concordia.prefab import ConcordiaAgent
     from silisocs.runtime.language_models import NoLanguageModel
 
     def _history(**params: object) -> int:

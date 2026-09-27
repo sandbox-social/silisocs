@@ -85,6 +85,7 @@ from silisocs.runtime.execution.resume import (
 )
 from silisocs.runtime.execution.run_events import RunEventLog
 from silisocs.runtime.io import close_jsonl_writers, configure_logging, redact_secrets
+from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.plugins import load_plugins
 from silisocs.runtime.telemetry import (
     SimMetricsCollector,
@@ -766,13 +767,10 @@ def _construct_runtime(
 
 
 def _share_agent_names(models: dict[str, Any], agent_names: list[str]) -> None:
-    """Tell each model that tracks agent names (e.g. scripted providers) the full roster."""
+    """Hand every language model the run's full roster (``LanguageModel.set_agent_roster``)."""
     for built_model in models.values():
-        if hasattr(built_model, "agent_names"):
-            built_model.agent_names = list(agent_names)
-        rebuild_index = getattr(built_model, "_rebuild_agent_name_index", None)
-        if callable(rebuild_index):
-            rebuild_index()
+        if isinstance(built_model, LanguageModel):
+            built_model.set_agent_roster(list(agent_names))
 
 
 def _attach_harness_proxy(
@@ -790,7 +788,7 @@ def _attach_harness_proxy(
     if harness_proxy is not None:
         teardown.callback(harness_proxy.stop)
     for usage_model in harness_usage_models(harness_proxy):
-        runtime.models[f"harness::{getattr(usage_model, '_model_name', 'model')}"] = usage_model
+        runtime.models[f"harness::{usage_model.model_name}"] = usage_model
 
 
 def _attach_probe_runner(cfg: DictConfig, sim_engine: Any, output_dir: str) -> None:

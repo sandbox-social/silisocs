@@ -480,10 +480,21 @@ Study-local script:
 - `builtin.study_eval` runs the study directory's own `eval.py` (contract:
   [Study Schema](study_schema.md#the-evalpy-contract))
 
-Detailed probe evaluators also generate probe-type-specific PNG plots in
-`*_plots/` directories next to each evaluator JSON output, and use
-`effective_config.yaml` to map probe labels to configured probe types when
-available.
+Detailed probe evaluators also generate PNG plots (choice/binary shares, numeric
+means, free-text word counts) in `*_plots/` directories next to each evaluator
+JSON output.
+
+`builtin.probe_<kind>_detailed` restricts scoring to probes whose declared
+`analysis_kind` is `<kind>` (`binary`, `numeric`, `choice`, `freetext`) — so a
+custom probe class declaring `analysis_kind = "binary"` is scored by
+`builtin.probe_binary_detailed` exactly like `BinaryProbe`. The kind is read from
+each probe row: the runtime stamps `probe_class`, `analysis_kind` and, for choice
+probes, `choices` into every row's `data`, so evaluation needs neither the run's
+config nor its `probe_lib_module`. Only runs written before rows carried these
+fields fall back to `effective_config.yaml` (label → configured `probe_type`,
+importing `probe_lib_module`) and, for undeclared labels, to guessing the kind
+from the answer. The payload's `filter_analysis_kind` names the kind a mode kept
+(`null` for `probe_metrics`).
 
 ### The `{python}` token in evaluator commands
 

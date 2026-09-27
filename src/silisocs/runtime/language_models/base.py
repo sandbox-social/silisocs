@@ -2,16 +2,42 @@
 
 import asyncio
 import contextvars
+import os
+import random
+import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, TypeVar
 
+from silisocs.runtime.language_models.telemetry import ModelTelemetry
 from silisocs.runtime.types import ToolCall
 
 DEFAULT_MAX_TOKENS = 1200
 DEFAULT_TERMINATORS: Collection[str] | None = ()
 DEFAULT_TIMEOUT_SECONDS = 60.0
 _TURN_FIELDS = ("agent_name", "episode_idx", "phase", "tag")
+# Retry-loop defaults, each overridable per run by its environment variable.
+_RETRY_SETTINGS: dict[str, tuple[str, float, type]] = {
+    "_max_retries": ("SIM_LLM_MAX_RETRIES", 50, int),
+    "_backoff_base_seconds": ("SIM_LLM_BACKOFF_BASE_SECONDS", 5, float),
+    "_backoff_max_seconds": ("SIM_LLM_BACKOFF_MAX_SECONDS", 30.0, float),
+}
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class ChatEndpoint:
+    """An OpenAI-compatible chat-completions endpoint a model can be reached at.
+
+    ``base_url`` is the API root (``.../v1``). The key is kept out of ``repr`` so an
+    endpoint can never leak it through a log line or an error message.
+    """
+
+    base_url: str
+    api_key: str = field(default="", repr=False)
+    model: str = ""
 
 
 class InvalidResponseError(RuntimeError):
@@ -24,7 +50,57 @@ class LanguageModel(ABC):
     Subclasses must implement :meth:`sample_text`. All other sampling methods
     have default implementations that delegate to ``sample_text`` or raise
     ``NotImplementedError`` for capabilities the provider may not support.
+
+    The base also owns what every provider shares, so a custom provider inherits it
+    without calling ``super().__init__``: per-turn runtime context, the telemetry
+    buckets the run summary reads (:meth:`get_usage_counters`,
+    :meth:`get_retry_counters`; record into them with :meth:`_record_token_usage`
+    / :meth:`_record_missing_usage`), and the bounded retry loop
+    (:meth:`_retry_request`, with :meth:`_is_retryable` / :meth:`_retry_delay` as
+    hooks). Override :attr:`model_name`, :meth:`chat_endpoint` (harness-agent
+    support) and :meth:`set_agent_roster` when they apply.
     """
+
+    #: A model that never leaves the process (scripted/disabled dry runs). Harness
+    #: agents on an offline model get a deterministic scripted proxy upstream.
+    offline: ClassVar[bool] = False
+    # Model-wide telemetry phase the engine brackets around a probe/action sweep.
+    _retry_phase: str = "other"
+    # Retry settings; ``None`` resolves from the environment on first use.
+    _max_retries: int | None = None
+    _backoff_base_seconds: float | None = None
+    _backoff_max_seconds: float | None = None
+
+    # --- Identity and capabilities --------------------------------------------
+
+    @property
+    def model_name(self) -> str:
+        """The label run summaries report this model under (default: the class name).
+
+        Assignable, so a provider's ``self.model_name = model_name`` just works.
+        """
+        return str(self.__dict__.get("_model_name") or type(self).__name__)
+
+    @model_name.setter
+    def model_name(self, value: str) -> None:
+        self._model_name = str(value)
+
+    def chat_endpoint(self) -> "ChatEndpoint | None":
+        """The OpenAI-compatible endpoint this model calls, or ``None`` if it has none.
+
+        Harness agents route their own model traffic through the Model Proxy, which
+        forwards to this endpoint; a provider that speaks OpenAI-compatible HTTP
+        without subclassing ``OpenAILanguageModel`` returns its endpoint here.
+        """
+        return None
+
+    def set_agent_roster(self, names: Sequence[str]) -> None:
+        """Receive the run's full agent roster once agents are built.
+
+        The default keeps it on ``agent_names`` (what custom providers read); a
+        subclass that indexes the roster extends this with ``super()``.
+        """
+        self.agent_names = list(names)
 
     @abstractmethod
     def sample_text(
@@ -155,6 +231,156 @@ class LanguageModel(ABC):
         """Async twin of :meth:`sample_structured`; default runs it on a helper thread."""
         return await asyncio.to_thread(self.sample_structured, prompt, schema, **kwargs)
 
+    # --- Telemetry ------------------------------------------------------------
+    # One ModelTelemetry per model (created lazily). Calls book into the calling
+    # turn's phase (the engine stamps it per turn), else the model-wide phase.
+
+    @property
+    def telemetry(self) -> ModelTelemetry:
+        """The usage/retry buckets this model books into."""
+        telemetry = self.__dict__.get("_telemetry")
+        if telemetry is None:
+            telemetry = self.__dict__.setdefault("_telemetry", ModelTelemetry())
+        return telemetry
+
+    def set_retry_phase(self, phase: str) -> None:
+        """Set the model-wide phase (probe/action/other) calls outside a turn book into."""
+        normalized = str(phase).strip().lower()
+        self._retry_phase = normalized if normalized in {"probe", "action"} else "other"
+
+    def _accounting_phase(self) -> str:
+        """The phase this call books into: the turn's phase, else the model-wide one.
+
+        An unbucketed phase such as ``routing`` counts as ``other``.
+        """
+        return self.runtime_context().get("phase") or self._retry_phase
+
+    def _record_token_usage(
+        self, prompt_tokens: int, completion_tokens: int, *, total_tokens: int | None = None
+    ) -> None:
+        """Book one call's provider-reported token usage."""
+        self.telemetry.record_usage(
+            prompt_tokens,
+            completion_tokens,
+            total_tokens=total_tokens,
+            phase=self._accounting_phase(),
+        )
+
+    def _record_missing_usage(self) -> None:
+        """Book one call whose provider reported no token usage."""
+        self.telemetry.record_call_without_usage(phase=self._accounting_phase())
+
+    def _record_retry_outcome(self, retries: int, success: bool) -> None:
+        """Book one finished call (retries taken, success) — the retry loop does this."""
+        self.telemetry.record_retry(retries, success=success, phase=self._accounting_phase())
+
+    def get_usage_counters(self, phase: str = "all") -> dict[str, int]:
+        """Token totals for a phase (probe/action/other) or the run total ('all')."""
+        return self.telemetry.get_usage_counters(phase)
+
+    def get_retry_counters(self, phase: str = "all") -> dict[str, int]:
+        """``calls_total``/``failed_calls_total``/``retries_total`` for a phase or 'all'."""
+        return self.telemetry.get_retry_counters(phase)
+
+    def retry_history(self) -> list[int]:
+        """Retries per call over the most recent calls (rolling window)."""
+        return self.telemetry.retry_history()
+
+    @property
+    def max_retries(self) -> int | None:
+        """The retry budget, or ``None`` for a model that never ran the retry loop."""
+        return self._max_retries
+
+    # --- Bounded retry loop ------------------------------------------------------
+    # Transient failures back off exponentially (with jitter) and retry up to
+    # ``SIM_LLM_MAX_RETRIES`` times; permanent ones raise at once. Every finished
+    # call — success, permanent failure, exhaustion — is booked in the telemetry.
+
+    def _configure_retries(self) -> None:
+        """Resolve every unset retry setting from its environment variable now."""
+        for attr, (env_var, default, kind) in _RETRY_SETTINGS.items():
+            if getattr(self, attr, None) is None:
+                setattr(self, attr, kind(os.getenv(env_var, default)))
+
+    def _retry_setting(self, attr: str) -> Any:
+        if getattr(self, attr, None) is None:
+            self._configure_retries()
+        return getattr(self, attr)
+
+    def _is_retryable(self, exc: Exception, *, catch_all: bool) -> bool:
+        """Whether a failed attempt is worth retrying (hook).
+
+        ``catch_all`` marks calls whose failures include unparsable replies worth
+        re-asking. The default retries those, plus connection/timeout errors;
+        providers override this with their client's transient error types.
+        """
+        return catch_all or isinstance(exc, (ConnectionError, TimeoutError))
+
+    def _retry_delay(self, attempt: int) -> float:
+        """Seconds to wait before retry ``attempt + 1`` (hook): capped exponential + jitter."""
+        base = float(self._retry_setting("_backoff_base_seconds"))
+        cap = float(self._retry_setting("_backoff_max_seconds"))
+        return min(base * (2**attempt), cap) + random.uniform(0, base)
+
+    def _backoff_or_fail(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> float:
+        """Return the delay before retrying ``exc``; raise it (or exhaustion) instead.
+
+        A permanent failure re-raises at once; once retries are exhausted a
+        ``RuntimeError`` chained to the last failure is raised. Both count as a failed
+        call. Shared by the sync and async retry loops.
+        """
+        if not self._is_retryable(exc, catch_all=catch_all):
+            self._record_retry_outcome(attempt, success=False)
+            raise exc
+        print(f"{label} error (attempt {attempt + 1}): {exc}")
+        max_retries = int(self._retry_setting("_max_retries"))
+        if attempt >= max_retries:
+            self._record_retry_outcome(attempt, success=False)
+            raise RuntimeError(
+                f"{label} failed after bounded retries. "
+                f"max_retries={max_retries}, model={self.model_name}"
+            ) from exc
+        return self._retry_delay(attempt)
+
+    def _retry_request(
+        self, attempt_fn: Callable[[int], _T], *, label: str = "LLM call", catch_all: bool = False
+    ) -> _T:
+        """Run ``attempt_fn(attempt)`` under the bounded retry loop; book the outcome.
+
+        ``attempt_fn`` performs one request attempt (``attempt`` is 0-based) and
+        returns its result; raising retries or fails per :meth:`_is_retryable`. A
+        success is booked with the retries it took.
+        """
+        for attempt in range(int(self._retry_setting("_max_retries")) + 1):
+            try:
+                result = attempt_fn(attempt)
+            except Exception as exc:
+                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
+            else:
+                self._record_retry_outcome(attempt, success=True)
+                return result
+            time.sleep(delay)
+        raise RuntimeError(f"{label} did not produce a response.")  # defensive backstop
+
+    async def _retry_request_async(
+        self,
+        attempt_fn: Callable[[int], Awaitable[_T]],
+        *,
+        label: str = "LLM call",
+        catch_all: bool = False,
+    ) -> _T:
+        """Async twin of :meth:`_retry_request`: sleeps suspend instead of blocking."""
+        for attempt in range(int(self._retry_setting("_max_retries")) + 1):
+            try:
+                result = await attempt_fn(attempt)
+            except Exception as exc:
+                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
+            else:
+                self._record_retry_outcome(attempt, success=True)
+                return result
+            await asyncio.sleep(delay)
+        raise RuntimeError(f"{label} did not produce a response.")  # defensive backstop
+
     # --- Per-turn runtime context -------------------------------------------
     # The engine stamps each turn's identity (agent, episode, phase, tag) on the
     # model before the turn and clears it after. It lives per thread AND per
@@ -204,6 +430,8 @@ class LanguageModel(ABC):
 
 class NoLanguageModel(LanguageModel):
     """Deterministic no-op model for tests and dry runs."""
+
+    offline: ClassVar[bool] = True
 
     def sample_text(self, prompt: str, **kwargs: Any) -> str:
         del prompt, kwargs

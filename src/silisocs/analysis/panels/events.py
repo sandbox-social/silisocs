@@ -9,7 +9,7 @@ from typing import Any
 from silisocs.analysis.inputs import event_frame, probe_frame
 from silisocs.analysis.panel import Control, Figure, Panel, register_panel
 from silisocs.analysis.panels._shared import episode_of
-from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
+from silisocs.evaluations.probe_scoring import ProbeTyping
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 from silisocs.runtime.text import normalize_binary, parse_number
 
@@ -89,20 +89,25 @@ class ProbeDistributionPanel(Panel):
 
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Figure:
         assert isinstance(artifact, RunArtifact)
-        grouped: dict[str, list[tuple[int, str, Any]]] = defaultdict(list)
+        # Each row is typed from its own stamped declaration (older runs fall
+        # back to the run's config inside ProbeTyping), like the study evaluators.
+        typing = ProbeTyping(artifact.run_dir)
+        grouped: dict[str, list[tuple[int, str, Any, str | None]]] = defaultdict(list)
         for event in probe_frame(artifact):
-            grouped[event.probe].append((event.episode, event.agent, event.value))
+            grouped[event.probe].append(
+                (event.episode, event.agent, event.value, typing.of(event.raw).kind)
+            )
         selected = str(params.get("probe") or next(iter(sorted(grouped)), ""))
         requested_step = params.get("step")
-        records = [
-            (episode, agent, value)
-            for episode, agent, value in grouped.get(selected, [])
-            if requested_step is None or episode == int(requested_step)
+        rows = [
+            row
+            for row in grouped.get(selected, [])
+            if requested_step is None or row[0] == int(requested_step)
         ]
         # Scored like the study evaluators: numeric probes (whose answers are
         # logged as strings such as "7") are parsed, binary answers normalized.
-        type_map = load_probe_type_map(artifact.run_dir)
-        kinds = [probe_kind(selected, value, type_map) for _, _, value in records]
+        records = [(episode, agent, value) for episode, agent, value, _ in rows]
+        kinds = [kind for *_, kind in rows]
         numeric = [
             number
             for (_, _, value), kind in zip(records, kinds, strict=True)

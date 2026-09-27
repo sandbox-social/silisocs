@@ -88,8 +88,13 @@ def test_fixed_agent_reads_the_stamped_format_not_the_prompt() -> None:
     text = FixedAgent(name="A", fixed_action_plan=plan).act(stamped).text
     assert text.startswith("ACTION: announce\nheadline: h")
 
+    # Unstamped means parsed_action, whose text format has no field for `headline`:
+    # it raises instead of running `announce` with an empty CONTENT.
     unstamped = ActionSpec(prompt="Respond with EXACTLY ONE action\nACTION:")
-    text = FixedAgent(name="A", fixed_action_plan=plan).act(unstamped).text
+    with pytest.raises(ValueError, match="parsed_action text format cannot carry"):
+        FixedAgent(name="A", fixed_action_plan=plan).act(unstamped)
+    carried = {0: [{"action_type": "announce", "content": "h"}]}
+    text = FixedAgent(name="A", fixed_action_plan=carried).act(unstamped).text
     assert text.startswith("ACTION TYPE: announce")
 
 

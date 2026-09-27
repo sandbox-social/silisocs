@@ -48,6 +48,82 @@ def _parse_episode_number(observation: str) -> int | None:
         return None
 
 
+def _episode_index(raw: Any, *, where: str) -> int:
+    """Coerce a plan entry's ``episode`` to an int, raising on anything else.
+
+    Defaulting a malformed value to 0 silently reschedules the action to the
+    very first step, which is indistinguishable from an intentional step-0
+    action in the logs.
+    """
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(f"{where} has a non-numeric `episode`: {raw!r}.")
+    try:
+        episode = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{where} has a non-numeric `episode`: {raw!r}.") from exc
+    if episode < 0:
+        raise ValueError(f"{where} has a negative `episode`: {episode}.")
+    return episode
+
+
+#: Plan-item args the ``parsed_action`` text format carries (every other key raises).
+PARSED_ACTION_ARG_KEYS: frozenset[str] = frozenset({"content", "target_id", "reasoning"})
+
+
+def plan_from_action_list(
+    actions: Any, *, where: str = "fixed_action.actions"
+) -> dict[int, list[dict[str, Any]]]:
+    """Group a fixed-action list (a rendered ``fixed_action.actions``) into an episode plan.
+
+    An ``{action, args}`` entry becomes a plan item whose ``tool_kwargs`` are its
+    ``args`` (minus ``episode``) verbatim; ``content``/``target_id``/``reasoning``
+    args also fill the parsed text format, which raises at format time on any other
+    arg key (it has no field to carry it). An entry already carrying ``action_type`` is
+    a plan item as-is. Every rejection raises rather than dropping the entry: a
+    plan that silently loses an action produces a run that looks fine and does the
+    wrong thing.
+    """
+    if actions is None:
+        return {}
+    if not isinstance(actions, list):
+        raise ValueError(f"{where} must be a list of action entries; got {type(actions).__name__}.")
+
+    plan: dict[int, list[dict[str, Any]]] = {}
+    for index, item in enumerate(actions):
+        entry = f"{where}[{index}]"
+        if not isinstance(item, Mapping):
+            raise ValueError(f"{entry} must be a mapping; got {type(item).__name__}.")
+        if "action_type" in item:
+            episode = _episode_index(item.get("episode"), where=entry)
+            plan.setdefault(episode, []).append(dict(item))
+            continue
+
+        action_name = str(item.get("action", "")).strip()
+        if not action_name:
+            raise ValueError(
+                f"{entry} declares neither `action` nor `action_type`; every "
+                "fixed-action entry must name the backend action to invoke."
+            )
+        args = item.get("args") or {}
+        if not isinstance(args, Mapping):
+            raise ValueError(f"{entry}.args must be a mapping; got {type(args).__name__}.")
+        episode = _episode_index(item.get("episode", args.get("episode")), where=entry)
+        plan.setdefault(episode, []).append(
+            {
+                "action_type": action_name,
+                "target_id": str(args.get("target_id", "") or ""),
+                "content": str(args.get("content", "") or ""),
+                "reasoning": str(args.get("reasoning", "Fixed action set item.") or ""),
+                "tool_kwargs": {
+                    str(key): value for key, value in args.items() if str(key) != "episode"
+                },
+            }
+        )
+    return plan
+
+
 class FixedAgent(Agent):
     """Runtime agent implementing observe/act with deterministic action sequences.
 
@@ -64,6 +140,11 @@ class FixedAgent(Agent):
             - action_type: <backend action>
               tool_kwargs: {<param>: <value>}
 
+    The persona pipeline passes a class's rendered ``fixed_action`` block instead
+    (``{actions: [{action, args}], on_exhaustion}``); the agent turns it into the
+    same plan (:func:`plan_from_action_list`), and ``on_exhaustion: finish`` emits
+    FINISHED once each episode's actions run out. Subclasses inherit this handling.
+
     The output shape follows ``action_output_mode``; ``auto`` (default) writes the
     format the acting GM stamped into ``ActionSpec.extra_args[ACTION_FORMAT_KEY]``
     (tool calls for a tool-call spec; the ``parsed_action`` block when unstamped).
@@ -77,6 +158,7 @@ class FixedAgent(Agent):
         seed_post: str = "",
         fixed_action_plan: Mapping[Any, Any] | None = None,
         fixed_action_plan_file: str = "",
+        fixed_action: Mapping[str, Any] | None = None,
         action_output_mode: str = "auto",
         advance_without_episode_observation: bool = True,
         advance_episode_on_non_episode_observation: bool = False,
@@ -92,7 +174,6 @@ class FixedAgent(Agent):
         self._current_episode = int(initial_episode or 0)
         self._episode_cursors: dict[int, int] = {}
         self._episodes_finished_emitted: set[int] = set()
-        self._last_log: dict[str, Any] = {}
         # Sticky: once any observation carried an episode marker, the run drives
         # episodes explicitly, so marker-less resolve feedback must not let the
         # plan auto-advance into the next episode mid-step.
@@ -103,7 +184,10 @@ class FixedAgent(Agent):
         self._advance_episode_on_non_episode_observation = bool(
             advance_episode_on_non_episode_observation
         )
-        self._emit_finished_on_episode_end = bool(emit_finished_on_episode_end)
+        self._emit_finished_on_episode_end = bool(emit_finished_on_episode_end) or (
+            str((fixed_action or {}).get("on_exhaustion", "")).strip().lower()
+            in {"finish", "finished"}
+        )
         self._finished_action_name = str(finished_action_name or "FINISHED").strip() or "FINISHED"
 
         # Optional mapping for output-mode-specific action names. Without one, plan
@@ -121,13 +205,27 @@ class FixedAgent(Agent):
                     }
 
         plan_file = str(fixed_action_plan_file or "").strip()
-        plan = fixed_action_plan
+        sources = [
+            label
+            for label, given in (
+                ("fixed_action_plan", fixed_action_plan not in (None, {})),
+                ("fixed_action_plan_file", bool(plan_file)),
+                ("fixed_action", fixed_action is not None),
+            )
+            if given
+        ]
+        if len(sources) > 1:
+            raise ValueError(
+                f"Provide only one of {' / '.join(sources)} for fixed entities "
+                "(fixed_action_plan, fixed_action_plan_file, or a fixed_action block)."
+            )
+        plan: Any = fixed_action_plan
         if plan_file:
-            if plan not in (None, {}):
-                raise ValueError(
-                    "Provide only one of fixed_action_plan or fixed_action_plan_file for fixed entities."
-                )
             plan = self._load_action_plan_from_file(plan_file)
+        elif fixed_action is not None:
+            plan = plan_from_action_list(
+                fixed_action.get("actions", []), where="fixed_action.actions"
+            )
         if plan is None:
             plan = {}
         self._actions_by_episode = self._normalize_action_plan(plan)
@@ -302,6 +400,27 @@ class FixedAgent(Agent):
             target=str(item.get("target_id", "") or ""),
         )
 
+    @staticmethod
+    def _reject_uncarried_args(action_name: str, item: Mapping[str, Any]) -> None:
+        """Raise when a plan item's args hold keys the parsed text format cannot carry.
+
+        The ``parsed_action`` text format reads only :data:`PARSED_ACTION_ARG_KEYS`;
+        any other arg would otherwise vanish and the action would run with an empty
+        field instead of the scripted value.
+        """
+        tool_kwargs = item.get("tool_kwargs")
+        if not isinstance(tool_kwargs, Mapping):
+            return
+        dropped = sorted(str(key) for key in tool_kwargs if str(key) not in PARSED_ACTION_ARG_KEYS)
+        if dropped:
+            raise ValueError(
+                f"Fixed action {action_name!r} has args {dropped} that the parsed_action "
+                f"text format cannot carry: it reads only {sorted(PARSED_ACTION_ARG_KEYS)}. "
+                "Rename the args to those fields (e.g. the action's text as `content`, "
+                "the id it acts on as `target_id`), or run this agent under a "
+                "tool-calling or generic action format, which passes args verbatim."
+            )
+
     def _format_action(
         self, *, mode: str, action_name: str, action_spec: Any, item: Mapping[str, Any]
     ) -> ActionOutput:
@@ -328,6 +447,7 @@ class FixedAgent(Agent):
                 )
             return ActionOutput.from_text("\n".join(lines))
 
+        self._reject_uncarried_args(action_name, item)
         return ActionOutput.from_text(
             f"ACTION TYPE: {action_name}\n"
             f"TARGET ID: {target_id}\n"
@@ -345,26 +465,15 @@ class FixedAgent(Agent):
         mode = self._effective_action_output_mode(action_spec)
         raw_action_type = str(item["action_type"]).strip()
         action_name = self._mode_adjusted_action_name(raw_action_type, mode)
-        action_output = self._format_action(
+        return self._format_action(
             mode=mode, action_name=action_name, action_spec=action_spec, item=item
         )
-        self._last_log = {
-            "episode": self._current_episode,
-            "action": str(action_output),
-            "action_type": raw_action_type.upper(),
-            "output_mode": mode,
-        }
-        return action_output
 
     async def act_async(self, action_spec: Any) -> ActionOutput:
         """Run the scripted (pure-computation, non-blocking) ``act`` directly on
         the event loop — no helper-thread hop needed.
         """
         return self.act(action_spec)
-
-    def get_last_log(self) -> dict[str, Any]:
-        """Return a copy of the log entry for the most recent action."""
-        return dict(self._last_log)
 
     def get_state(self) -> dict[str, Any]:
         """Return serializable state for checkpointing."""

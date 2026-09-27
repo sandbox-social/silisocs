@@ -215,7 +215,7 @@ agent contract. Older aliases such as `AgentLike` and formative-initializer
 shim names are intentionally removed rather than kept as compatibility paths.
 
 ```python
-from silisocs.agents.base_agent import Agent
+from silisocs.agents.base_agent import Agent, ObservationWindow
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import ActionOutput, ActionSpec
 
@@ -225,26 +225,33 @@ class JournalAgent(Agent):
         super().__init__(model)
         self._name = name
         self._persona = persona
-        self._observations: list[str] = []
+        self._observations = ObservationWindow(5)  # the last 5; blanks ignored
 
     @property
     def name(self) -> str:
         return self._name
 
     def observe(self, observation: str) -> None:
-        if observation.strip():
-            self._observations.append(observation.strip())
+        self._observations.add(observation)
 
     def act(self, action_spec: ActionSpec) -> ActionOutput:
         context = "\n\n".join(
             [
                 f"Persona: {self._persona}",
                 "Recent observations:",
-                "\n".join(self._observations[-5:]),
+                self._observations.text(),
             ]
         )
         return self._call_model(context, action_spec)
 ```
+
+`silisocs.agents.base_agent` also holds the other primitives the shipped agents
+share: `history_size(value, default)` (the `observation_history`/`memory_history`
+rule: `null` takes the default, `0` clamps to 1), `text_items(value)` (normalize a
+memory/observation payload to a list of strings), and `plan_model_call(context,
+spec)` — the planner behind `_call_model`, returning a `ModelCallPlan` whose
+`run(model)` / `run_async(model)` execute it, for code that samples a model
+outside an `Agent` (the Concordia act component uses it).
 
 Declare only the constructor params your agent uses. What the persona pipeline
 fills in for every class — `persona_pipeline.defaults` (`params`, `field_map`) and
@@ -256,6 +263,17 @@ constructor declares it. What the class's own `params`/`field_map` name (such as
 and skip actions. It fails loudly when a spec is missing required typed data,
 such as `extra_args["tools"]` for tool calls or `extra_args["schema"]` for
 structured outputs.
+
+When an answer arrives as free text instead (a harness, a legacy entity),
+`silisocs.runtime.text.typed_output_from_text(spec, text)` reads it as the typed
+output the spec asks for, raising `ValueError` when it is not a valid choice,
+number, or JSON object.
+
+Compatibility-layer classes that must not be built as native agents declare the
+bridge they need as a `silisocs_compat` ClassVar (the Concordia prefab declares
+`silisocs_compat = "concordia"`; the name is namespaced so an unrelated class
+attribute called `compat` is never read as one); construction reads it and refuses the class unless the
+config sets the matching `compat:`.
 
 ### Deterministic agents: read the spec, not the prompt
 
@@ -420,7 +438,49 @@ three ways to point it at a model, none of which require editing core code:
     ```
 
 Providers that speak an OpenAI-compatible HTTP API should subclass
-`OpenAICompatibleLanguageModel` to inherit retry/backoff and telemetry support.
+`OpenAICompatibleLanguageModel`, which implements the sampling methods on top of
+the shared machinery below.
+
+Every provider inherits that shared machinery from `LanguageModel` (no
+`super().__init__()` required):
+
+- **`model_name`** — defaults to the class name; assignable.
+- **Telemetry** — `get_usage_counters(phase)` / `get_retry_counters(phase)` feed
+  `llm_usage`, sim metrics, and adaptive concurrency. Record a call's tokens with
+  `self._record_token_usage(prompt_tokens, completion_tokens)`, or
+  `self._record_missing_usage()` when the provider reports none.
+- **Retries** — wrap each request in
+  `self._retry_request(lambda attempt: client.call(...), label="My call")` (or
+  `await self._retry_request_async(...)`) for the same bounded
+  exponential-backoff loop the OpenAI provider uses (`SIM_LLM_MAX_RETRIES`,
+  `SIM_LLM_BACKOFF_BASE_SECONDS`, `SIM_LLM_BACKOFF_MAX_SECONDS`), with every
+  outcome counted. Override `_is_retryable(exc, *, catch_all)` to name your
+  client's transient errors (the default retries `ConnectionError`/`TimeoutError`)
+  and `_retry_delay(attempt)` to change the backoff. HTTP client libraries raise
+  their own types, which are *not* builtin `ConnectionError`/`TimeoutError`
+  subclasses, so an HTTP provider names them:
+
+  ```python
+  import httpx
+
+  class MyHttpModel(LanguageModel):
+      def _is_retryable(self, exc: Exception, *, catch_all: bool) -> bool:
+          if isinstance(exc, httpx.TransportError):  # connect/read timeouts, resets
+              return True
+          if isinstance(exc, httpx.HTTPStatusError):  # 429 and 5xx are transient
+              return exc.response.status_code == 429 or exc.response.status_code >= 500
+          return super()._is_retryable(exc, catch_all=catch_all)
+  ```
+
+  (With `requests`, the equivalents are `requests.ConnectionError`/`requests.Timeout`.)
+- **Agent roster** — the run's agent names land on `self.agent_names` once agents
+  are built; override `set_agent_roster(names)` (calling `super()`) to index them.
+- **Harness agents** — a provider that speaks OpenAI-compatible HTTP serves
+  harness agents by returning `ChatEndpoint(base_url, api_key, model)` from
+  `chat_endpoint()`: the Model Proxy forwards to it and the key stays in the
+  proxy. A deterministic in-process model sets `offline = True`, and harness
+  agents get a scripted upstream.
+
 The factory calls a provider with the standard kwargs (`model_name`, `log_file`,
 `debug`, `api_base`, `api_key`, `temperature`, `extra_kwargs`). Kwargs the
 provider does not declare are dropped — *except* `api_base`, `api_key`, and
@@ -451,7 +511,8 @@ older memories + a recent window). This is
 distinct from *seeding* memories at step 0 (`sim.initialization.agents`). A
 custom policy is a `MemoryPolicy` subclass (`record` / `render` / `all_memories`
 / `set_state` are required, so a policy that could not resume fails at build;
-`get_state` defaults to `{"memories": all_memories()}`) referenced via
+`get_state` defaults to `{"memories": all_memories()}`; subclass `BoundedMemory`
+instead to inherit a bounded `memory_history` store and implement only `render`) referenced via
 `sim.memory.class_path`; the engine
 injects it only into agents whose constructor accepts a `memory_policy` param, so
 non-NativeAgent agents are unaffected. See
@@ -470,21 +531,44 @@ from silisocs.agents.harness import HarnessAgent, HarnessTurnResult
 from silisocs.agents.harness.adapter import HarnessTurnRequest
 
 class MyHarnessAdapter:
+    def __init__(self, *, knob: int = 1) -> None:
+        self._knob = knob
+        self._persona = ""
+
+    def bind_persona(self, persona: str) -> None:  # optional: the composed persona
+        self._persona = persona
+
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
-        # Drive your harness. Execute each tool it picks through the Tool Bridge:
+        # Drive your harness with request.message (observations + action prompt).
+        # Execute each tool it picks through the Tool Bridge:
         #   call = request.surface.execute(action_name, arguments)   # -> real backend result
         # request.surface.schemas() lists the actions this agent may call (already
         # filtered to the backend catalog + the agent's flow).
         final_text = ...  # the harness's closing message
         return HarnessTurnResult(final_text=final_text, finished=True)
 
-    # Optional: run_turn_async (loop-native), run_probe, snapshot/restore,
-    # bind_model_proxy(base_url, api_key) to route model calls through the Model Proxy.
+    # Optional: run_turn_async (loop-native), run_probe (answer request.instruction),
+    # snapshot/restore, bind_model_proxy(base_url, api_key) to route model calls
+    # through the Model Proxy.
 
 class MyHarnessAgent(HarnessAgent):
-    def __init__(self, model, *, name, context=""):
-        super().__init__(model, name=name, adapter=MyHarnessAdapter(), persona=context)
+    def __init__(self, model, *, name, knob=1, **harness):
+        super().__init__(model, name=name, adapter=MyHarnessAdapter(knob=knob), **harness)
 ```
+
+Declare only your own params and forward `**harness`: `HarnessAgent` owns the
+persona-pipeline fields (`context`, `persona_context`, `world_context`, `bio`, `goal`,
+`style`, `instructions`, memories, an explicit `persona`), `probe_mode`, and
+`observation_history`, composes the persona, and hands it to the adapter's optional
+`bind_persona`. It also publishes those inherited params in your class's signature, so
+the persona pipeline's strict-params check treats them as declared (a typo still fails
+at build). `probe_mode: harness` requires the adapter to implement `run_probe`.
+
+If your harness's tool handlers are process-global and called back on its own threads
+(as Hermes' are), bind the per-turn surface in a `SurfaceRegistry` and dispatch through
+it: `with registry.bound(key, request.surface): ...` around the turn, and
+`registry.execute(key, action_name, arguments)` in the handler — it parses JSON-string
+arguments and counts (and logs) every refusal once.
 
 A harness turn always carries a Tool Bridge (`request.surface`); probes, seed-post
 requests, and routing questions never reach `run_turn` — `HarnessAgent` answers them on

@@ -36,6 +36,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
+from silisocs.agents.base_agent import text_items
 from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs,
     load_class,
@@ -44,15 +45,6 @@ from silisocs.runtime.class_loading import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _normalize(items: Any) -> list[str]:
-    if isinstance(items, str):
-        text = items.strip()
-        return [text] if text else []
-    if not items:
-        return []
-    return [str(item).strip() for item in items if str(item).strip()]
 
 
 def _rank_by_overlap(
@@ -102,30 +94,41 @@ class MemoryPolicy(ABC):
         """
 
 
-class WindowMemory(MemoryPolicy):
-    """Keep the last ``memory_history`` memories; render the last ``render_count``."""
+class BoundedMemory(MemoryPolicy):
+    """A policy whose whole state is the last ``memory_history`` memories.
 
-    def __init__(self, *, memory_history: int = 1000, render_count: int = 10) -> None:
+    Owns ``record``/``all_memories``/``set_state``; a subclass (the built-in
+    ``window``/``retrieval`` policies, or a custom one) only implements ``render``.
+    """
+
+    def __init__(self, *, memory_history: int = 1000) -> None:
         self._limit = max(1, int(memory_history))
-        self._render_count = max(0, int(render_count))
         self._memories: list[str] = []
 
     def record(self, text: str) -> None:
         self._memories.append(text)
         self._memories = self._memories[-self._limit :]
 
-    def render(self, *, query: str | None = None) -> str:
-        del query
-        return "\n".join(self._memories[-self._render_count :])
-
     def all_memories(self) -> list[str]:
         return list(self._memories)
 
     def set_state(self, state: Mapping[str, Any]) -> None:
-        self._memories = _normalize(state.get("memories", ()))[-self._limit :]
+        self._memories = text_items(state.get("memories", ()))[-self._limit :]
 
 
-class RetrievalMemory(MemoryPolicy):
+class WindowMemory(BoundedMemory):
+    """Keep the last ``memory_history`` memories; render the last ``render_count``."""
+
+    def __init__(self, *, memory_history: int = 1000, render_count: int = 10) -> None:
+        super().__init__(memory_history=memory_history)
+        self._render_count = max(0, int(render_count))
+
+    def render(self, *, query: str | None = None) -> str:
+        del query
+        return "\n".join(self._memories[-self._render_count :])
+
+
+class RetrievalMemory(BoundedMemory):
     """A recency window plus relevance recall (deterministic lexical overlap).
 
     Always renders the last ``window_count`` memories verbatim (the recency
@@ -143,14 +146,9 @@ class RetrievalMemory(MemoryPolicy):
         window_count: int = 40,
         retrieved_count: int = 10,
     ) -> None:
-        self._limit = max(1, int(memory_history))
+        super().__init__(memory_history=memory_history)
         self._window_count = max(0, int(window_count))
         self._retrieved_count = max(0, int(retrieved_count))
-        self._memories: list[str] = []
-
-    def record(self, text: str) -> None:
-        self._memories.append(text)
-        self._memories = self._memories[-self._limit :]
 
     def render(self, *, query: str | None = None) -> str:
         window = self._memories[-self._window_count :] if self._window_count else []
@@ -175,12 +173,6 @@ class RetrievalMemory(MemoryPolicy):
             + "\n\nRecent memories:\n"
             + "\n".join(window)
         )
-
-    def all_memories(self) -> list[str]:
-        return list(self._memories)
-
-    def set_state(self, state: Mapping[str, Any]) -> None:
-        self._memories = _normalize(state.get("memories", ()))[-self._limit :]
 
 
 _DEFAULT_SUMMARY_PROMPT = (
@@ -296,8 +288,8 @@ class SummarizingMemory(MemoryPolicy):
         return {"memories": list(self._memories), "summaries": list(self._summaries)}
 
     def set_state(self, state: Mapping[str, Any]) -> None:
-        self._memories = _normalize(state.get("memories", ()))[-self._max_memories :]
-        self._summaries = _normalize(state.get("summaries", ()))[-self._max_summaries :]
+        self._memories = text_items(state.get("memories", ()))[-self._max_memories :]
+        self._summaries = text_items(state.get("summaries", ()))[-self._max_summaries :]
 
 
 _MEMORY_BUILT_INS: dict[str, type[MemoryPolicy]] = {

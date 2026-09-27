@@ -29,7 +29,6 @@ def test_probe_orchestrator_default_schedule(monkeypatch) -> None:
         probes,
         probe_event_logger,
         worker_limit=None,
-        prebuilt_probes=None,
         anchor="pre_step",
     ):
         calls.append(
@@ -37,7 +36,7 @@ def test_probe_orchestrator_default_schedule(monkeypatch) -> None:
                 "agents": [agent._agent_name for agent in agents],
                 "episode_idx": probe_event_logger.episode_idx,
                 "worker_limit": worker_limit,
-                "prebuilt_probes": prebuilt_probes,
+                "probes": probes,
             }
         )
 
@@ -66,8 +65,8 @@ def test_probe_orchestrator_default_schedule(monkeypatch) -> None:
     assert calls[0]["agents"] == ["Alice", "Bob"]
     assert calls[0]["episode_idx"] == 1
     # Cached probes should be passed through
-    assert calls[0]["prebuilt_probes"] is not None
-    assert len(calls[0]["prebuilt_probes"]) == 1
+    assert calls[0]["probes"] is not None
+    assert len(calls[0]["probes"]) == 1
 
 
 def test_probe_orchestrator_filters_and_cadence(monkeypatch) -> None:
@@ -78,7 +77,6 @@ def test_probe_orchestrator_filters_and_cadence(monkeypatch) -> None:
         probes,
         probe_event_logger,
         worker_limit=None,
-        prebuilt_probes=None,
         anchor="pre_step",
     ):
         calls.append([agent._agent_name for agent in agents])
@@ -124,13 +122,12 @@ def test_probe_orchestrator_supports_list_query_configs(monkeypatch) -> None:
         probes,
         probe_event_logger,
         worker_limit=None,
-        prebuilt_probes=None,
         anchor="pre_step",
     ):
         calls.append(
             {
                 "agents": [agent._agent_name for agent in agents],
-                "prebuilt_probes": prebuilt_probes,
+                "probes": probes,
             }
         )
 
@@ -153,8 +150,8 @@ def test_probe_orchestrator_supports_list_query_configs(monkeypatch) -> None:
 
     assert orchestrator.maybe_deploy(step=1, agents=agents) == (True, 1)
     assert len(calls) == 1
-    assert calls[0]["prebuilt_probes"] is not None
-    assert getattr(calls[0]["prebuilt_probes"][0], "probe_name", "") == "vote_intent"
+    assert calls[0]["probes"] is not None
+    assert getattr(calls[0]["probes"][0], "probe_name", "") == "vote_intent"
 
 
 # --------------------------------------------------------------------------- #
@@ -166,11 +163,11 @@ def _capture_deploy(monkeypatch) -> list[dict]:
     """Monkeypatch deploy_probes to record each group's agents/probes/anchor."""
     calls: list[dict] = []
 
-    def _fake(agents, probes, logger, worker_limit=None, prebuilt_probes=None, anchor="pre_step"):
+    def _fake(agents, probes, logger, worker_limit=None, anchor="pre_step"):
         calls.append(
             {
                 "agents": [a._agent_name for a in agents],
-                "probes": [getattr(p, "probe_name", "") for p in (prebuilt_probes or [])],
+                "probes": [getattr(p, "probe_name", "") for p in probes],
                 "anchor": anchor,
             }
         )

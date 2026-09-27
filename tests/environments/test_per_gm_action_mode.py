@@ -13,6 +13,10 @@ from typing import Any, cast
 import pytest
 from omegaconf import OmegaConf
 
+from silisocs.environments.gm.components.resolve import ToolCallingResolveComponent
+from silisocs.environments.gm.components.social_media.resolve import (
+    ParsedActionResolveComponent,
+)
 from silisocs.runtime.configuration.projection import (
     _gm_has_tool_calling_override,
     validate_resolve_tool_calling,
@@ -286,8 +290,8 @@ def test_per_gm_validation_none_with_tool_calling_raises() -> None:
 
 
 def test_per_gm_class_path_resolve_owns_tool_calling() -> None:
-    # A custom resolve (class_path wins over built_in) decides how it handles tool
-    # calls, so a tool-calling GM with one is not rejected by the built-in check.
+    # A class_path resolve is checked by its declared consumes_tool_calls, not by a
+    # built-in name: a tool-calling GM with a tool-consuming custom class passes.
     cfg = _base_cfg()
     backend = _backend(cfg)
     custom = dict(_components(cfg))
@@ -308,6 +312,30 @@ def test_per_gm_class_path_resolve_owns_tool_calling() -> None:
     }
 
     assert set(_gms_by_name(cfg)) == {"gm0"}
+
+
+def test_per_gm_class_path_text_resolve_rejected_under_tool_calling() -> None:
+    # Regression: a class_path resolve used to skip the check entirely, so a text
+    # resolver under a tool-calling GM failed only mid-run.
+    cfg = _base_cfg()
+    custom = dict(_components(cfg))
+    custom["resolve"] = {
+        "class_path": "silisocs.environments.gm.components.resolve.GenericActionResolveComponent"
+    }
+    cfg.env.gm_orchestration = {
+        "gms": [
+            {
+                "gm_name": "gm0",
+                "sequence": 0,
+                "backend": _backend(cfg),
+                "components": custom,
+                "tool_calling": "single",
+            }
+        ],
+        "flow_bindings": {"flow_to_gms": {}},
+    }
+    with pytest.raises(ValueError, match=r"gms\[0\]\.components\.resolve selects Generic"):
+        _gms_by_name(cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -369,23 +397,23 @@ def test_validate_resolve_tool_calling_unit() -> None:
     with pytest.raises(ValueError, match="Tool-calling mode must match"):
         validate_resolve_tool_calling(
             tool_calling_mode="single",
-            resolve_built_in="parsed_action",
+            resolve_class=ParsedActionResolveComponent,
             resolve_path="p",
         )
     with pytest.raises(ValueError, match="Tool-calling mode must match"):
         validate_resolve_tool_calling(
             tool_calling_mode="none",
-            resolve_built_in="tool_calling",
+            resolve_class=ToolCallingResolveComponent,
             resolve_path="p",
         )
     # Aligned pairs pass.
     validate_resolve_tool_calling(
         tool_calling_mode="single",
-        resolve_built_in="tool_calling",
+        resolve_class=ToolCallingResolveComponent,
         resolve_path="p",
     )
     validate_resolve_tool_calling(
         tool_calling_mode="none",
-        resolve_built_in="parsed_action",
+        resolve_class=ParsedActionResolveComponent,
         resolve_path="p",
     )

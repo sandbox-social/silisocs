@@ -13,6 +13,7 @@ import pathlib
 import tempfile
 
 from silisocs.evaluations.probe_scoring import (
+    ProbeTyping,
     accumulate_probe_rows,
     build_probe_metrics_with_context,
 )
@@ -49,7 +50,7 @@ def _run_dir():
 
 def test_accumulate_probe_rows_counts_by_dimension() -> None:
     probe_rows = [e for e in _EVENTS if e["event_type"] == "probe"]
-    acc = accumulate_probe_rows(probe_rows, type_map={}, probe_type_filter=None)
+    acc = accumulate_probe_rows(probe_rows, ProbeTyping(type_map={}))
     assert acc.kept_rows == 3
     assert acc.dropped_rows == 0
     assert dict(acc.per_episode_counts) == {0: 2, 1: 1}
@@ -65,7 +66,7 @@ def test_accumulate_probe_rows_type_filter_drops_non_matching() -> None:
     probe_rows = [e for e in _EVENTS if e["event_type"] == "probe"]
     # Force every mood row to a known type via the type_map, then filter it out.
     type_map = {"mood": "BinaryProbe", "note": "FreeTextProbe"}
-    acc = accumulate_probe_rows(probe_rows, type_map=type_map, probe_type_filter="FreeTextProbe")
+    acc = accumulate_probe_rows(probe_rows, ProbeTyping(type_map=type_map), "freetext")
     assert acc.kept_rows == 1  # only the 'note' row survives
     assert acc.dropped_rows == 2
     assert set(acc.per_label_counts) == {"note"}

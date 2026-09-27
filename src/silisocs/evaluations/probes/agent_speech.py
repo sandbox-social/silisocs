@@ -1,12 +1,11 @@
 """Probe deployment: structured questionnaire mode with single-probe fallback."""
 
-import importlib
 import logging
 import re
-from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
 
-from silisocs.evaluations.probes.types import PROBE_TYPES
+from silisocs.evaluations.probes.types import probe_row_fields
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ActionSpec, OutputType
 
@@ -21,6 +20,34 @@ def _count_probe_failure() -> None:
 def _agent_name(agent) -> str:
     """Return the public agent name without depending on private storage."""
     return str(getattr(agent, "name", getattr(agent, "_agent_name", "unknown")))
+
+
+def _probe_label(probe) -> str:
+    return getattr(probe, "probe_name", getattr(probe, "name", type(probe).__name__))
+
+
+def _probe_row(agent, probe, data: dict[str, Any]) -> dict[str, Any]:
+    """One probe row, its ``data`` stamped with the probe's declaration.
+
+    Every row — answered, failed, or from a duck-typed probe class — carries
+    ``probe_class`` / ``analysis_kind`` / ``choices``, so evaluators type it from
+    the row instead of re-reading the run's config in another process.
+    """
+    return {
+        "source_user": _agent_name(agent),
+        "label": _probe_label(probe),
+        "data": {**probe_row_fields(probe), **data},
+    }
+
+
+def _failed_probe_data(probe, exc: Exception, probe_mode: str) -> dict[str, Any]:
+    return {
+        "probe_type": _probe_label(probe),
+        "probe_return": None,
+        "raw_response": None,
+        "probe_error": str(exc),
+        "probe_mode": probe_mode,
+    }
 
 
 def _build_questionnaire_prompt(agent, probes):
@@ -109,36 +136,20 @@ def _run_single_probes(agent, probes, structured_error: Exception | None = None)
     """Fallback to native one-query-per-call probing."""
     agent_results = []
     for probe in probes:
-        probe_name = getattr(probe, "probe_name", getattr(probe, "name", type(probe).__name__))
         try:
             agent_probe_return = probe.submit(agent)
             agent_probe_return["probe_mode"] = "single_probe"
-            if structured_error is not None:
-                agent_probe_return["structured_probe_error"] = str(structured_error)
         except Exception as exc:
             logger.exception(
                 "Probe failed for agent=%s probe=%s",
                 _agent_name(agent),
-                probe_name,
+                _probe_label(probe),
             )
             _count_probe_failure()
-            agent_probe_return = {
-                "probe_type": probe_name,
-                "probe_return": None,
-                "raw_response": None,
-                "probe_error": str(exc),
-                "probe_mode": "single_probe",
-            }
-            if structured_error is not None:
-                agent_probe_return["structured_probe_error"] = str(structured_error)
-
-        agent_results.append(
-            {
-                "source_user": _agent_name(agent),
-                "label": probe_name,
-                "data": agent_probe_return,
-            }
-        )
+            agent_probe_return = _failed_probe_data(probe, exc, "single_probe")
+        if structured_error is not None:
+            agent_probe_return["structured_probe_error"] = str(structured_error)
+        agent_results.append(_probe_row(agent, probe, agent_probe_return))
     return agent_results
 
 
@@ -150,38 +161,22 @@ def _run_single_probe_query(
     fallback_reason: str | None = None,
 ) -> dict:
     """Fallback one failed structured question to native single-probe mode."""
-    probe_name = getattr(probe, "probe_name", getattr(probe, "name", type(probe).__name__))
     try:
         agent_probe_return = probe.submit(agent)
         agent_probe_return["probe_mode"] = "single_probe_fallback"
-        if structured_error is not None:
-            agent_probe_return["structured_probe_error"] = str(structured_error)
-        if fallback_reason is not None:
-            agent_probe_return["structured_fallback_reason"] = fallback_reason
     except Exception as exc:
         logger.exception(
             "Single-probe fallback query failed for agent=%s query=%s",
             _agent_name(agent),
-            probe_name,
+            _probe_label(probe),
         )
         _count_probe_failure()
-        agent_probe_return = {
-            "probe_type": probe_name,
-            "probe_return": None,
-            "raw_response": None,
-            "probe_error": str(exc),
-            "probe_mode": "single_probe_fallback",
-        }
-        if structured_error is not None:
-            agent_probe_return["structured_probe_error"] = str(structured_error)
-        if fallback_reason is not None:
-            agent_probe_return["structured_fallback_reason"] = fallback_reason
-
-    return {
-        "source_user": _agent_name(agent),
-        "label": probe_name,
-        "data": agent_probe_return,
-    }
+        agent_probe_return = _failed_probe_data(probe, exc, "single_probe_fallback")
+    if structured_error is not None:
+        agent_probe_return["structured_probe_error"] = str(structured_error)
+    if fallback_reason is not None:
+        agent_probe_return["structured_fallback_reason"] = fallback_reason
+    return _probe_row(agent, probe, agent_probe_return)
 
 
 def _stamp_and_log(probe_event_logger, agent_results: list[dict], anchor: str) -> None:
@@ -209,7 +204,6 @@ def deploy_probes_to_agent(agent, probes, probe_event_logger, anchor: str = "pre
         return
 
     for idx, probe in enumerate(probes):
-        probe_name = getattr(probe, "probe_name", getattr(probe, "name", type(probe).__name__))
         key = f"q{idx}"
         raw_answer = answers_by_id.get(key, "")
 
@@ -230,7 +224,7 @@ def deploy_probes_to_agent(agent, probes, probe_event_logger, anchor: str = "pre
             logger.exception(
                 "Structured probe parse failed for agent=%s probe=%s",
                 _agent_name(agent),
-                probe_name,
+                _probe_label(probe),
             )
             agent_results.append(
                 _run_single_probe_query(
@@ -242,29 +236,9 @@ def deploy_probes_to_agent(agent, probes, probe_event_logger, anchor: str = "pre
             )
             continue
 
-        agent_results.append(
-            {
-                "source_user": _agent_name(agent),
-                "label": probe_name,
-                "data": agent_probe_return,
-            }
-        )
+        agent_results.append(_probe_row(agent, probe, agent_probe_return))
 
     _stamp_and_log(probe_event_logger, agent_results, anchor)
-
-
-def _resolve_probe_class(probe_type: str, probe_lib_module: str | None) -> type:
-    """Resolve a probe class by name: built-in probe types first, then importlib."""
-    if probe_type in PROBE_TYPES:
-        return PROBE_TYPES[probe_type]
-    if probe_lib_module:
-        module = importlib.import_module(probe_lib_module)
-        cls = getattr(module, probe_type, None)
-        if cls is not None:
-            return cls
-    raise ImportError(
-        f"Unknown probe type '{probe_type}'. Built-in types: {list(PROBE_TYPES.keys())}"
-    )
 
 
 def deploy_probes(
@@ -272,35 +246,13 @@ def deploy_probes(
     probes,
     probe_event_logger,
     worker_limit: int | None = None,
-    prebuilt_probes: list | None = None,
     anchor: str = "pre_step",
 ):
-    """Deploy probes to all agents in parallel with optional worker cap."""
-    if prebuilt_probes is not None:
-        probes = prebuilt_probes
-    else:
-        probe_lib_module = probes.get("probe_lib_module") if probes else None
-        raw_probes = probes.get("probes", {}) if probes else {}
-        if isinstance(raw_probes, Mapping):
-            probes_config = list(raw_probes.values())
-        elif isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
-            probes_config = list(raw_probes)
-        else:
-            probes_config = []
-        probes = []
-        for probe_config in probes_config:
-            if not isinstance(probe_config, dict):
-                continue
-            probe_class = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
-            probe_data = probe_config.get("probe_data", {})
-            if not isinstance(probe_data, dict):
-                probe_data = {}
-            probe_obj = probe_class(probe_data)
-            probe_name = probe_config.get("probe_name") or probe_data.get("name")
-            if probe_name:
-                probe_obj.probe_name = str(probe_name)
-            probes.append(probe_obj)
+    """Deploy built probe objects to all agents in parallel with optional worker cap.
 
+    ``probes`` are built once by the orchestrator (:func:`~silisocs.evaluations.
+    probes.types.build_probe`); this function never reads probe config.
+    """
     max_workers = None if worker_limit is None or worker_limit <= 0 else worker_limit
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {

@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Generator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from silisocs.runtime.types import ActionOutput, OutputType
 
@@ -160,6 +160,11 @@ def _is_finished_event(
 class _DrivenTurnPolicy:
     """Shared sync/async drivers over a policy's ``_drive`` generator."""
 
+    # True when the policy ends a turn on the agent's FINISHED control action, so
+    # the backend catalog keeps FINISHED callable for every GM it can drive (read
+    # off the class; a custom policy without the attribute counts as False).
+    uses_finish_action: ClassVar[bool] = False
+
     def _drive(self) -> _PolicyDrive:
         raise NotImplementedError
 
@@ -279,6 +284,8 @@ class FixedCountTurnPolicy(_DrivenTurnPolicy):
 @dataclass
 class OpenEndedTurnPolicy(_DrivenTurnPolicy):
     """Execute actions until the agent emits a terminal action or max cap is reached."""
+
+    uses_finish_action: ClassVar[bool] = True
 
     max_actions: int = 3
     finished_action_signal: str = "FINISHED"

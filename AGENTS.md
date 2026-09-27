@@ -105,7 +105,8 @@ Core runtime layers:
   observe, recsys update, social initializer) live in
   `environments/gm/components/social_media/`. Generic code — engines,
   interventions, initializers, checkpointing, evaluations, Studio — asks the class
-  for a declared capability (`requires_social_backend`, `action_format`,
+  for a declared capability (`required_backend`, `action_format`,
+  `consumes_tool_calls`, `uses_finish_action`,
   `supported_recsys_types()`, event semantics) and never keeps a table keyed on
   backend names or action verbs.
 
@@ -398,7 +399,10 @@ If building a **Concordia-compatible** agent (using EntityAgentWithLogging):
 - Agents are context components (observe/act participate in component orchestration)
 - Extend `EntityAgentWithLogging` to get logging + checkpoint support automatically
 - Opt in with `compat: concordia`; the adapter calls the upstream Concordia
-  prefab's `build()` method
+  prefab's `build()` method. The prefab lives in
+  `silisocs.adapters.concordia.prefab` and declares `silisocs_compat = "concordia"`;
+  construction reads that ClassVar (never the import path) to demand the
+  `compat:` setting. `adapters` layers above `agents`.
 
 If building a **custom (non-Concordia)** agent:
 
@@ -455,6 +459,15 @@ their per-GM compatibility validation are in
 [docs/configuration.md](docs/configuration.md).
 
 ### Adding a Custom LLM Provider
+
+Shared provider machinery lives on the `LanguageModel` base, and generic code reads
+only its public surface — `model_name`, `get_usage_counters` / `get_retry_counters`
+/ `retry_history()` / `max_retries`, `set_agent_roster`, `chat_endpoint()`,
+`offline` — never provider privates or `isinstance` on concrete provider classes.
+One telemetry primitive (`ModelTelemetry`, `runtime/language_models/telemetry.py`)
+serves every model and the harness proxy's `UsageAccumulator`; one bounded retry
+loop (`LanguageModel._retry_request` / `_retry_request_async`, hooks
+`_is_retryable` / `_retry_delay`) serves every provider.
 
 Three routes, **none of which require a core edit**: a named preset
 (`OPENAI_COMPATIBLE_PRESETS` in `runtime/language_models/catalog.py`), the
@@ -513,6 +526,11 @@ design is deliberately thin at the edges:
   scheduler, participation, intervention, or checkpoint changes — those layers are
   duck-typed. `HarnessAgent` owns observe-buffering, ActionSpec dispatch, probes,
   checkpoint state, and telemetry.
+- **Harness subclasses stay thin.** A concrete harness agent declares only its
+  own params plus `**harness`; `HarnessAgent` owns and composes the persona fields
+  and publishes the inherited params in the subclass signature, so strict params
+  still apply. Handler-dispatched tools go through `SurfaceRegistry.bound` /
+  `execute`, which count and log every refusal once.
 - **One thin module — the Tool Bridge (`ToolSurface`).** Built per turn from the acting
   GM's backend. The backend owns the catalog: `schemas()` returns
   `backend.generate_tool_schemas()` and `execute()` forwards to
@@ -582,7 +600,9 @@ action filter leaving no callable action (`enabled_actions: []` is an empty
 ALLOW-LIST, not "no filter"; FINISHED doesn't count); `provides_checkpoint_state=True`
 with an inherited no-op `get_state`/`set_state`; and a social-only component
 (`social_media`/`timeline_every_turn`/`social_recommendation`, or any component
-declaring `requires_social_backend = True`) on a non-`SocialBackendApp` backend.
+declaring `required_backend = SocialBackendApp`; the deprecated
+`requires_social_backend = True` still counts) on a backend that is not an
+instance of the component's `required_backend`.
 An omitted `observe` slot picks `timeline_every_turn` for a social backend and
 `app_observation` otherwise. Backends need NO database (`db_path` belongs to the
 SQLite backends; `resource_market`/`virtual_space` are in-memory references).
@@ -833,7 +853,10 @@ Start from these files to understand the flow:
    declared event semantics (`evaluations/content_refs.py`,
    `analysis.content_index`) — never key content by a bare id; per-agent counts
    use `EventFrame.agent_events()` / `is_agent_event` (runtime rows use
-   `SYSTEM_ACTOR`)
+   `SYSTEM_ACTOR`). Probe rows are self-describing (`probe_class`,
+   `analysis_kind`, `choices`, stamped by `agent_speech._probe_row`); scorers type
+   rows with `probe_scoring.ProbeTyping` and per-kind scoring lives in one
+   `_KIND_HANDLERS` table — never derive a kind from class names
 
 ## 13) Session State
 

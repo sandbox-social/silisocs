@@ -217,7 +217,6 @@ def test_native_agent_act_async_uses_model_async_path() -> None:
     out = asyncio.run(agent.act_async(ActionSpec(prompt="go")))
     assert str(out) == "async text"
     assert model.calls == ["async"]
-    assert agent.get_last_log()["action_attempt"] == "async text"
 
 
 def test_native_agent_sync_act_still_uses_sync_path() -> None:

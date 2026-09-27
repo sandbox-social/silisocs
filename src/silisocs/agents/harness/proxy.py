@@ -6,8 +6,8 @@ control. :class:`HarnessModelProxy` is a loopback HTTP server that forwards each
 streaming (the harness's own messages/tools/params, which terminating into our
 ``sample_*`` API would distort) while observing everything: the provider's ``usage``
 block flows into the SAME ``llm_usage`` counters/by-phase buckets/pricing as native
-agents (via a duck-typed :class:`UsageAccumulator` the run summary picks up
-automatically), and every call is logged to ``prompts_and_responses.jsonl`` with agent
+agents (via a :class:`UsageAccumulator` — the telemetry primitive every native model
+owns — which the run summary picks up automatically), and every call is logged to ``prompts_and_responses.jsonl`` with agent
 and phase (not episode: the proxy sits outside the engine's per-turn context).
 
 Attribution rides a per-agent routing token (the harness-side "api_key", random and
@@ -34,93 +34,26 @@ from typing import Any
 
 import httpx
 
+from silisocs.runtime.language_models.telemetry import ModelTelemetry
+
 _LOGGER = logging.getLogger(__name__)
 _SOCKET_TIMEOUT_S = 30.0  # per client socket read/write
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 _STOP_GRACE_S = 60.0  # how long stop() waits for in-flight calls
 
-_USAGE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
-_USAGE_PHASES = ("probe", "action", "other")
 
+class UsageAccumulator(ModelTelemetry):
+    """The shared model-telemetry primitive, labelled with a harness model name.
 
-# The canonical retry-counter keys every model's ``get_retry_counters`` returns (the
-# engine's adaptive-concurrency and retry telemetry read exactly these).
-_RETRY_FIELDS = ("calls_total", "failed_calls_total", "retries_total")
-
-
-def _new_usage_bucket() -> dict[str, int]:
-    return dict.fromkeys((*_USAGE_TOKEN_FIELDS, "calls_with_usage", "calls_without_usage"), 0)
-
-
-def _new_retry_bucket() -> dict[str, int]:
-    return dict.fromkeys(_RETRY_FIELDS, 0)
-
-
-class UsageAccumulator:
-    """A duck-typed language-model stand-in that only accounts token usage/retries.
-
-    It exposes the same ``get_usage_counters(phase)`` / ``get_retry_counters(phase)`` /
-    ``_model_name`` surface the run-level ``collect_usage_summary`` reads off native
-    models, so adding an accumulator to the run's ``models`` collection folds harness
-    usage into the unified ``llm_usage`` with zero changes to the summary code.
+    It exposes the same public ``model_name`` / ``get_usage_counters(phase)`` /
+    ``get_retry_counters(phase)`` / ``retry_history()`` surface every native
+    ``LanguageModel`` does (both are :class:`ModelTelemetry` underneath), so adding an
+    accumulator to the run's ``models`` collection folds harness usage into the unified
+    ``llm_usage`` with zero changes to the summary code.
     """
 
     def __init__(self, model_name: str) -> None:
-        self._model_name = str(model_name)
-        self._lock = threading.Lock()
-        self._usage_totals = _new_usage_bucket()
-        self._phase_usage = {phase: _new_usage_bucket() for phase in _USAGE_PHASES}
-        self._retry_totals = _new_retry_bucket()
-        self._phase_retries = {phase: _new_retry_bucket() for phase in _USAGE_PHASES}
-
-    @staticmethod
-    def _norm_phase(phase: str) -> str:
-        normalized = str(phase or "other").strip().lower()
-        return normalized if normalized in _USAGE_PHASES else "other"
-
-    def record_usage(
-        self,
-        prompt_tokens: int,
-        completion_tokens: int,
-        *,
-        total_tokens: int | None = None,
-        phase: str = "other",
-    ) -> None:
-        phase = self._norm_phase(phase)
-        prompt_tokens = int(prompt_tokens or 0)
-        completion_tokens = int(completion_tokens or 0)
-        total = int(total_tokens) if total_tokens else prompt_tokens + completion_tokens
-        with self._lock:
-            for bucket in (self._usage_totals, self._phase_usage[phase]):
-                bucket["prompt_tokens"] += prompt_tokens
-                bucket["completion_tokens"] += completion_tokens
-                bucket["total_tokens"] += total
-                bucket["calls_with_usage"] += 1
-
-    def record_call_without_usage(self, *, phase: str = "other") -> None:
-        phase = self._norm_phase(phase)
-        with self._lock:
-            for bucket in (self._usage_totals, self._phase_usage[phase]):
-                bucket["calls_without_usage"] += 1
-
-    def record_retry(self, retries: int, *, success: bool, phase: str = "other") -> None:
-        phase = self._norm_phase(phase)
-        with self._lock:
-            for bucket in (self._retry_totals, self._phase_retries[phase]):
-                bucket["calls_total"] += 1
-                bucket["retries_total"] += int(retries or 0)
-                if not success:
-                    bucket["failed_calls_total"] += 1
-
-    def get_usage_counters(self, phase: str = "all") -> dict[str, int]:
-        normalized = str(phase).strip().lower()
-        with self._lock:
-            return dict(self._phase_usage.get(normalized, self._usage_totals))
-
-    def get_retry_counters(self, phase: str = "all") -> dict[str, int]:
-        normalized = str(phase).strip().lower()
-        with self._lock:
-            return dict(self._phase_retries.get(normalized, self._retry_totals))
+        super().__init__(model_name)
 
 
 @dataclass

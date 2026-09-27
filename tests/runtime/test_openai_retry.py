@@ -45,7 +45,7 @@ def _text_response(content: str) -> MagicMock:
 
 @pytest.fixture(autouse=True)
 def _no_sleep(monkeypatch):
-    monkeypatch.setattr("silisocs.runtime.language_models.openai.time.sleep", lambda *_: None)
+    monkeypatch.setattr("silisocs.runtime.language_models.base.time.sleep", lambda *_: None)
 
 
 def test_sample_text_raises_after_bounded_retries(monkeypatch) -> None:

@@ -205,12 +205,25 @@ Probe results are saved to `probe_events.jsonl` in the simulation output directo
   "source_user": "Alice Smith",
   "label": "turnout_intent",
   "data": {
-    "probe_type": "BinaryProbe",
-    "raw_response": "I'd say about a 7",
-    "probe_return": "yes"
+    "probe_type": "turnout_intent",
+    "raw_response": "Yes, I plan to vote.",
+    "probe_return": "yes",
+    "probe_class": "silisocs.evaluations.probes.types.BinaryProbe",
+    "analysis_kind": "binary"
   }
 }
 ```
+
+Every row is self-describing: `probe_class` (the qualified class), `analysis_kind`
+(`binary | numeric | choice | freetext`), and, for probes with an answer set,
+`choices`. Evaluators and Studio panels score rows from these fields, so a custom
+probe class is scored by the `analysis_kind` it declares; runs written before these
+fields existed are typed from their `effective_config.yaml` instead.
+
+A probe entry names its class with `probe_type` (a built-in, a `probe_lib_module`
+class, or the bare name of any imported `ProbeBase` subclass; an ambiguous bare
+name raises) or with `class_path:` (a fully-qualified class, which wins over
+`probe_type`).
 
 The election world demonstrates probes in action with named built-in
 probes (vote preference, favorability, intent): see the
@@ -221,7 +234,7 @@ probes (vote preference, favorability, intent): see the
 When running studies with `silisocs-study`, you can use built-in probe evaluator presets:
 
 - `builtin.probe_metrics_detailed` (all probe events)
-- `builtin.probe_binary_detailed`
+- `builtin.probe_binary_detailed` (and the other `probe_<kind>` presets below select rows by `analysis_kind`)
 - `builtin.probe_numeric_detailed`
 - `builtin.probe_choice_detailed`
 - `builtin.probe_freetext_detailed`

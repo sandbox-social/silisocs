@@ -129,17 +129,12 @@ def add_agent(
     # runtime.agents per insertion is O(N^2) across construction.
     _reject_duplicate_name(runtime, name)
     model = models[object_to_model[name]]
-    if spec.compat == "concordia":
-        agent = _build_concordia_agent(spec=spec, model=model)
-    elif spec.compat:
+    if spec.compat not in (None, "", "concordia"):
         raise ValueError(f"Unsupported agent compat value: {spec.compat}")
+    cls = _load_class_for_compat(spec, kind="Agent")
+    if spec.compat == "concordia":
+        agent = _build_concordia_agent(builder_cls=cls, spec=spec, model=model)
     else:
-        if spec.class_path.startswith("silisocs.agents.concordia."):
-            raise TypeError(
-                f"Agent class '{spec.class_path}' is Concordia compatibility code. "
-                "Set `compat: concordia` so it is wrapped by ConcordiaAgentAdapter."
-            )
-        cls = load_attr(spec.class_path)
         agent_kwargs: dict[str, Any] = {"model": model, **_constructor_params(spec)}
         # Inject the memory-policy factory only into agents that accept it (a
         # framework kwarg, so it is filtered rather than raising for agents —
@@ -187,12 +182,14 @@ def add_game_master(
     name = str(spec.params["name"])
     _reject_duplicate_name(runtime, name)
     model = models[object_to_model[name]]
-    if spec.compat == "concordia":
-        gm = _build_concordia_game_master(spec=spec, model=model, agents=runtime.agents)
-    elif spec.compat:
+    if spec.compat not in (None, "", "concordia"):
         raise ValueError(f"Unsupported game-master compat value: {spec.compat}")
+    cls = _load_class_for_compat(spec, kind="Game master")
+    if spec.compat == "concordia":
+        gm = _build_concordia_game_master(
+            builder_cls=cls, spec=spec, model=model, agents=runtime.agents
+        )
     else:
-        cls = load_attr(spec.class_path)
         built = instantiate_with_supported_kwargs(
             cls,
             {"model": model, "agents": runtime.agents, **_constructor_params(spec)},
@@ -232,9 +229,26 @@ def construct_runtime_with_metrics(
         )
 
 
-def _build_concordia_agent(*, spec: RuntimeSpec, model: LanguageModel) -> Agent:
+def _load_class_for_compat(spec: RuntimeSpec, *, kind: str) -> Any:
+    """Load ``spec.class_path``, refusing a class whose declared bridge is not selected.
+
+    Compatibility code (e.g. the Concordia prefab) declares the bridge it needs as a
+    ``silisocs_compat`` ClassVar (namespaced, so an unrelated class attribute named
+    ``compat`` is never mistaken for it); construction asks the class rather than
+    its import path.
+    """
+    cls = load_attr(spec.class_path)
+    declared = getattr(cls, "silisocs_compat", None)
+    if isinstance(declared, str) and declared and declared != spec.compat:
+        raise TypeError(
+            f"{kind} class '{spec.class_path}' is {declared} compatibility code. "
+            f"Set `compat: {declared}` so it is wrapped by its compatibility adapter."
+        )
+    return cls
+
+
+def _build_concordia_agent(*, builder_cls: Any, spec: RuntimeSpec, model: LanguageModel) -> Agent:
     adapter = importlib.import_module("silisocs.adapters.concordia")
-    builder_cls = load_attr(spec.class_path)
     builder = instantiate_with_supported_kwargs(builder_cls, {"params": _constructor_params(spec)})
     memory_bank = adapter.make_concordia_memory_bank(
         str(spec.params.get("memory_backend", "list") or "list")
@@ -245,12 +259,12 @@ def _build_concordia_agent(*, spec: RuntimeSpec, model: LanguageModel) -> Agent:
 
 def _build_concordia_game_master(
     *,
+    builder_cls: Any,
     spec: RuntimeSpec,
     model: LanguageModel,
     agents: list[Agent],
 ) -> Any:
     adapter = importlib.import_module("silisocs.adapters.concordia")
-    builder_cls = load_attr(spec.class_path)
     builder = instantiate_with_supported_kwargs(builder_cls, {"params": _constructor_params(spec)})
     if hasattr(builder, "agents"):
         builder.agents = agents

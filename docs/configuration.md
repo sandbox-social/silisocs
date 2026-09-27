@@ -375,9 +375,16 @@ Each unset key falls back to the global `sim.action_mode` / `sim.tool_calling.mo
 scalar spelling — the block form survives only at the global `sim.tool_calling.mode`.
 
 Resolve compatibility is validated **per GM** against each GM's *effective*
-tool-calling mode: a GM whose effective mode is `single`/`multi` must pair its
-`components.resolve.built_in` with `tool_calling`, and a GM whose effective mode is
-`none` must not use the `tool_calling` resolve component.
+tool-calling mode, by asking the selected resolve class (built-in or `class_path`)
+for its declared `consumes_tool_calls` flag: a GM whose effective mode is
+`single`/`multi` needs a resolver that consumes tool calls (the built-in
+`tool_calling`), and a GM whose effective mode is `none` needs one that does not
+(`generic_action`, `parsed_action`). A custom resolve subclasses `ResolveComponent`
+and declares `consumes_tool_calls = True` when it reads `OutputType.TOOL_CALLS`
+(a `ToolCallingResolveComponent` subclass inherits it). A resolve slot naming
+neither `built_in` nor `class_path` is checked as the default the GM would pick
+(`generic_action` in generic action mode or on a non-social backend,
+`parsed_action` on a social one).
 
 ---
 
@@ -659,7 +666,7 @@ it):
   (`fully_connected_targets` is checked by the `social_media` GM initializer at
   startup, against the roles the built agents carry — see the GM initialize slot
   under [Seed Posts](#seed-posts).) Each
-  `eval.probes.probes.<id>` must be a mapping declaring a `probe_type`, so a
+  `eval.probes.probes.<id>` must be a mapping declaring a `probe_type` or a `class_path` (see [probes](probes.md)), so a
   mis-shaped probe block cannot silently deploy zero probes — except for an entry
   the probe deployer would skip anyway (`deployment.enabled: false`, globally or
   on the entry), so a disabled stub is not required to carry one.
@@ -1400,14 +1407,20 @@ clears an inherited params block. Observe components that explicitly accept
     This is how the `fixed_pre` broadcast flows in the bundled social scenarios
     are wired (see `scenarios/*/conf/env.yaml`).
 
-`initialize: social_media`, `observe: timeline_every_turn`, and
-`update: social_recommendation` call `SocialBackendApp`-only methods; naming one
-on a generic backend raises a `TypeError` at game-master build. Their generic
-counterparts are `app_initialize`, `app_observation`, and `app_update`/`none`.
-An omitted `observe` slot follows the backend automatically
+`initialize: social_media`, `observe: timeline_every_turn`,
+`resolve: parsed_action`, and `update: social_recommendation` call
+`SocialBackendApp`-only methods; naming one on a generic backend raises a
+`TypeError` at game-master build (and at a `swap_component` hot-swap). Their generic
+counterparts are `app_initialize`, `app_observation`, `generic_action`/`tool_calling`,
+and `app_update`/`none`. An omitted `observe` slot follows the backend automatically
 (`timeline_every_turn` for a social backend, `app_observation` otherwise), so a
-generic scenario need not spell it out. A custom component with the same
-requirement declares `requires_social_backend = True`.
+generic scenario need not spell it out. The check reads each component's
+`required_backend` class attribute (default `None`: any `BackendApp`); a custom
+component that calls methods of a richer backend interface declares it, e.g.
+`required_backend = SocialBackendApp`, and is refused on any backend that is not an
+instance of that class. The older `requires_social_backend = True` flag still means
+`required_backend = SocialBackendApp` but is deprecated (a `DeprecationWarning` at
+class definition).
 
 ### Social Setup and Participation
 
@@ -1832,6 +1845,13 @@ Tool-calling output style is automatically stripped from the base prompt when
 | Single action | `single_action` | Each agent acts once per episode |
 | Fixed count | `fixed_count` | Each agent gets N action turns per episode |
 | Open-ended | `open_ended` | Agent acts until outputting a done token |
+
+A turn policy that ends a turn on the agent's `FINISHED` control action declares
+the class attribute `uses_finish_action = True` (`open_ended` does). Any GM such a
+policy can drive — as the global policy, a `gm_turn_policies`/`flow_turn_policies`
+entry, or a `set_turn_policy` intervention — keeps `FINISHED` in its catalog: it is
+added to an `enabled_actions` allow-list, and naming it in `excluded_actions` is an
+error. A custom `class_path` policy without the attribute counts as `False`.
 
 ```yaml
 sim:

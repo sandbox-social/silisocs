@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.evaluations.normalize import is_agent_event, safe_int
+from silisocs.evaluations.probe_scoring import has_probe_response
 from silisocs.evaluations.run_artifact import load_run
 
 VALID_MODES = {"activity", "probes"}
@@ -62,11 +63,9 @@ def _summarize_probes(events: list[dict[str, Any]]) -> dict[str, Any]:
     probe_rows = [e for e in events if str(e.get("event_type", "")).strip() == "probe"]
     probe_labels = Counter(str(e.get("label", "")) for e in probe_rows)
 
-    responses_present = 0
-    for row in probe_rows:
-        data = row.get("data")
-        if isinstance(data, dict) and "probe_return" in data:
-            responses_present += 1
+    # "Answered" means what the detailed probe evaluators count: a non-empty answer
+    # (a failed probe logs ``probe_return: None`` and is not a response).
+    responses_present = sum(1 for row in probe_rows if has_probe_response(row))
 
     return {
         "summary_type": "probes",

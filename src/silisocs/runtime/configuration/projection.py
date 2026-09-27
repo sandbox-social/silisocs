@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+from silisocs.environments.backends.factory import resolve_backend_class
+from silisocs.environments.gm.components.factory import (
+    default_resolve_built_in,
+    resolve_component_class,
+)
+from silisocs.runtime.class_loading import slot_parts
 
 _ACTION_MODES = {"custom", "generic"}
 _TOOL_CALLING_MODES = {"none", "single", "multi"}
@@ -37,25 +45,62 @@ def normalize_tool_calling_mode(value: Any) -> str:
 def validate_resolve_tool_calling(
     *,
     tool_calling_mode: str,
-    resolve_built_in: str,
+    resolve_class: type[Any],
     resolve_path: str,
-    resolve_class_path: str = "",
 ) -> None:
-    """Assert tool-calling mode and resolver selection stay aligned (single source).
+    """Assert tool-calling mode and the selected resolver stay aligned (single source).
 
-    A custom resolve (``class_path``, which wins over ``built_in``) owns how it
-    handles tool calls, so it is not checked.
+    Asks the resolver class (built-in or ``class_path``) for its declared
+    ``consumes_tool_calls`` capability: a tool-calling mode needs a resolver that
+    consumes tool calls, a text mode one that does not.
     """
-    if str(resolve_class_path or "").strip():
-        return
     mode_uses_tool_calling = str(tool_calling_mode).strip().lower() not in {"", "none"}
-    resolve_uses_tool_calling = str(resolve_built_in).strip() == "tool_calling"
-    if mode_uses_tool_calling != resolve_uses_tool_calling:
+    consumes_tool_calls = bool(getattr(resolve_class, "consumes_tool_calls", False))
+    if mode_uses_tool_calling == consumes_tool_calls:
+        return
+    name = resolve_class.__name__
+    if mode_uses_tool_calling:
         raise ValueError(
-            "Tool-calling mode must match resolver selection: "
-            f"set {resolve_path}=tool_calling when sim.tool_calling.mode is single/multi, "
-            f"or set sim.tool_calling.mode=none when {resolve_path} is not tool_calling."
+            "Tool-calling mode must match resolver selection: tool-calling mode "
+            f"'{tool_calling_mode}' needs a resolver that consumes tool calls, but "
+            f"{resolve_path} selects {name} (consumes_tool_calls = False). Set "
+            f"{resolve_path}.built_in=tool_calling (or a class_path resolver declaring "
+            "consumes_tool_calls = True), or set the tool-calling mode to none."
         )
+    raise ValueError(
+        "Tool-calling mode must match resolver selection: "
+        f"{resolve_path} selects {name}, which consumes tool calls, but the tool-calling "
+        f"mode is '{tool_calling_mode or 'none'}'. Set the tool-calling mode to single/multi, "
+        f"or select a text resolver at {resolve_path} (e.g. built_in=generic_action)."
+    )
+
+
+def selected_resolve_class(
+    slot: Any, *, backend: Callable[[], type[Any] | None], action_mode: str
+) -> tuple[str, type[Any]]:
+    """Return ``(built_in name, class)`` a resolve slot selects, without building it.
+
+    ``class_path`` wins (the name is then ''); a slot naming neither gets the
+    components factory's default for the GM's backend class — ``backend`` is only
+    called in that case, so a configured slot never imports its backend.
+    """
+    built_in, class_path, _ = slot_parts(slot or {})
+    backend_cls = None if (built_in or class_path) else backend()
+    if not (built_in or class_path):
+        built_in = default_resolve_built_in(backend_cls, action_mode=action_mode)
+    resolve_class = resolve_component_class(
+        {"built_in": built_in, "class_path": class_path}, backend=backend_cls
+    )
+    return ("" if class_path else built_in), resolve_class
+
+
+def _backend_class(cfg: DictConfig, prefix: str) -> type[Any] | None:
+    """The backend class configured at ``{prefix}.backend`` (None when no type is set)."""
+    backend_type = str(OmegaConf.select(cfg, f"{prefix}.backend.type") or "").strip()
+    class_path = str(OmegaConf.select(cfg, f"{prefix}.backend.class_path") or "").strip()
+    if not backend_type and not class_path:
+        return None
+    return resolve_backend_class(backend_type, class_path=class_path or None)
 
 
 @dataclass(frozen=True)
@@ -90,20 +135,30 @@ class RuntimeProjection:
                 "Allowed values: none, single, multi."
             )
 
-        resolve_slots = _resolve_slot_built_ins(cfg)
-        for path, resolve_built_in in resolve_slots.items():
+        resolve_built_in = ""
+        for index, prefix in enumerate(_globally_governed_gm_prefixes(cfg)):
+            built_in, resolve_class = selected_resolve_class(
+                OmegaConf.select(cfg, f"{prefix}.components.resolve"),
+                backend=functools.partial(_backend_class, cfg, prefix),
+                action_mode=(
+                    normalize_action_mode(OmegaConf.select(cfg, f"{prefix}.action_mode"))
+                    or action_mode
+                ),
+            )
             validate_resolve_tool_calling(
                 tool_calling_mode=tool_calling_mode,
-                resolve_built_in=resolve_built_in,
-                resolve_path=path,
+                resolve_class=resolve_class,
+                resolve_path=f"{prefix}.components.resolve",
             )
+            if index == 0:
+                resolve_built_in = built_in
 
         engine_step = str(OmegaConf.select(cfg, "sim.engine.step.built_in") or "base")
 
         return cls(
             action_mode=action_mode,
             tool_calling_mode=tool_calling_mode,
-            resolve_built_in=next(iter(resolve_slots.values()), "parsed_action"),
+            resolve_built_in=resolve_built_in,
             engine_step=engine_step,
         )
 
@@ -129,13 +184,8 @@ def _gm_has_tool_calling_override(cfg: DictConfig, prefix: str) -> bool:
     return bool(str(alias).strip())
 
 
-def _custom_resolve(cfg: DictConfig, prefix: str) -> bool:
-    """True if the GM at ``prefix`` selects a custom resolve via ``class_path``."""
-    return bool(str(OmegaConf.select(cfg, f"{prefix}.components.resolve.class_path") or "").strip())
-
-
-def _resolve_slot_built_ins(cfg: DictConfig) -> dict[str, str]:
-    """Return resolve-slot built-ins governed by the global tool_calling mode.
+def _globally_governed_gm_prefixes(cfg: DictConfig) -> list[str]:
+    """Config prefixes of the GMs whose resolver the global tool_calling mode governs.
 
     GMs that declare their own ``tool_calling``/``tool_calling_mode`` are validated
     per-GM in build_game_masters against their effective mode, so they are skipped
@@ -143,18 +193,7 @@ def _resolve_slot_built_ins(cfg: DictConfig) -> dict[str, str]:
     """
     gms = OmegaConf.select(cfg, "env.gm_orchestration.gms")
     if isinstance(gms, (list, tuple, ListConfig)) and gms:
-        slots: dict[str, str] = {}
-        for idx, _gm in enumerate(gms):
-            prefix = f"env.gm_orchestration.gms.{idx}"
-            if _gm_has_tool_calling_override(cfg, prefix) or _custom_resolve(cfg, prefix):
-                continue
-            path = f"{prefix}.components.resolve.built_in"
-            slots[path] = str(OmegaConf.select(cfg, path) or "parsed_action").strip()
-        return slots
-    if _gm_has_tool_calling_override(cfg, "env.gm") or _custom_resolve(cfg, "env.gm"):
-        return {}
-    return {
-        "env.gm.components.resolve.built_in": str(
-            OmegaConf.select(cfg, "env.gm.components.resolve.built_in") or "parsed_action"
-        ).strip()
-    }
+        prefixes = [f"env.gm_orchestration.gms.{idx}" for idx in range(len(gms))]
+    else:
+        prefixes = ["env.gm"]
+    return [prefix for prefix in prefixes if not _gm_has_tool_calling_override(cfg, prefix)]

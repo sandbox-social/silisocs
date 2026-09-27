@@ -1,19 +1,22 @@
-"""Probe-response scoring for the detailed probe evaluators.
+"""Probe-response scoring for the detailed probe evaluators and Studio panels.
 
-Reads the run's probe configuration (declared types, choice sets, carry-forward),
-buckets each probe response by its registered analysis kind
-(:func:`~silisocs.evaluations.probes.types.probe_analysis_kind`), and folds the
-responses into per-type/label/episode/agent counters plus the flat ``aggregated``
+Each probe row is typed by the declaration the deployer stamped into it
+(``probe_class`` / ``analysis_kind`` / ``choices``, see
+:func:`~silisocs.evaluations.probes.types.probe_row_fields`) — :class:`ProbeTyping`
+— and scored by the one handler its analysis kind owns (:data:`_KIND_HANDLERS`):
+plot records, per-type/label/episode/agent counters, and the flat ``aggregated``
 block study summaries compare. Answers are normalized by
-:mod:`silisocs.evaluations.normalize`, the same code probe parsing and Studio use.
+:mod:`silisocs.runtime.text`, the same code probe parsing uses.
 """
 
 from __future__ import annotations
 
+import functools
 import importlib
 import re
 import statistics
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,21 +24,25 @@ from typing import Any
 import yaml
 
 from silisocs.evaluations.normalize import metric_slugs, safe_int
-from silisocs.evaluations.probes.types import probe_analysis_kind
+from silisocs.evaluations.probes.types import (
+    PROBE_ANALYSIS_KINDS,
+    iter_probe_configs,
+    probe_analysis_kind,
+)
+from silisocs.runtime.class_loading import load_class
 from silisocs.runtime.text import normalize_binary, parse_number
 
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z'-]{2,}")
 _CHOICE_WORD_THRESHOLD = 4
 #: probe_mode stamped on rows synthesized by ``hold_last_response`` carry-forward.
 IMPUTED_MODE = "carry_forward_imputed"
+#: The row fields that type a probe row; carry-forward copies them onto imputed rows.
+_TYPING_FIELDS = ("probe_class", "analysis_kind", "choices")
 
-#: ``probe_*`` evaluator mode -> the probe type it is restricted to.
-PROBE_FILTER_BY_MODE = {
+#: ``probe_*`` evaluator mode -> the analysis kind it is restricted to (None = all).
+PROBE_FILTER_BY_MODE: dict[str, str | None] = {
     "probe_metrics": None,
-    "probe_binary": "BinaryProbe",
-    "probe_numeric": "NumericRatingProbe",
-    "probe_choice": "ChoiceProbe",
-    "probe_freetext": "FreeTextProbe",
+    **{f"probe_{kind}": kind for kind in PROBE_ANALYSIS_KINDS},
 }
 
 
@@ -56,67 +63,72 @@ def _probes_config(run_dir: Path) -> dict[str, Any]:
     return probes if isinstance(probes, dict) else {}
 
 
-def _probe_items(probes: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = probes.get("probes", {})
-    items = list(raw.values()) if isinstance(raw, dict) else raw if isinstance(raw, list) else []
-    return [item for item in items if isinstance(item, dict)]
-
-
-def _item_names(item: dict[str, Any]) -> list[str]:
-    """The labels a probe's events may carry: its ``probe_name`` and ``probe_data.name``."""
-    probe_data = _mapping(item.get("probe_data"))
-    return [str(name) for name in (item.get("probe_name"), probe_data.get("name")) if name]
-
-
 def load_probe_type_map(run_dir: Path) -> dict[str, str]:
-    """Load a mapping of probe label to probe type from the run's config.
+    """Map each configured probe label to its configured type name (config path).
 
-    Also imports the run's ``probe_lib_module`` so custom probe classes register
-    their ``analysis_kind`` in THIS process — evaluators run in the study/Studio
-    process, not the runner that loaded ``plugins:``. A configured module that
-    cannot be imported raises: scoring would otherwise silently switch to
-    heuristic inference and report different numbers.
+    Only rows written before probe rows were stamped with their probe's
+    declaration need this (see :class:`ProbeTyping`). Also imports the run's
+    ``probe_lib_module`` and every entry's ``class_path`` so custom probe classes
+    register their ``analysis_kind`` in THIS process — evaluators run in the
+    study/Studio process, not the runner that loaded ``plugins:``. A configured
+    module or class that cannot be imported raises: scoring would otherwise
+    silently switch to heuristic inference and report different numbers.
     """
     probes = _probes_config(run_dir)
+    configs = list(iter_probe_configs(probes))
+    # NOT best-effort: without these imports' registrations every probe silently
+    # falls back to heuristic type inference, which scores DIFFERENT numbers with
+    # no trace in the output. The runtime side raises here too.
     probe_lib_module = str(probes.get("probe_lib_module") or "").strip()
     if probe_lib_module:
-        # NOT best-effort: without this module's registrations every probe silently
-        # falls back to heuristic type inference, which scores DIFFERENT numbers
-        # with no trace in the output. The runtime side raises here too.
-        try:
-            importlib.import_module(probe_lib_module)
-        except Exception as exc:
-            raise ImportError(
-                f"Could not import the run's probe_lib_module {probe_lib_module!r} "
-                f"({exc}). Evaluators need it to score probes by their declared type, "
-                "and they commonly run in a DIFFERENT process and working directory "
-                "than the run that produced "
-                f"{run_dir} — a scenario-local module that imported fine for the "
-                "runner is often not on this process's sys.path.\n"
-                "Fix it by making the module importable from wherever evaluation runs: "
-                "install it (`uv pip install -e <its package>`), put its parent "
-                "directory on PYTHONPATH, or invoke the evaluator from the directory "
-                "the runner used. Listing it under the run's top-level `plugins:` only "
-                "imports it inside the runner, so it does not by itself make the module "
-                "importable here."
-            ) from exc
+        _import_for_scoring(
+            f"probe_lib_module {probe_lib_module!r}",
+            lambda: importlib.import_module(probe_lib_module),
+            run_dir,
+        )
+    for config in configs:
+        if config.class_path:
+            _import_for_scoring(
+                f"probe class_path {config.class_path!r}",
+                functools.partial(load_class, config.class_path, what="probe class"),
+                run_dir,
+            )
 
     return {
-        name: str(item.get("probe_type") or "Unknown")
-        for item in _probe_items(probes)
-        for name in _item_names(item)
+        label: config.class_path or config.probe_type or "Unknown"
+        for config in configs
+        for label in config.labels
     }
 
 
+def _import_for_scoring(what: str, load: Callable[[], Any], run_dir: Path) -> None:
+    """Run ``load``; an import failure raises naming ``what`` and how to fix it."""
+    try:
+        load()
+    except Exception as exc:
+        raise ImportError(
+            f"Could not import the run's {what} ({exc}). Evaluators need it to score "
+            "probes by their declared type, and they commonly run in a DIFFERENT "
+            "process and working directory than the run that produced "
+            f"{run_dir} — a scenario-local module that imported fine for the "
+            "runner is often not on this process's sys.path.\n"
+            "Fix it by making the module importable from wherever evaluation runs: "
+            "install it (`uv pip install -e <its package>`), put its parent "
+            "directory on PYTHONPATH, or invoke the evaluator from the directory "
+            "the runner used. Listing it under the run's top-level `plugins:` only "
+            "imports it inside the runner, so it does not by itself make the module "
+            "importable here."
+        ) from exc
+
+
 def load_probe_choices(run_dir: Path) -> dict[str, list[str]]:
-    """Each choice probe's declared answer set, by label (the shares' zero-fill vocabulary)."""
+    """Each choice probe's configured answer set, by label (config path; see above)."""
     out: dict[str, list[str]] = {}
-    for item in _probe_items(_probes_config(run_dir)):
-        probe_data = _mapping(item.get("probe_data"))
-        choices = [str(choice) for choice in probe_data.get("choices") or []]
-        for name in _item_names(item):
+    for config in iter_probe_configs(_probes_config(run_dir)):
+        choices = [str(choice) for choice in config.probe_data.get("choices") or []]
+        for label in config.labels:
             if choices:
-                out[name] = choices
+                out[label] = choices
     return out
 
 
@@ -126,8 +138,8 @@ def load_hold_last_response(run_dir: Path) -> bool:
     return isinstance(deployment, dict) and bool(deployment.get("hold_last_response", False))
 
 
-def _has_probe_response(row: dict[str, Any]) -> bool:
-    """Return whether a probe row carries a non-empty response."""
+def has_probe_response(row: Mapping[str, Any]) -> bool:
+    """Whether a probe row carries a non-empty response (the one "answered" definition)."""
     data = _mapping(row.get("data"))
     response = data.get("probe_return")
     return response is not None and str(response).strip() != ""
@@ -151,20 +163,25 @@ def apply_carry_forward_probe_rows(probe_rows: list[dict[str, Any]]) -> list[dic
     out = list(probe_rows)
     synthetic_index = -1
     for (source_user, label), episode_map in by_key_episode.items():
-        last_response: Any = None
+        last_data: dict[str, Any] | None = None
         for episode in episodes:
             existing = episode_map.get(episode)
             if existing is not None:
-                if _has_probe_response(existing):
-                    last_response = existing["data"]["probe_return"]
+                if has_probe_response(existing):
+                    last_data = existing["data"]
                 continue
-            if last_response is None:
+            if last_data is None:
                 continue
+            typing = {key: last_data[key] for key in _TYPING_FIELDS if key in last_data}
             out.append(
                 {
                     "source_user": source_user,
                     "label": label,
-                    "data": {"probe_return": last_response, "probe_mode": IMPUTED_MODE},
+                    "data": {
+                        **typing,
+                        "probe_return": last_data["probe_return"],
+                        "probe_mode": IMPUTED_MODE,
+                    },
                     "episode": episode,
                     "event_type": "probe",
                     "event_index": synthetic_index,
@@ -176,68 +193,158 @@ def apply_carry_forward_probe_rows(probe_rows: list[dict[str, Any]]) -> list[dic
     return out
 
 
-def infer_probe_type(response: Any) -> str:
-    """Infer the probe type (binary/numeric/choice/freetext) from a response."""
+#: ``per_type`` key of a row typed only by inference: the built-in class of its kind.
+_INFERRED_TYPE_NAMES: dict[str | None, str] = {
+    "binary": "BinaryProbe",
+    "numeric": "NumericRatingProbe",
+    "choice": "ChoiceProbe",
+    "freetext": "FreeTextProbe",
+    None: "Unknown",
+}
+
+
+def infer_probe_kind(response: Any) -> str | None:
+    """Guess an analysis kind from an answer alone (untyped rows of older runs)."""
     if normalize_binary(response) is not None:
-        return "BinaryProbe"
+        return "binary"
     if parse_number(response) is not None:
-        return "NumericRatingProbe"
+        return "numeric"
     text = str(response or "").strip()
     if not text:
-        return "Unknown"
-    if len(text.split()) <= _CHOICE_WORD_THRESHOLD:
-        return "ChoiceProbe"
-    return "FreeTextProbe"
+        return None
+    return "choice" if len(text.split()) <= _CHOICE_WORD_THRESHOLD else "freetext"
 
 
 def probe_kind(label: str, response: Any, type_map: dict[str, str]) -> str | None:
-    """The analysis kind a response is scored as: its label's declared type, else inferred."""
-    return probe_analysis_kind(type_map.get(label) or infer_probe_type(response))
+    """Config-path kind of a response: its label's configured type, else inferred.
+
+    For callers holding only ``(label, value)``; a caller holding the row should
+    use :meth:`ProbeTyping.of`, which reads the row's own declaration first.
+    """
+    if label in type_map:
+        return probe_analysis_kind(type_map[label])
+    return infer_probe_kind(response)
 
 
-def _probe_rows(events: list[dict[str, Any]], run_dir: Path) -> list[dict[str, Any]]:
-    rows = [row for row in events if str(row.get("event_type", "")).lower() == "probe"]
+@dataclass(frozen=True)
+class ProbeType:
+    """How one probe row is scored.
+
+    ``name`` keys ``per_type`` and ``probe_type_by_label`` (the class's bare name;
+    for a row neither stamped nor configured, the built-in class its answer is
+    inferred as, see :data:`_INFERRED_TYPE_NAMES`); ``kind`` picks the scoring
+    handler (``None`` = unscored); ``choices`` is the answer-share vocabulary.
+    ``inferred`` marks a heuristically typed row, which ``probe_type_by_label``
+    reports as ``"inferred"``.
+    """
+
+    name: str
+    kind: str | None
+    choices: tuple[str, ...] = ()
+    inferred: bool = False
+
+    @property
+    def label_type(self) -> str:
+        """The row's ``probe_type_by_label`` entry."""
+        return "inferred" if self.inferred else self.name
+
+
+class ProbeTyping:
+    """Types probe rows: from each row's stamped declaration, else the run's config.
+
+    Rows written by the deployer carry ``probe_class`` / ``analysis_kind`` /
+    ``choices``, so they are typed from the row alone — no config re-read, no
+    ``probe_lib_module`` import in the evaluating process, and a custom probe is
+    scored exactly by the kind it declares.
+
+    The config path exists ONLY for rows written before rows were stamped (older
+    runs): the label's configured ``probe_type`` (via ``type_map``, or the run's
+    ``effective_config.yaml``) and choice sets, and for a label the config does not
+    declare a heuristic guess from the answer. It is loaded lazily, on the first
+    such row.
+    """
+
+    def __init__(
+        self,
+        run_dir: Path | None = None,
+        *,
+        type_map: Mapping[str, str] | None = None,
+        choices: Mapping[str, list[str]] | None = None,
+    ) -> None:
+        self._run_dir = run_dir
+        self._type_map = dict(type_map) if type_map is not None else None
+        self._choices = dict(choices) if choices is not None else None
+
+    def of(self, row: Mapping[str, Any]) -> ProbeType:
+        """The row's probe type."""
+        data = _mapping(row.get("data"))
+        if "analysis_kind" in data:
+            kind = data["analysis_kind"]
+            if kind is not None and kind not in PROBE_ANALYSIS_KINDS:
+                raise ValueError(
+                    f"Probe row {row.get('label')!r} declares analysis_kind {kind!r}, "
+                    f"not one of {PROBE_ANALYSIS_KINDS}."
+                )
+            name = str(data.get("probe_class") or "unknown").rsplit(".", 1)[-1]
+            return ProbeType(name, kind, tuple(str(c) for c in data.get("choices") or ()))
+        return self._from_config(str(row.get("label", "")).strip(), data.get("probe_return"))
+
+    def _from_config(self, label: str, response: Any) -> ProbeType:
+        # Unstamped row (a run written before probe rows carried their probe's
+        # declaration): fall back to the run's config, then to inference.
+        if self._type_map is None:
+            self._type_map = load_probe_type_map(self._run_dir) if self._run_dir else {}
+        if self._choices is None:
+            self._choices = load_probe_choices(self._run_dir) if self._run_dir else {}
+        choices = tuple(self._choices.get(label, ()))
+        if label in self._type_map:
+            configured = self._type_map[label]
+            # Keyed by the bare class name, like a stamped row's ``probe_class``.
+            name = configured.rsplit(".", 1)[-1]
+            return ProbeType(name, probe_analysis_kind(configured), choices)
+        kind = infer_probe_kind(response)
+        return ProbeType(_INFERRED_TYPE_NAMES[kind], kind, choices, inferred=True)
+
+
+def scored_probe_rows(events: Iterable[Mapping[str, Any]], run_dir: Path) -> list[dict[str, Any]]:
+    """The run's probe rows as every scorer sees them: carry-forward applied when enabled."""
+    rows = [dict(row) for row in events if str(row.get("event_type", "")).lower() == "probe"]
     return apply_carry_forward_probe_rows(rows) if load_hold_last_response(run_dir) else rows
 
 
+def _check_kind(analysis_kind: str | None) -> None:
+    if analysis_kind is not None and analysis_kind not in PROBE_ANALYSIS_KINDS:
+        raise ValueError(
+            f"Unknown probe analysis kind {analysis_kind!r}; expected one of "
+            f"{PROBE_ANALYSIS_KINDS} (or None for all)."
+        )
+
+
 def extract_probe_records(
-    events: list[dict[str, Any]],
+    events: Iterable[Mapping[str, Any]],
     run_dir: Path,
-    probe_type_filter: str | None = None,
+    analysis_kind: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Extract probe responses grouped into choice, numeric, and freetext records.
+    """Answered probe responses as plot records, grouped by :data:`RECORD_BUCKETS`.
 
-    Scoring is registry-driven (``ProbeBase.analysis_kind``). Binary answers are
-    normalized to Yes/No; choice answers are kept verbatim, as the metrics do.
+    Each record is ``{label, episode, **fields}`` with the fields its kind's
+    handler builds; ``analysis_kind`` restricts to one kind.
     """
-    type_map = load_probe_type_map(run_dir)
-    records: dict[str, list[dict[str, Any]]] = {"choice": [], "numeric": [], "freetext": []}
-
-    for row in _probe_rows(events, run_dir):
-        if not _has_probe_response(row):
+    _check_kind(analysis_kind)
+    typing = ProbeTyping(run_dir)
+    records: dict[str, list[dict[str, Any]]] = {bucket: [] for bucket in RECORD_BUCKETS}
+    for row in scored_probe_rows(events, run_dir):
+        if not has_probe_response(row):
             continue
-        label = str(row.get("label", "")).strip() or "unknown"
-        episode = safe_int(row.get("episode"))
-        response = row["data"]["probe_return"]
-        probe_type = type_map.get(label) or infer_probe_type(response)
-        if probe_type_filter is not None and probe_type != probe_type_filter:
+        kind = typing.of(row).kind
+        if kind is None or (analysis_kind is not None and kind != analysis_kind):
             continue
-
-        kind = probe_analysis_kind(probe_type)
-        if kind == "binary":
-            choice = normalize_binary(response) or "Other"
-            records["choice"].append({"label": label, "episode": episode, "choice": choice})
-        elif kind == "choice":
-            choice = str(response).strip()
-            records["choice"].append({"label": label, "episode": episode, "choice": choice})
-        elif kind == "numeric":
-            numeric = parse_number(response)
-            if numeric is not None:
-                records["numeric"].append({"label": label, "episode": episode, "value": numeric})
-        elif kind == "freetext":
-            text = str(response)
-            records["freetext"].append(
-                {"label": label, "episode": episode, "text": text, "word_count": len(text.split())}
+        handler = _KIND_HANDLERS[kind]
+        fields = handler.record(row["data"]["probe_return"])
+        if fields is not None:
+            label = str(row.get("label", "")).strip() or "unknown"
+            records[handler.bucket].append(
+                {"label": label, "episode": safe_int(row.get("episode")), **fields}
             )
     return records
 
@@ -274,42 +381,89 @@ class ProbeAccumulation:
     free_text_tokens: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
     choice_values: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
     binary_values: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    #: label -> its probe type name, and -> its declared answer set (choice vocabulary).
+    label_types: dict[str, str] = field(default_factory=dict)
+    choices: dict[str, list[str]] = field(default_factory=dict)
     kept_rows: int = 0
     dropped_rows: int = 0
 
 
-def _accumulate_typed_response(
-    acc: ProbeAccumulation, probe_type: str, label: str, response: Any
-) -> None:
-    """Accumulate one present probe response into the per-type/per-label stats."""
-    kind = probe_analysis_kind(probe_type)
-    if kind == "binary":
-        key = normalize_binary(response) or "Other"
-        acc.per_type[probe_type][f"answer_{key}"] += 1
-        acc.binary_values[label][key] += 1
-    elif kind == "numeric":
-        num = parse_number(response)
-        if num is not None:
-            acc.numeric_values[label].append(num)
-            acc.per_type[probe_type]["numeric_values_parsed"] += 1
-        else:
-            acc.per_type[probe_type]["numeric_values_unparsed"] += 1
-    elif kind == "choice":
-        acc.choice_values[label][str(response).strip() or "<empty>"] += 1
-    elif kind == "freetext":
-        text = str(response)
-        acc.free_text_lengths[label].append(float(len(text)))
-        acc.free_text_word_counts[label].append(float(len(text.split())))
-        for token in TOKEN_RE.findall(text.lower()):
-            acc.free_text_tokens[label][token] += 1
+def _accumulate_binary(acc: ProbeAccumulation, type_name: str, label: str, response: Any) -> None:
+    key = normalize_binary(response) or "Other"
+    acc.per_type[type_name][f"answer_{key}"] += 1
+    acc.binary_values[label][key] += 1
+
+
+def _accumulate_numeric(acc: ProbeAccumulation, type_name: str, label: str, response: Any) -> None:
+    num = parse_number(response)
+    if num is not None:
+        acc.numeric_values[label].append(num)
+        acc.per_type[type_name]["numeric_values_parsed"] += 1
+    else:
+        acc.per_type[type_name]["numeric_values_unparsed"] += 1
+
+
+def _accumulate_choice(acc: ProbeAccumulation, type_name: str, label: str, response: Any) -> None:
+    acc.choice_values[label][str(response).strip() or "<empty>"] += 1
+
+
+def _accumulate_freetext(acc: ProbeAccumulation, type_name: str, label: str, response: Any) -> None:
+    text = str(response)
+    acc.free_text_lengths[label].append(float(len(text)))
+    acc.free_text_word_counts[label].append(float(len(text.split())))
+    for token in TOKEN_RE.findall(text.lower()):
+        acc.free_text_tokens[label][token] += 1
+
+
+def _numeric_record(response: Any) -> dict[str, Any] | None:
+    value = parse_number(response)
+    return None if value is None else {"value": value}
+
+
+def _freetext_record(response: Any) -> dict[str, Any]:
+    text = str(response)
+    return {"text": text, "word_count": len(text.split())}
+
+
+@dataclass(frozen=True)
+class _KindHandler:
+    """Everything one analysis kind contributes to scoring.
+
+    ``bucket``: the plot-record group its records join (binary answers plot as
+    choice shares); ``record``: the plot-record fields of one answer (``None`` =
+    unplottable); ``accumulate``: fold one answer into the counters.
+    """
+
+    bucket: str
+    record: Callable[[Any], dict[str, Any] | None]
+    accumulate: Callable[[ProbeAccumulation, str, str, Any], None]
+
+
+#: The one per-kind table: every kind in PROBE_ANALYSIS_KINDS, and nothing else.
+_KIND_HANDLERS: dict[str, _KindHandler] = {
+    "binary": _KindHandler(
+        "choice", lambda r: {"choice": normalize_binary(r) or "Other"}, _accumulate_binary
+    ),
+    "numeric": _KindHandler("numeric", _numeric_record, _accumulate_numeric),
+    "choice": _KindHandler("choice", lambda r: {"choice": str(r).strip()}, _accumulate_choice),
+    "freetext": _KindHandler("freetext", _freetext_record, _accumulate_freetext),
+}
+if set(_KIND_HANDLERS) != set(PROBE_ANALYSIS_KINDS):
+    raise RuntimeError("probe_scoring._KIND_HANDLERS must cover exactly PROBE_ANALYSIS_KINDS.")
+
+#: Plot-record groups, in :func:`extract_probe_records` output order.
+RECORD_BUCKETS: tuple[str, ...] = tuple(
+    dict.fromkeys(_KIND_HANDLERS[kind].bucket for kind in PROBE_ANALYSIS_KINDS)
+)
 
 
 def accumulate_probe_rows(
-    probe_rows: list[dict[str, Any]],
-    type_map: dict[str, str],
-    probe_type_filter: str | None,
+    probe_rows: Iterable[Mapping[str, Any]],
+    typing: ProbeTyping,
+    analysis_kind: str | None = None,
 ) -> ProbeAccumulation:
     """Fold probe rows into per-type/label/episode/agent counters (one pass)."""
+    _check_kind(analysis_kind)
     acc = ProbeAccumulation()
     for row in probe_rows:
         label = str(row.get("label", "")).strip() or "unknown"
@@ -317,23 +471,26 @@ def accumulate_probe_rows(
         agent = str(row.get("source_user", "")).strip() or "unknown"
         data = _mapping(row.get("data"))
         response = data.get("probe_return")
-        has_response = _has_probe_response(row)
+        has_response = has_probe_response(row)
         probe_mode = str(data.get("probe_mode", "")).strip() or "unknown"
 
-        probe_type = type_map.get(label) or infer_probe_type(response)
-        if probe_type_filter is not None and probe_type != probe_type_filter:
+        probe_type = typing.of(row)
+        if analysis_kind is not None and probe_type.kind != analysis_kind:
             acc.dropped_rows += 1
             continue
 
         acc.kept_rows += 1
+        acc.label_types[label] = probe_type.label_type
+        if probe_type.choices:
+            acc.choices[label] = list(probe_type.choices)
         if not has_response:
             outcome = "responses_missing"
         elif probe_mode == IMPUTED_MODE:
             outcome = "responses_imputed"
         else:
             outcome = "responses_present"
-        acc.per_type[probe_type]["total_events"] += 1
-        acc.per_type[probe_type][outcome] += 1
+        acc.per_type[probe_type.name]["total_events"] += 1
+        acc.per_type[probe_type.name][outcome] += 1
         acc.per_label_counts[label]["total_events"] += 1
         acc.per_label_counts[label][outcome] += 1
         acc.per_label_modes[label][probe_mode] += 1
@@ -341,19 +498,17 @@ def accumulate_probe_rows(
         acc.per_agent_counts[agent] += 1
         acc.per_agent_episode_counts[agent][episode] += 1
 
-        if has_response:
-            _accumulate_typed_response(acc, probe_type, label, response)
+        if has_response and probe_type.kind is not None:
+            _KIND_HANDLERS[probe_type.kind].accumulate(acc, probe_type.name, label, response)
     return acc
 
 
-def _build_per_label_probe_output(
-    acc: ProbeAccumulation, type_map: dict[str, str]
-) -> dict[str, Any]:
+def _build_per_label_probe_output(acc: ProbeAccumulation) -> dict[str, Any]:
     """Build the per-label probe summary (counts, stats, and token frequencies)."""
     per_label_out: dict[str, Any] = {}
     for label, counts in sorted(acc.per_label_counts.items()):
         entry: dict[str, Any] = {
-            "probe_type": type_map.get(label) or "inferred",
+            "probe_type": acc.label_types.get(label, "inferred"),
             "total_events": int(counts.get("total_events", 0)),
             "responses_present": int(counts.get("responses_present", 0)),
             "responses_imputed": int(counts.get("responses_imputed", 0)),
@@ -426,7 +581,8 @@ def aggregated_probe_metrics(
     full answer vocabulary (Yes/No, or the declared ``choices``) so an answer
     nobody gave reads 0 rather than missing, and free-text mean word count.
     Observed and carry-forward-imputed responses are counted separately; the
-    response rate covers observed rows only.
+    response rate covers observed rows only. ``choices`` adds to (and overrides)
+    the answer sets the rows declared.
     """
     aggregated = _response_count_metrics(acc)
 
@@ -436,7 +592,7 @@ def aggregated_probe_metrics(
             aggregated[f"probe_{slug[label]}_mean"] = statistics.fmean(values)
             aggregated[f"probe_{slug[label]}_n"] = float(len(values))
 
-    aggregated.update(_answer_share_metrics(acc, slug, choices or {}))
+    aggregated.update(_answer_share_metrics(acc, slug, {**acc.choices, **(choices or {})}))
 
     for label, counts in acc.free_text_word_counts.items():
         if counts:
@@ -448,30 +604,28 @@ def aggregated_probe_metrics(
 def build_probe_metrics_with_context(
     events: list[dict[str, Any]],
     run_dir: Path,
-    probe_type_filter: str | None = None,
+    analysis_kind: str | None = None,
 ) -> dict[str, Any]:
     """Build probe metrics per type, label, episode, and agent from run context."""
     probe_rows_raw = [row for row in events if str(row.get("event_type", "")).lower() == "probe"]
-    hold_last_response = load_hold_last_response(run_dir)
-    probe_rows = _probe_rows(events, run_dir)
-    type_map = load_probe_type_map(run_dir)
-    acc = accumulate_probe_rows(probe_rows, type_map, probe_type_filter)
+    probe_rows = scored_probe_rows(events, run_dir)
+    acc = accumulate_probe_rows(probe_rows, ProbeTyping(run_dir), analysis_kind)
 
     return {
-        "aggregated": aggregated_probe_metrics(acc, load_probe_choices(run_dir)),
+        "aggregated": aggregated_probe_metrics(acc),
         "summary_type": "probe_metrics",
-        "filter_probe_type": probe_type_filter,
+        "filter_analysis_kind": analysis_kind,
         "total_events": len(events),
         "total_probe_events": len(probe_rows),
         "total_probe_events_raw": len(probe_rows_raw),
-        "carry_forward_enabled": hold_last_response,
+        "carry_forward_enabled": load_hold_last_response(run_dir),
         "filtered_probe_events": acc.kept_rows,
         "filtered_out_probe_events": acc.dropped_rows,
         "probe_type_by_label": {
-            label: (type_map.get(label) or "inferred") for label in sorted(acc.per_label_counts)
+            label: acc.label_types.get(label, "inferred") for label in sorted(acc.per_label_counts)
         },
         "per_type": {ptype: dict(counter) for ptype, counter in sorted(acc.per_type.items())},
-        "per_label": _build_per_label_probe_output(acc, type_map),
+        "per_label": _build_per_label_probe_output(acc),
         "per_episode": {str(k): int(v) for k, v in sorted(acc.per_episode_counts.items())},
         "per_agent": {k: int(v) for k, v in sorted(acc.per_agent_counts.items())},
         "per_agent_per_episode": {

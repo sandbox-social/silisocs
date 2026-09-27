@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -77,21 +78,16 @@ class OpenClawAdapter:
 
     # ---- turns ------------------------------------------------------------ #
 
-    @staticmethod
-    def _compose(request: HarnessTurnRequest) -> str:
-        parts = [request.observations.strip(), request.prompt.strip()]
-        return "\n\n".join(part for part in parts if part)
-
     async def run_turn_async(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         if self._agent_call is None:
             raise RuntimeError(_NO_TRANSPORT)
-        if self._registry is not None:
-            self._registry.bind(self._name, request.surface)
-        try:
-            result = await self._agent_call(self._compose(request))
-        finally:
-            if self._registry is not None:
-                self._registry.clear(self._name)
+        binding = (
+            self._registry.bound(self._name, request.surface)
+            if self._registry is not None
+            else nullcontext()
+        )
+        with binding:
+            result = await self._agent_call(request.message)
         return HarnessTurnResult(
             final_text=extract_text(result, _OPENCLAW_TEXT_KEYS),
             usage=extract_usage(result),
@@ -107,10 +103,7 @@ class OpenClawAdapter:
     def run_probe(self, request: HarnessProbeRequest) -> str:
         if self._agent_call is None:
             raise RuntimeError(_NO_TRANSPORT)
-        instruction = request.prompt
-        if request.options:
-            instruction += "\nAnswer with exactly one of: " + ", ".join(request.options)
-        result = asyncio.run(self._agent_call(instruction))
+        result = asyncio.run(self._agent_call(request.instruction))
         return extract_text(result, _OPENCLAW_TEXT_KEYS)
 
     # ---- checkpoint (bounded workspace snapshot) -------------------------- #

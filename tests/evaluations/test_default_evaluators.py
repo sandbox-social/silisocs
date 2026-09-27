@@ -105,7 +105,7 @@ def test_probe_metrics_use_configured_probe_types(tmp_path: Path) -> None:
     )
 
     cfg = {
-        "world": {
+        "eval": {
             "probes": {
                 "probes": {
                     "vote_intent": {
@@ -163,7 +163,7 @@ def test_probe_type_filtered_mode(tmp_path: Path) -> None:
     )
 
     cfg = {
-        "world": {
+        "eval": {
             "probes": {
                 "probes": {
                     "vote_intent": {
@@ -185,7 +185,7 @@ def test_probe_type_filtered_mode(tmp_path: Path) -> None:
     events = list(_read_jsonl(run_dir / "action_events.jsonl"))
     payload = _build_payload("probe_binary", events, run_dir)
 
-    assert payload["filter_probe_type"] == "BinaryProbe"
+    assert payload["filter_analysis_kind"] == "binary"
     assert payload["filtered_probe_events"] == 1
     assert payload["filtered_out_probe_events"] == 1
 
@@ -215,7 +215,7 @@ def test_probe_postprocessor_accepts_nonexistent_output_json_context(tmp_path: P
     )
 
     cfg = {
-        "world": {
+        "eval": {
             "probes": {
                 "probes": {
                     "vote_choice": {

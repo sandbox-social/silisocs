@@ -478,6 +478,11 @@ Behavior notes:
 - The action text emitted by fixed agents is compatible with existing resolve components.
 - `fixed_action_plan` is strict dict-only (`episode -> list[action]`), not list-based.
 - You can load the same structure from a file using `params.fixed_action_plan_file` (`.json/.yaml/.yml`).
+- A persona class's `fixed_action` block (rendered from `fixed_action_sets`) is passed to the
+  class as-is; `FixedAgent` (and any subclass) builds its own plan from it. The three plan
+  sources (`fixed_action`, `fixed_action_plan`, `fixed_action_plan_file`) are mutually exclusive.
+- An action's `args` are passed verbatim: as tool-call arguments under tool calling, and as
+  `content` / `target_id` fields under the `parsed_action` text format (no argument renaming).
 
 Compatibility notes:
 

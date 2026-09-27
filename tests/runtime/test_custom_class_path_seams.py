@@ -262,15 +262,14 @@ def test_checkpoint_save_class_path_builds_custom_strategy(tmp_path):
 
 
 def test_probe_lib_module_resolves_custom_probe_class():
-    from silisocs.evaluations.probes.agent_speech import _resolve_probe_class
-    from silisocs.evaluations.probes.types import FreeTextProbe
+    from silisocs.evaluations.probes.types import FreeTextProbe, resolve_probe_class
 
-    cls = _resolve_probe_class("CustomLibProbe", __name__)
+    cls = resolve_probe_class("CustomLibProbe", __name__)
     assert cls is CustomLibProbe
     # Built-ins keep precedence over same-named user classes.
-    assert _resolve_probe_class("FreeTextProbe", __name__) is FreeTextProbe
+    assert resolve_probe_class("FreeTextProbe", __name__) is FreeTextProbe
     with pytest.raises(ImportError, match="Unknown probe type"):
-        _resolve_probe_class("NoSuchProbe", None)
+        resolve_probe_class("NoSuchProbe", None)
 
 
 class TinySaveStrategy(_SaveBase):

@@ -8,8 +8,10 @@ import pytest
 
 from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
+from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.observe import AppObservationComponent
-from silisocs.environments.gm.game_master import ComponentGameMaster
+from silisocs.environments.gm.game_master import ComponentGameMaster, _required_backend
 from silisocs.runtime.io import flush_jsonl_writers
 from silisocs.runtime.types import ActionOutput, OutputType
 
@@ -40,7 +42,13 @@ class _GenericApp(BackendApp):
 class _NeedsSocialObserve(AppObservationComponent):
     """A third-party component declaring the same requirement as the built-ins."""
 
-    requires_social_backend = True
+    required_backend = SocialBackendApp
+
+
+class _NeedsMarketObserve(AppObservationComponent):
+    """Requires a non-social backend interface: the guard is not social-specific."""
+
+    required_backend = ResourceMarketApp
 
 
 @dataclass
@@ -348,3 +356,58 @@ def test_hot_swap_refuses_social_only_component_on_generic_backend(tmp_path, mon
     # The registry/slot must be UNCHANGED after the refused swap.
     assert isinstance(gm.observe_component, AppObservationComponent)
     assert isinstance(gm.components["observe"], AppObservationComponent)
+
+
+def _swap_observe(gm: ComponentGameMaster, cls: type) -> None:
+    gm.rebuild_component(
+        "observe", {"class_path": f"{cls.__module__}.{cls.__qualname__}", "params": None}
+    )
+
+
+def test_required_backend_guard_names_any_declared_interface(tmp_path, monkeypatch) -> None:
+    """The guard asks the declared class, not a hard-coded social check."""
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
+    gm = _build_generic_gm(tmp_path)
+    with pytest.raises(TypeError, match="requires a ResourceMarketApp backend"):
+        _swap_observe(gm, _NeedsMarketObserve)
+
+
+def test_requires_social_backend_is_a_deprecated_alias(tmp_path, monkeypatch) -> None:
+    with pytest.warns(DeprecationWarning, match="required_backend = SocialBackendApp"):
+
+        class _LegacyFlagObserve(AppObservationComponent):
+            requires_social_backend = True
+
+    assert _required_backend(_LegacyFlagObserve) is SocialBackendApp
+    assert _required_backend(AppObservationComponent) is None
+
+
+def test_requires_social_backend_false_opts_a_social_subclass_out() -> None:
+    """Regression: an explicit ``requires_social_backend = False`` warned and was
+    ignored, so a subclass of a social component could not opt out.
+    """
+    import warnings
+
+    from silisocs.environments.gm.components.social_media.observe import (
+        TimelineMakeObservation,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)  # a falsy flag does not warn
+
+        class _OptedOut(TimelineMakeObservation):
+            requires_social_backend = False
+
+    assert _required_backend(TimelineMakeObservation) is SocialBackendApp
+    assert _required_backend(_OptedOut) is None
+
+    class _Inherits(TimelineMakeObservation):
+        pass
+
+    assert _required_backend(_Inherits) is SocialBackendApp
+
+    class _Explicit(TimelineMakeObservation):
+        requires_social_backend = False
+        required_backend = ResourceMarketApp  # type: ignore[assignment]  # wins in one class
+
+    assert _required_backend(_Explicit) is ResourceMarketApp

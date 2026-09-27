@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
@@ -25,6 +26,28 @@ class BaseComponent:
     # otherwise assigns the same-named attribute. Undeclared names are ignored
     # (not applied), so one params mapping can address several components.
     runtime_tunable: ClassVar[frozenset[str]] = frozenset()
+
+    # The backend interface this component calls beyond ``BackendApp`` (e.g.
+    # ``SocialBackendApp`` for a timeline reader). The game master refuses to build
+    # — or hot-swap in — a component whose backend is not an instance of it, so a
+    # mismatch fails at build time instead of as an AttributeError mid-run.
+    # None: any BackendApp.
+    required_backend: ClassVar[type | None] = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Warn when a subclass sets the deprecated ``requires_social_backend``.
+
+        Only a truthy value warns: an explicit ``requires_social_backend = False``
+        is how a subclass of a social component opts out of the requirement.
+        """
+        super().__init_subclass__(**kwargs)
+        if vars(cls).get("requires_social_backend"):
+            warnings.warn(
+                f"{cls.__qualname__}.requires_social_backend is deprecated; declare "
+                "required_backend = SocialBackendApp instead (still honoured).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         del args, kwargs
@@ -108,6 +131,12 @@ class ObservationComponent(BaseComponent, ABC):
 
 class ResolveComponent(BaseComponent, ABC):
     """Base class for components that resolve one agent action."""
+
+    # True when this resolver consumes typed tool calls (``OutputType.TOOL_CALLS``).
+    # Config validation keeps it aligned with the GM's tool-calling mode: a
+    # tool-calling mode needs a resolver that consumes tool calls, and a text mode
+    # one that does not.
+    consumes_tool_calls: ClassVar[bool] = False
 
     @abstractmethod
     def resolve_action(self, agent_name: str, action: ActionOutput) -> str:

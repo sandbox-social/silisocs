@@ -1,4 +1,9 @@
-"""Fixed-action rendering helpers for agent builders."""
+"""Fixed-action rendering helpers for agent builders.
+
+Construction only loads the named sets and renders each class's ``fixed_action``
+block; the agent turns the rendered block into its plan
+(``silisocs.agents.fixed.plan_from_action_list`` for ``FixedAgent``).
+"""
 
 from __future__ import annotations
 
@@ -117,75 +122,6 @@ class FixedActionBuilder:
             "on_exhaustion": str(cfg.get("on_exhaustion", "loop")),
             "actions": rendered_actions,
         }
-
-    @staticmethod
-    def _episode_index(raw: Any, *, where: str) -> int:
-        """Coerce a plan entry's ``episode`` to an int, raising on anything else.
-
-        Defaulting a malformed value to 0 silently reschedules the action to the
-        very first step, which is indistinguishable from an intentional step-0
-        action in the logs.
-        """
-        if raw is None:
-            return 0
-        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-            raise ValueError(f"{where} has a non-numeric `episode`: {raw!r}.")
-        try:
-            episode = int(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{where} has a non-numeric `episode`: {raw!r}.") from exc
-        if episode < 0:
-            raise ValueError(f"{where} has a negative `episode`: {episode}.")
-        return episode
-
-    @staticmethod
-    def normalize_fixed_action_plan(
-        actions: Any, *, where: str = "fixed_action.actions"
-    ) -> dict[int, list[dict[str, Any]]]:
-        """Group a fixed-action list into an episode -> actions plan.
-
-        Every rejection raises rather than dropping the entry: a plan that silently
-        loses an action produces a run that looks fine and does the wrong thing.
-        """
-        if actions is None:
-            return {}
-        if not isinstance(actions, list):
-            raise ValueError(
-                f"{where} must be a list of action entries; got {type(actions).__name__}."
-            )
-
-        plan: dict[int, list[dict[str, Any]]] = {}
-        for index, item in enumerate(actions):
-            entry = f"{where}[{index}]"
-            if not isinstance(item, Mapping):
-                raise ValueError(f"{entry} must be a mapping; got {type(item).__name__}.")
-            if "action_type" in item:
-                episode = FixedActionBuilder._episode_index(item.get("episode"), where=entry)
-                plan.setdefault(episode, []).append(dict(item))
-                continue
-
-            action_name = str(item.get("action", "")).strip()
-            if not action_name:
-                raise ValueError(
-                    f"{entry} declares neither `action` nor `action_type`; every "
-                    "fixed-action entry must name the backend action to invoke."
-                )
-            args = item.get("args") or {}
-            if not isinstance(args, Mapping):
-                raise ValueError(f"{entry}.args must be a mapping; got {type(args).__name__}.")
-            raw_episode = item.get("episode", args.get("episode"))
-            episode = FixedActionBuilder._episode_index(raw_episode, where=entry)
-            normalized = {
-                "action_type": action_name,
-                "target_id": str(args.get("post_id", args.get("target_id", "")) or ""),
-                "content": str(args.get("status", args.get("content", "")) or ""),
-                "reasoning": str(args.get("reasoning", "Fixed action set item.") or ""),
-                "tool_kwargs": {
-                    str(key): value for key, value in args.items() if str(key) != "episode"
-                },
-            }
-            plan.setdefault(episode, []).append(normalized)
-        return plan
 
     def render_template(self, value: Any, context: Mapping[str, Any]) -> Any:
         if isinstance(value, str):

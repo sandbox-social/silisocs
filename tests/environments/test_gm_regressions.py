@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 
 from silisocs.environments.gm.components.base import NextActingComponent, UpdateComponent
 from silisocs.environments.gm.game_master import ComponentGameMaster, MultiFlowGameMaster
-from silisocs.runtime.construction.game_masters import _may_run_open_ended
+from silisocs.runtime.construction.game_masters import _may_use_finish_action
 
 _COMPONENTS = {
     "initialize": {"built_in": "none"},
@@ -209,14 +209,46 @@ def test_open_ended_detection_covers_per_gm_flow_and_intervention_policies() -> 
         return OmegaConf.create({**base, **extra})
 
     open_ended = {"built_in": "open_ended"}
-    assert not _may_run_open_ended(cfg(), "g1")
+    assert not _may_use_finish_action(cfg(), "g1")
     per_gm = cfg(engine={"step": {"params": {"gm_turn_policies": {"g1": open_ended}}}})
-    assert _may_run_open_ended(per_gm, "g1") and not _may_run_open_ended(per_gm, "g2")
+    assert _may_use_finish_action(per_gm, "g1") and not _may_use_finish_action(per_gm, "g2")
     per_flow = cfg(engine={"step": {"params": {"flow_turn_policies": {"f": open_ended}}}})
-    assert _may_run_open_ended(per_flow, "g2")
+    assert _may_use_finish_action(per_flow, "g2")
     swap = {"kind": "set_turn_policy", "gm": "g2", "slot": open_ended}
     scheduled = cfg(interventions=[{"at_step": 3, "actions": [swap]}])
-    assert _may_run_open_ended(scheduled, "g2") and not _may_run_open_ended(scheduled, "g1")
+    assert _may_use_finish_action(scheduled, "g2") and not _may_use_finish_action(scheduled, "g1")
+
+
+class _CustomFinishingPolicy:
+    """A class_path multi-action policy that ends turns on FINISHED."""
+
+    name = "custom_finishing"
+    uses_finish_action = True
+
+    def run(self, **kwargs: Any) -> str:
+        return ""
+
+
+class _PlainCustomPolicy:
+    """A class_path policy declaring nothing: FINISHED is not kept for it."""
+
+    name = "plain"
+
+    def run(self, **kwargs: Any) -> str:
+        return ""
+
+
+def test_finish_action_detection_asks_the_policy_class() -> None:
+    # Regression: only a bare built_in open_ended counted, so a custom multi-action
+    # policy had FINISHED filtered out of its catalog.
+    def cfg(slot: dict[str, Any]) -> Any:
+        return OmegaConf.create({"sim": {"engine": {"turn_policy": slot}}})
+
+    assert _may_use_finish_action(cfg({"class_path": f"{__name__}._CustomFinishingPolicy"}), "g")
+    assert not _may_use_finish_action(cfg({"class_path": f"{__name__}._PlainCustomPolicy"}), "g")
+    # class_path wins over a built_in name.
+    both = {"built_in": "open_ended", "class_path": f"{__name__}._PlainCustomPolicy"}
+    assert not _may_use_finish_action(cfg(both), "g")
 
 
 def test_keep_finished_retains_finished_in_an_allow_list(tmp_path: Any) -> None:
@@ -265,3 +297,26 @@ def test_flow_action_filters_reach_harness_tool_bridges(tmp_path: Any, cls: type
     assert not quiet.execute("BROADCAST", {"content": "hi"}).ok
     loud = gm.action_prompt("loud").extra_args["tool_surface"]
     assert "BROADCAST" in loud.tool_names()
+
+
+class _ConstructionCountingPolicy:
+    """A class_path policy whose constructor must not run at GM-config build."""
+
+    name = "counting"
+    uses_finish_action = True
+    constructed = 0
+
+    def __init__(self, *, required: int) -> None:
+        type(self).constructed += 1
+
+    def run(self, **kwargs: Any) -> str:
+        return ""
+
+
+def test_finish_action_detection_does_not_construct_the_policy() -> None:
+    # Regression: every turn-policy slot was BUILT just to read a class-level flag,
+    # running custom constructors (and their side effects) at GM-config build.
+    slot = {"class_path": f"{__name__}._ConstructionCountingPolicy", "params": {"required": 1}}
+    cfg = OmegaConf.create({"sim": {"engine": {"turn_policy": slot}}})
+    assert _may_use_finish_action(cfg, "g")
+    assert _ConstructionCountingPolicy.constructed == 0

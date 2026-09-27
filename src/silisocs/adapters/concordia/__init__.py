@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
 from silisocs.adapters.concordia.action_spec_parser import action_spec_parser
-from silisocs.agents.base_agent import Agent
+from silisocs.agents.base_agent import Agent, plan_model_call
 from silisocs.runtime import language_models as language_model
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType, ToolCall
+from silisocs.runtime.text import parse_json_object, typed_output_from_text
+from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
 
 _INSTALL_HINT = "Install Concordia compatibility with `pip install 'silisocs[concordia]'`."
 
@@ -83,35 +82,26 @@ def _native_to_concordia_spec(spec: ActionSpec) -> Any:
 
 
 def _normalize_legacy_action(result: Any, spec: ActionSpec | None = None) -> ActionOutput:
+    """Read a Concordia entity's act result as the typed output ``spec`` asks for.
+
+    Uses the shared kernel parser, so an answer that is not a valid choice/number/
+    JSON object raises instead of degrading to free text.
+    """
     if isinstance(result, ActionOutput):
         return result
-    text = str(result or "")
-    if spec is not None and spec.output_type == OutputType.CHOICE:
-        return ActionOutput.choice_response(text, raw=result)
-    if spec is not None and spec.output_type == OutputType.FLOAT:
-        try:
-            return ActionOutput.float_response(float(text.strip()), raw=result)
-        except ValueError:
-            return ActionOutput.from_text(text, raw=result)
-    return ActionOutput.from_text(text, raw=result)
+    if spec is None:
+        return ActionOutput.from_text(str(result or ""), raw=result)
+    return typed_output_from_text(spec, "" if result is None else str(result))
 
 
 def extract_structured_response(text: str) -> dict[str, Any] | None:
-    """Extract a structured-response payload from legacy Concordia text."""
-    raw = str(text or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-        if not match:
-            return None
-        try:
-            parsed = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            return None
-    if not isinstance(parsed, dict):
+    """Extract a structured-response payload from legacy Concordia text.
+
+    The JSON object the text carries (:func:`parse_json_object`), unwrapped from a
+    legacy ``{"structured_response": {...}}`` envelope; ``None`` when there is none.
+    """
+    parsed = parse_json_object(text)
+    if parsed is None:
         return None
     nested = parsed.get("structured_response")
     return nested if isinstance(nested, dict) else parsed
@@ -158,10 +148,6 @@ class ConcordiaAgentAdapter(Agent):
         finally:
             _NATIVE_SPEC.reset(token)
         return _normalize_legacy_action(result, action_spec)
-
-    def get_last_log(self) -> Mapping[str, Any]:
-        getter = getattr(self._target, "get_last_log", None)
-        return dict(getter()) if callable(getter) else {}
 
     def get_state(self) -> dict[str, Any]:
         getter = getattr(self._target, "get_state", None)
@@ -271,24 +257,18 @@ class SocialConcatActComponent(concat_act_component.ConcatActComponent):
             OutputType.STRUCTURED,
         ):
             return super().get_action_attempt(contexts, action_spec)
-        output_type = native.output_type
-        extra_args = dict(native.extra_args or {})
+        # Concordia's context, the native request: the base agent's planner routes
+        # it (tools/schema/tool_mode/model_kwargs) exactly as Agent._call_model does.
         call_to_action = _escape_braces(native.prompt).format(name=self.get_entity().name)
-        prompt = f"{self._context_for_action(contexts)}\n\n{call_to_action}"
-        if output_type == OutputType.TOOL_CALLS:
-            tools = list(extra_args.get("tools") or [])
-            if not tools:
-                raise ValueError("TOOL_CALLS action spec requires tools.")
-            calls = self._model.sample_tool_calls(
-                prompt, tools, mode=str(extra_args.get("tool_mode") or "single")
-            )
-            normalized = [ToolCall(call.name, dict(call.arguments)) for call in calls]
-            return ActionOutput.from_tool_calls(normalized, raw=calls)
-        schema = dict(extra_args.get("schema") or {})
-        if not schema:
-            raise ValueError("STRUCTURED action spec requires schema.")
-        payload = self._model.sample_structured(prompt, schema)
-        return ActionOutput.structured_response(payload, raw=payload)
+        request = ActionSpec(
+            prompt=call_to_action,
+            output_type=native.output_type,
+            options=native.options,
+            tag=native.tag,
+            extra_args=native.extra_args,
+        )
+        plan = plan_model_call(self._context_for_action(contexts), request)
+        return plan if isinstance(plan, ActionOutput) else plan.run(self._model)
 
 
 entity_lib = SimpleNamespace(

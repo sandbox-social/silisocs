@@ -3,11 +3,8 @@
 import asyncio
 import json
 import os
-import random
 import threading
-import time
-from collections import deque
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 import httpx
@@ -18,6 +15,7 @@ from silisocs.runtime.language_models.base import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TERMINATORS,
     DEFAULT_TIMEOUT_SECONDS,
+    ChatEndpoint,
     InvalidResponseError,
     LanguageModel,
     extract_choice_response,
@@ -25,10 +23,7 @@ from silisocs.runtime.language_models.base import (
 from silisocs.runtime.types import ToolCall
 
 _MAX_MULTIPLE_CHOICE_ATTEMPTS = 20
-_DEFAULT_MAX_RETRIES = 50
-_DEFAULT_BACKOFF_BASE_SECONDS = 5
-_DEFAULT_BACKOFF_MAX_SECONDS = 30.0
-_RETRY_HISTORY_WINDOW = 500
+_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _STRUCTURED_TIMEOUT_SECONDS = 120.0
 # HTTP statuses worth retrying: request timeout, conflict, rate limit (5xx too).
 # Every other 4xx (bad request, auth, unknown model, context overflow) fails the
@@ -57,14 +52,6 @@ def dynamically_adjust_temperature(attempt: int, max_attempts: int) -> float:
     if max_attempts <= 1:
         return 0.0
     return min(1.5, 0.1 + (attempt / max_attempts))
-
-
-_USAGE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
-
-
-def _new_usage_bucket() -> dict[str, int]:
-    """A fresh token-usage accumulator (tokens + calls with/without usage data)."""
-    return dict.fromkeys((*_USAGE_TOKEN_FIELDS, "calls_with_usage", "calls_without_usage"), 0)
 
 
 class OpenAILanguageModel(LanguageModel):
@@ -120,30 +107,19 @@ class OpenAILanguageModel(LanguageModel):
         self.debug_log_max_chars = int(debug_log_max_chars)
         self.agent_names: list[str] = []
         self._agent_name_index: dict[str, str] = {}
-        self._max_retries = int(os.getenv("SIM_LLM_MAX_RETRIES", _DEFAULT_MAX_RETRIES))
-        self._backoff_base_seconds = float(
-            os.getenv("SIM_LLM_BACKOFF_BASE_SECONDS", _DEFAULT_BACKOFF_BASE_SECONDS)
+        self._configure_retries()  # SIM_LLM_MAX_RETRIES / SIM_LLM_BACKOFF_* at build time
+
+    def chat_endpoint(self) -> ChatEndpoint:
+        return ChatEndpoint(
+            base_url=str(self._api_base or _DEFAULT_OPENAI_BASE_URL),
+            api_key=str(self._api_key or ""),
+            model=self.model_name,
         )
-        self._backoff_max_seconds = float(
-            os.getenv("SIM_LLM_BACKOFF_MAX_SECONDS", _DEFAULT_BACKOFF_MAX_SECONDS)
-        )
-        self._retry_stats_lock = threading.Lock()
-        self._retry_history: deque[int] = deque(maxlen=_RETRY_HISTORY_WINDOW)
-        self._failure_history: deque[int] = deque(maxlen=_RETRY_HISTORY_WINDOW)
-        self._calls_total = 0
-        self._failed_calls_total = 0
-        self._retries_total = 0
-        self._retry_phase = "other"
-        self._phase_counters: dict[str, dict[str, int]] = {
-            phase: {"calls": 0, "failed": 0, "retries": 0} for phase in ("probe", "action", "other")
-        }
-        # Token usage (from the provider's response.usage), guarded by the same
-        # lock as the retry counters. Per-phase mirrors the retry phases so cost
-        # can be split probe/action/other (e.g. memory summarization is "other").
-        self._usage_totals = _new_usage_bucket()
-        self._phase_usage: dict[str, dict[str, int]] = {
-            phase: _new_usage_bucket() for phase in ("probe", "action", "other")
-        }
+
+    def set_agent_roster(self, names: Sequence[str]) -> None:
+        """Index the roster so a log row outside a turn can still name its agent."""
+        super().set_agent_roster(names)
+        self._rebuild_agent_name_index()
 
     def _request_kwargs(self, **kwargs: Any) -> dict[str, Any]:
         merged = dict(kwargs)
@@ -227,54 +203,6 @@ class OpenAILanguageModel(LanguageModel):
                 index.setdefault(key, name)
         self._agent_name_index = index
 
-    def _accounting_phase(self) -> str:
-        """The telemetry bucket (probe/action/other) this call's retries and tokens land in.
-
-        The caller's per-turn runtime-context phase wins (the engine stamps each
-        turn, so concurrent turns never mislabel each other); otherwise the
-        model-wide phase the engine brackets around a probe or action sweep.
-        An unbucketed phase such as ``routing`` counts as ``other``.
-        """
-        phase = self.runtime_context().get("phase") or self._retry_phase
-        return phase if phase in self._phase_counters else "other"
-
-    def _record_retry_outcome(self, retries: int, success: bool) -> None:
-        phase = self._accounting_phase()
-        with self._retry_stats_lock:
-            self._retry_history.append(retries)
-            self._failure_history.append(0 if success else 1)
-            self._calls_total += 1
-            self._failed_calls_total += 0 if success else 1
-            self._retries_total += retries
-            phase_ctr = self._phase_counters.get(phase)
-            if phase_ctr is not None:
-                phase_ctr["calls"] += 1
-                phase_ctr["failed"] += 0 if success else 1
-                phase_ctr["retries"] += retries
-
-    def set_retry_phase(self, phase: str) -> None:
-        normalized = str(phase).strip().lower()
-        if normalized not in {"probe", "action", "other"}:
-            normalized = "other"
-        with self._retry_stats_lock:
-            self._retry_phase = normalized
-
-    def get_retry_counters(self, phase: str = "all") -> dict[str, int]:
-        normalized = str(phase).strip().lower()
-        with self._retry_stats_lock:
-            phase_ctr = self._phase_counters.get(normalized)
-            if phase_ctr is not None:
-                return {
-                    "calls_total": phase_ctr["calls"],
-                    "failed_calls_total": phase_ctr["failed"],
-                    "retries_total": phase_ctr["retries"],
-                }
-            return {
-                "calls_total": self._calls_total,
-                "failed_calls_total": self._failed_calls_total,
-                "retries_total": self._retries_total,
-            }
-
     def _record_usage(self, response: Any) -> tuple[int, int] | None:
         """Accumulate token usage from a provider response; return (prompt, completion).
 
@@ -283,29 +211,14 @@ class OpenAILanguageModel(LanguageModel):
         usage was reported, so ``_log`` can record per-call tokens only when real.
         """
         usage = getattr(response, "usage", None)
-        buckets = (self._usage_totals, self._phase_usage[self._accounting_phase()])
         if usage is None:
-            with self._retry_stats_lock:
-                for bucket in buckets:
-                    bucket["calls_without_usage"] += 1
+            self._record_missing_usage()
             return None
         prompt_toks = int(getattr(usage, "prompt_tokens", 0) or 0)
         completion_toks = int(getattr(usage, "completion_tokens", 0) or 0)
-        total_toks = int(getattr(usage, "total_tokens", 0) or 0) or (prompt_toks + completion_toks)
-        with self._retry_stats_lock:
-            for bucket in buckets:
-                bucket["prompt_tokens"] += prompt_toks
-                bucket["completion_tokens"] += completion_toks
-                bucket["total_tokens"] += total_toks
-                bucket["calls_with_usage"] += 1
+        total_toks = int(getattr(usage, "total_tokens", 0) or 0)
+        self._record_token_usage(prompt_toks, completion_toks, total_tokens=total_toks)
         return prompt_toks, completion_toks
-
-    def get_usage_counters(self, phase: str = "all") -> dict[str, int]:
-        """Token totals for a phase (probe/action/other) or the run total ('all')."""
-        normalized = str(phase).strip().lower()
-        with self._retry_stats_lock:
-            bucket = self._phase_usage.get(normalized, self._usage_totals)
-            return dict(bucket)
 
     def _text_request_kwargs(
         self,
@@ -378,9 +291,8 @@ class OpenAILanguageModel(LanguageModel):
         )
 
         def _attempt(attempt: int) -> Any:
-            result = cast(Any, self._client.chat.completions.create)(**request_kwargs)
-            self._record_retry_outcome(attempt, success=True)
-            return result
+            del attempt
+            return cast(Any, self._client.chat.completions.create)(**request_kwargs)
 
         response = self._retry_request(_attempt, label="LLM call")
         return self._finish_sample_text(prompt, response)
@@ -411,9 +323,8 @@ class OpenAILanguageModel(LanguageModel):
         client = self._get_async_client()
 
         async def _attempt(attempt: int) -> Any:
-            result = await cast(Any, client.chat.completions.create)(**request_kwargs)
-            self._record_retry_outcome(attempt, success=True)
-            return result
+            del attempt
+            return await cast(Any, client.chat.completions.create)(**request_kwargs)
 
         response = await self._retry_request_async(_attempt, label="LLM call")
         return self._finish_sample_text(prompt, response)
@@ -540,14 +451,11 @@ class OpenAILanguageModel(LanguageModel):
         request_kwargs, multi = self._tool_request_kwargs(prompt, tools, mode, **kwargs)
 
         def _attempt(attempt: int) -> list[ToolCall]:
+            del attempt
             response = cast(Any, self._client.chat.completions.create)(**request_kwargs)
-            calls = self._finish_tool_calls(prompt, response, multi)
-            self._record_retry_outcome(attempt, success=True)
-            return calls
+            return self._finish_tool_calls(prompt, response, multi)
 
-        return cast(
-            list[ToolCall], self._retry_request(_attempt, label="Tool call", catch_all=True)
-        )
+        return self._retry_request(_attempt, label="Tool call", catch_all=True)
 
     async def sample_tool_calls_async(
         self,
@@ -561,15 +469,11 @@ class OpenAILanguageModel(LanguageModel):
         client = self._get_async_client()
 
         async def _attempt(attempt: int) -> list[ToolCall]:
+            del attempt
             response = await cast(Any, client.chat.completions.create)(**request_kwargs)
-            calls = self._finish_tool_calls(prompt, response, multi)
-            self._record_retry_outcome(attempt, success=True)
-            return calls
+            return self._finish_tool_calls(prompt, response, multi)
 
-        return cast(
-            list[ToolCall],
-            await self._retry_request_async(_attempt, label="Tool call", catch_all=True),
-        )
+        return await self._retry_request_async(_attempt, label="Tool call", catch_all=True)
 
     def sample_structured(
         self,
@@ -613,6 +517,7 @@ class OpenAILanguageModel(LanguageModel):
             )
 
         def _attempt(attempt: int) -> dict[str, Any]:
+            del attempt
             nonlocal response_format
             try:
                 response = _create()
@@ -626,76 +531,13 @@ class OpenAILanguageModel(LanguageModel):
                 response = _create()
             usage = self._record_usage(response)  # before parsing: the call was billed
             parsed = _parse_json_content(response.choices[0].message.content)
-            self._record_retry_outcome(attempt, success=True)
             self._log(prompt, json.dumps(parsed, ensure_ascii=True), usage=usage)
             return parsed
 
-        return cast(
-            dict[str, Any],
-            self._retry_request(_attempt, label="Structured output", catch_all=True),
-        )
+        return self._retry_request(_attempt, label="Structured output", catch_all=True)
 
-    def _backoff_or_fail(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> float:
-        """Return the delay before retrying ``exc``; raise it (or exhaustion) instead.
-
-        A permanent failure re-raises at once; once retries are exhausted a
-        ``RuntimeError`` chained to the last failure is raised. Both count as a failed
-        call. Shared by the sync and async retry loops.
-        """
-        if not _is_retryable(exc, catch_all=catch_all):
-            self._record_retry_outcome(attempt, success=False)
-            raise exc
-        print(f"{label} error (attempt {attempt + 1}): {exc}")
-        if attempt >= self._max_retries:
-            self._record_retry_outcome(attempt, success=False)
-            raise RuntimeError(
-                f"{label} failed after bounded retries. "
-                f"max_retries={self._max_retries}, model={self._model_name}"
-            ) from exc
-        sleep_seconds = min(
-            self._backoff_base_seconds * (2**attempt),
-            self._backoff_max_seconds,
-        )
-        return sleep_seconds + random.uniform(0, self._backoff_base_seconds)
-
-    def _retry_request(
-        self, attempt_fn: Callable[[int], Any], *, label: str, catch_all: bool = False
-    ) -> Any:
-        """Run ``attempt_fn`` over the bounded retry loop with exponential backoff.
-
-        ``attempt_fn(attempt)`` performs one request attempt and, on success,
-        records the outcome (via ``_record_retry_outcome``) and returns its result.
-        Transient API failures (connection, timeout, 408/409/429, 5xx) — and, when
-        ``catch_all`` is set, any non-API exception such as an unparsable reply —
-        trigger a backoff and retry; a permanent API error (other 4xx) raises at
-        once. When retries are exhausted, ``_backoff_or_fail`` raises; the trailing
-        ``RuntimeError`` is a defensive backstop the loop never reaches in practice.
-        """
-        for attempt in range(self._max_retries + 1):
-            try:
-                return attempt_fn(attempt)
-            except Exception as exc:
-                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
-            time.sleep(delay)
-        raise RuntimeError(f"{label} did not produce a response.")
-
-    async def _retry_request_async(
-        self,
-        attempt_fn: Callable[[int], Awaitable[Any]],
-        *,
-        label: str,
-        catch_all: bool = False,
-    ) -> Any:
-        """Async twin of :meth:`_retry_request`: same bounded retry/backoff
-        semantics, but sleeps suspend the coroutine instead of blocking a thread.
-        """
-        for attempt in range(self._max_retries + 1):
-            try:
-                return await attempt_fn(attempt)
-            except Exception as exc:
-                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
-            await asyncio.sleep(delay)
-        raise RuntimeError(f"{label} did not produce a response.")
+    def _is_retryable(self, exc: Exception, *, catch_all: bool) -> bool:
+        return _is_retryable(exc, catch_all=catch_all)
 
 
 def _choice_prompt(prompt: str, responses: Sequence[str]) -> str:

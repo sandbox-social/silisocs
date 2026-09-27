@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_attr
 from silisocs.runtime.io import write_jsonl_item
@@ -25,6 +25,8 @@ class ScriptedLanguageModel(LanguageModel):
     FIRST offered tool whose required parameters are all strings, each filled with
     ``text_response``. A ``behavior_class_path`` object overrides any method it defines.
     """
+
+    offline: ClassVar[bool] = True
 
     def __init__(
         self,

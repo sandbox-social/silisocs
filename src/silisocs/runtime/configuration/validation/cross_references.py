@@ -55,10 +55,10 @@ def _validate_probe_entries(cfg: DictConfig, errors: list[str]) -> None:
 
     The deployer skips a non-mapping ``probes`` block and any non-mapping entry
     (``evaluations/probes/deployment.py``), so a mis-shaped probe config runs the
-    whole simulation and produces no probe data at all. An entry missing
-    ``probe_type`` is an outright ``KeyError`` there, mid-run.
+    whole simulation and produces no probe data at all. An entry naming neither a
+    ``probe_type`` nor a ``class_path`` fails ``build_probe`` mid-run.
 
-    The deployer resolves ``deployment.enabled`` BEFORE it reads ``probe_type``, so
+    The deployer resolves ``deployment.enabled`` BEFORE it reads the probe class, so
     a disabled stub never needs one; this check mirrors that order rather than
     rejecting a config the runtime accepts.
     """
@@ -81,8 +81,8 @@ def _validate_probe_entries(cfg: DictConfig, errors: list[str]) -> None:
             continue
         if not _probe_entry_enabled(entry, global_enabled):
             continue
-        if not str(entry.get("probe_type") or "").strip():
-            errors.append(f"{where} must declare a `probe_type`.")
+        if not any(str(entry.get(key) or "").strip() for key in ("probe_type", "class_path")):
+            errors.append(f"{where} must declare a `probe_type` or a `class_path`.")
 
 
 def _probe_entry_enabled(entry: Mapping[str, Any], global_enabled: bool) -> bool:

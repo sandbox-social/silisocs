@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from silisocs.environments.backends.base import ActionResult
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.resolve import (
     _BaseResolveComponent,
     _record_parse_failure,
@@ -86,7 +87,7 @@ def find_and_parse_action_data(
 class ParsedActionResolveComponent(_BaseResolveComponent):
     """Resolve ACTION TYPE/TARGET ID/CONTENT output through the backend's custom verbs."""
 
-    requires_social_backend = True
+    required_backend = SocialBackendApp
     # Filters may name a verb literally (matched with a warning when the backend
     # declares no such verb or action).
     _literal_filter_tokens: ClassVar[bool] = True

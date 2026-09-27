@@ -182,7 +182,7 @@ panel read):
 |---|---|
 | `builtin.action_metrics_detailed` | yes |
 | `builtin.probe_metrics_detailed` | yes |
-| `builtin.probe_binary_detailed` / `_numeric_` / `_choice_` / `_freetext_detailed` | yes |
+| `builtin.probe_binary_detailed` / `_numeric_` / `_choice_` / `_freetext_detailed` (probes whose declared `analysis_kind` is that kind, custom classes included) | yes |
 | `builtin.study_eval` (your `eval.py`) | yes, if it emits `aggregated` |
 | `builtin.activity_summary` | **no** |
 | `builtin.probe_summary` | **no** |

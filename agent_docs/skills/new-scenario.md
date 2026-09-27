@@ -99,7 +99,7 @@ Assess each role against the supported agent classes:
 |---|---|---|
 | **NativeAgent** | `silisocs.agents.native.NativeAgent` | Any native agent that thinks, forms opinions, posts, reacts, follows — driven by an LLM using persona + goal + memory |
 | **FixedAgent** | `silisocs.agents.fixed.FixedAgent` | Scripted/deterministic agents: news bots, automated accounts, agents with a fixed posting schedule |
-| **ConcordiaAgent** | `silisocs.agents.concordia.ConcordiaAgent` with `compat: concordia` | Explicit compatibility for older Concordia-style scenario agents |
+| **ConcordiaAgent** | `silisocs.adapters.concordia.prefab.ConcordiaAgent` with `compat: concordia` (the class declares `compat`; the old `silisocs.agents.concordia` path re-exports it) | Explicit compatibility for older Concordia-style scenario agents |
 
 For each role the user describes:
 - If it maps cleanly to an existing class: confirm which one and why.

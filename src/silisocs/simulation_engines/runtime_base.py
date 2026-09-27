@@ -138,6 +138,10 @@ class TurnPolicy(Protocol):
     ``engine.run_agent_step_async``); the asyncio turn executor uses it when
     present and otherwise runs the sync ``run`` on a helper thread, so sync-only
     custom policies keep working under either executor.
+
+    A policy that ends a turn on the agent's FINISHED control action MAY declare
+    the class attribute ``uses_finish_action = True`` so FINISHED stays in the
+    catalog of every GM it can drive; absent means False.
     """
 
     name: str

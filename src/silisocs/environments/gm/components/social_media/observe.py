@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.observe import ObservationComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
@@ -22,7 +23,7 @@ class TimelineMakeObservation(ObservationComponent):
 
     # Reads a timeline through SocialBackendApp-only methods; the GM refuses to
     # build this component on a backend that has none.
-    requires_social_backend = True
+    required_backend = SocialBackendApp
 
     # Safe without the GM lock: the timeline is read under the backend's own state
     # lock, which also serializes every action on that backend.

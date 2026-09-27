@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from silisocs.agents.base_agent import Agent
+from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.social.network import generate_follow_network
 from silisocs.environments.gm.components.initialize import (
     GameMasterInitializer,
@@ -22,7 +23,7 @@ class SocialMediaGameMasterInitializer(GameMasterInitializer):
     here and passed to the backend's ``setup_social_state``.
     """
 
-    requires_social_backend = True
+    required_backend = SocialBackendApp
 
     def __init__(self, *, graph: Mapping[str, Any] | None = None) -> None:
         self.graph = dict(graph or {})

@@ -375,6 +375,7 @@ class ToolCallingResolveComponent(_BaseResolveComponent):
     """Resolve typed tool-call invocations from an agent action output."""
 
     action_format: ClassVar[ActionFormat | None] = ActionFormat.TOOL_CALLING
+    consumes_tool_calls: ClassVar[bool] = True
 
     def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
         """Handle typed tool calls from an agent."""

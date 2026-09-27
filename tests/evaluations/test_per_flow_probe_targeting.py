@@ -41,7 +41,6 @@ def _orchestrator(monkeypatch, deployment: dict) -> tuple[ProbeDeploymentOrchest
         probes,
         probe_event_logger,
         worker_limit=None,
-        prebuilt_probes=None,
         anchor="pre_step",
     ):
         calls.append([agent._agent_name for agent in agents])

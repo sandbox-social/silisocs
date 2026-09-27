@@ -40,7 +40,7 @@ def test_skip_spec_never_reaches_the_concordia_target() -> None:
 
 
 def _prefab_agent(model: Any) -> tuple[ConcordiaAgentAdapter, ListMemoryBank]:
-    from silisocs.agents.concordia import ConcordiaAgent
+    from silisocs.adapters.concordia.prefab import ConcordiaAgent
 
     bank = ListMemoryBank()
     built = ConcordiaAgent(params={"name": "Alice"}).build(model=model, memory_bank=bank)
@@ -75,3 +75,64 @@ def test_prompt_braces_survive_concordia_formatting() -> None:
         ActionSpec(prompt='{name}, reply as {"action": "post"}', output_type=OutputType.TEXT)
     )
     assert spec.call_to_action.format(name="Alice") == 'Alice, reply as {"action": "post"}'
+
+
+def test_original_prefab_class_path_still_resolves_to_the_moved_prefab() -> None:
+    from silisocs.adapters.concordia.prefab import ConcordiaAgent
+    from silisocs.runtime.class_loading import load_attr
+
+    assert load_attr("silisocs.agents.concordia.ConcordiaAgent") is ConcordiaAgent
+    assert ConcordiaAgent.silisocs_compat == "concordia"  # the capability assembly reads
+
+
+def test_social_act_component_forwards_model_kwargs() -> None:
+    """The act component executes the base planner's plan, so model_kwargs arrive."""
+    seen: dict[str, Any] = {}
+
+    class _Model(NoLanguageModel):
+        def sample_structured(self, prompt: str, schema: Any, **kwargs: Any) -> dict[str, Any]:
+            seen.update(kwargs)
+            return {"ok": True}
+
+    agent, _ = _prefab_agent(_Model())
+    out = agent.act(
+        ActionSpec(
+            prompt="Act.",
+            output_type=OutputType.STRUCTURED,
+            extra_args={"schema": {"type": "object"}, "model_kwargs": {"temperature": 0.1}},
+        )
+    )
+    assert out.structured == {"ok": True}
+    assert seen == {"temperature": 0.1}
+
+
+def test_legacy_result_is_parsed_by_the_shared_typed_parser() -> None:
+    class _Target:
+        name = "A"
+
+        def __init__(self, answer: str) -> None:
+            self.answer = answer
+
+        def act(self, spec: Any) -> str:
+            return self.answer
+
+    def _act(answer: str, spec: ActionSpec) -> ActionOutput:
+        return ConcordiaAgentAdapter(_Target(answer), model=NoLanguageModel()).act(spec)
+
+    choice = ActionSpec(prompt="Pick", output_type=OutputType.CHOICE, options=("yes", "no"))
+    assert _act("yes", choice).choice == "yes"
+    number = ActionSpec(prompt="How much?", output_type=OutputType.FLOAT)
+    assert _act("about 7.5", number).number == 7.5
+    # Fail loudly: an invalid choice or a missing number no longer degrades to text.
+    with pytest.raises(ValueError, match="none or several"):
+        _act("maybe", choice)
+    with pytest.raises(ValueError, match="no number"):
+        _act("lots", number)
+
+
+def test_extract_structured_response_unwraps_the_legacy_envelope() -> None:
+    from silisocs.adapters.concordia import extract_structured_response
+
+    assert extract_structured_response('x {"structured_response": {"a": 1}} y') == {"a": 1}
+    assert extract_structured_response('{"a": 1}') == {"a": 1}
+    assert extract_structured_response("no json") is None

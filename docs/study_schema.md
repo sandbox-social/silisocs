@@ -335,7 +335,7 @@ Statistics are only computed **across replicates**, in `summary.json`'s
 Only numeric `aggregated` values are averaged; any other value stays in the
 run's entry and is skipped by the statistics. The built-in evaluators emit a
 count for every action label the run's backends declare and a share for every
-answer of a binary (`Yes`/`No`) or choice (its declared `choices`) probe, so a
+answer of a binary (`Yes`/`No`) or choice (the `choices` its probe rows carry) probe, so a
 label or answer nobody used reads `0` in that replicate rather than missing. A
 metric with no defined value is left out instead of zero-filled (e.g.
 `probe_response_rate` for a run with no probe rows), so it shows in `n_missing`.
@@ -515,7 +515,7 @@ multi-GM run writes them per game master under `<run>/<gm_name>/`:
 | `run_manifest.json` | yes, for `load_run` | Run metadata and artifact index |
 | `action_events.jsonl` | yes | Post/reply/repost content: drives all text metrics |
 | `checkpoints/step_*_checkpoint.json` | no | Optional checkpoint state for evaluators that need it. Study runs enable per-step checkpoints by default for evaluator support; tune or disable this via `study.run_defaults.checkpoint_every_n_steps` (or override `sim.checkpoint.every_n_steps` directly in `study.run_defaults.overrides`) if a study does not need them. If absent, checkpoint-derived metrics should be `null` or omitted rather than crashing. |
-| `probe_events.jsonl` | no | Free-text probe responses for `probe_diversity` section |
+| `probe_events.jsonl` | no | Free-text probe responses for `probe_diversity` section. Each row's `data` carries the answer (`probe_return`) plus its probe's declaration — `probe_class` (qualified class name), `analysis_kind`, and `choices` for choice probes — so a script can type rows without reading the run's config (runs written before these fields existed lack them) |
 
 The script finds the latest checkpoint automatically (`step_N` with largest N). It never crashes if the checkpoint directory is missing.
 

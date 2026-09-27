@@ -49,7 +49,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
     component instances and route them from the game master.
     """
 
-    requires_social_backend = True
+    required_backend = SocialBackendApp
 
     # Mid-run tunable via the generic set_component_params intervention:
     # recsys_type goes through set_recsys_type below; the rest are plain

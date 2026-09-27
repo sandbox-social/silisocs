@@ -234,8 +234,8 @@ layers = [
   "silisocs.simulation_engines",
   "silisocs.initialization",
   "silisocs.environments",
-  "silisocs.agents",
   "silisocs.adapters",
+  "silisocs.agents",
   "silisocs.runtime.types : silisocs.runtime.io : silisocs.runtime.telemetry : silisocs.runtime.class_loading : silisocs.runtime.language_models : silisocs.runtime.concurrency : silisocs.runtime.model_fields : silisocs.runtime.plugins : silisocs.runtime.provenance : silisocs.runtime.prompts : silisocs.runtime.text",
   "silisocs.design | silisocs.exceptions",
 ]
@@ -250,9 +250,10 @@ ignore_imports = [
   # `NativeAgent.__init__` takes an `AgentInitializationContext`; the type lives
   # with the initializer that produces it.
   "silisocs.agents.native -> silisocs.initialization.context",
-  # The Concordia adapter wraps upstream prefabs as `Agent`s, so it must import
-  # the ABC it implements; `agents` reaches back for the adapter only lazily.
-  "silisocs.adapters.concordia -> silisocs.agents.base_agent",
+  # Re-export of the moved Concordia prefab under its original public class_path
+  # (`silisocs.agents.concordia.ConcordiaAgent`), kept for existing configs and
+  # checkpoints. Nothing else in `agents` imports the adapter layer above it.
+  "silisocs.agents.concordia -> silisocs.adapters.concordia.prefab",
 ]
 
 # Scenario authoring/lookup is a CLI-and-content concern layered ON the runtime,

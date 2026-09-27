@@ -13,6 +13,8 @@ SCAN_ROOTS = [
 ]
 ALLOWED_PREFIXES = {
     ("adapters", "concordia"),
+    # Re-export shim for the prefab's original class_path (the prefab itself lives in
+    # adapters/concordia/prefab.py).
     ("agents", "concordia.py"),
 }
 

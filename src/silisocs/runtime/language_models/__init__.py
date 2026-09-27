@@ -9,11 +9,13 @@ from silisocs.runtime.language_models.base import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TERMINATORS,
     DEFAULT_TIMEOUT_SECONDS,
+    ChatEndpoint,
     InvalidResponseError,
     LanguageModel,
     NoLanguageModel,
 )
 from silisocs.runtime.language_models.catalog import OPENAI_COMPATIBLE_PRESETS
+from silisocs.runtime.language_models.telemetry import ModelTelemetry
 
 _LAZY_EXPORTS = {
     "OpenAILanguageModel": (
@@ -51,8 +53,10 @@ __all__ = [
     "DEFAULT_TERMINATORS",
     "DEFAULT_TIMEOUT_SECONDS",
     "OPENAI_COMPATIBLE_PRESETS",
+    "ChatEndpoint",
     "InvalidResponseError",
     "LanguageModel",
+    "ModelTelemetry",
     "NoLanguageModel",
     "OpenAICompatibleLanguageModel",
     "OpenAILanguageModel",

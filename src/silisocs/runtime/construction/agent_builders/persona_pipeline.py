@@ -264,7 +264,6 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
             )
             self._attach_fixed_action(
                 params,
-                class_path=class_path,
                 class_cfg=fixed_action_cfg,
                 fixed_action_sets=fixed_action_sets,
                 record=record,
@@ -395,7 +394,6 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
         self,
         params: dict[str, Any],
         *,
-        class_path: str,
         class_cfg: Any,
         fixed_action_sets: dict[str, list[dict[str, Any]]],
         record: Mapping[str, Any],
@@ -418,16 +416,9 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
             },
             where=where,
         )
-        if fixed_action is None:
-            return
-        if class_path == "silisocs.agents.fixed.FixedAgent":
-            params["fixed_action_plan"] = self.fixed_actions.normalize_fixed_action_plan(
-                fixed_action.get("actions", []), where=f"{where}.actions"
-            )
-            exhaustion = str(fixed_action.get("on_exhaustion", "")).strip().lower()
-            if exhaustion in {"finish", "finished"}:
-                params["emit_finished_on_episode_end"] = True
-        else:
+        if fixed_action is not None:
+            # The rendered block goes to every class as-is; the agent interprets it
+            # (FixedAgent and its subclasses build their plan from it).
             params["fixed_action"] = fixed_action
 
     # Named entry points into the extracted loaders: the documented subclass API
@@ -449,9 +440,6 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
             fixed_action_sets=fixed_action_sets,
             render_context=render_context,
         )
-
-    def _normalize_fixed_action_plan(self, actions: Any) -> dict[int, list[dict[str, Any]]]:
-        return self.fixed_actions.normalize_fixed_action_plan(actions)
 
     def _load_records(
         self,

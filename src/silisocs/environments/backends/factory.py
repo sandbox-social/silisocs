@@ -288,7 +288,9 @@ def _apply_action_filters(
     # that can drive this GM) keeps the FINISHED control action callable.
     keep_finished = bool(cfg.get("keep_finished"))
     if keep_finished and excluded and any(name.upper() == "FINISHED" for name in excluded):
-        raise ValueError("open_ended turn policy requires FINISHED; do not exclude it.")
+        raise ValueError(
+            "a turn policy declaring uses_finish_action (e.g. open_ended) requires FINISHED; do not exclude it."
+        )
     if enabled_actions is not None:
         actions = _action_names(enabled_actions)
         if keep_finished and "FINISHED" not in {name.upper() for name in actions}:

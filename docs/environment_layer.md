@@ -103,7 +103,7 @@ unset, the GM picks the default that matches the backend: `timeline_every_turn`
 for a `SocialBackendApp`, and `app_observation` for any other (generic) backend.
 Set the slot explicitly to override this — but note that naming a social-only
 component on a non-social backend is rejected at build time (see
-`requires_social_backend` below), so on a generic backend leave `observe` unset
+`required_backend` below), so on a generic backend leave `observe` unset
 or set it to `app_observation` / `episode_only`.
 
 ### Built-in Resolve Components
@@ -216,20 +216,28 @@ component that only inherits the no-op `set_state()` fails loudly rather than
 dropping it. Keep backend domain state in the backend; component state is
 for component-local cursors, caches, or policy state.
 
-**Social-only components must declare `requires_social_backend`.** A component
-that calls `SocialBackendApp`-only methods (timelines, followers, recsys, …) must
-set the class attribute `requires_social_backend = True`. At GM build time the
-compatibility guard refuses such a component on any backend that is not a
-`SocialBackendApp`, raising an actionable `TypeError` with a generic alternative
-to pick — instead of letting it crash mid-run with a deep `AttributeError` on the
+**A component that needs a backend capability declares `required_backend`.** A
+component that calls `SocialBackendApp`-only methods (timelines, followers,
+recsys, …) sets the class attribute `required_backend = SocialBackendApp`; one
+that only works on, say, a `SimultaneousRoundGame` names that class. At GM build
+time the compatibility guard refuses such a component on any backend that is not
+an instance of its `required_backend`, raising an actionable `TypeError` with a
+generic alternative to pick — instead of letting it crash mid-run with a deep `AttributeError` on the
 first social method call. The check also re-runs on a mid-run `swap_component`
 hot-swap, so it cannot be bypassed by swapping a social-only component onto a
-generic backend. Leave the attribute unset (default `False`) for
-backend-agnostic components.
+generic backend. Leave the attribute unset (default `None`, any backend) for
+backend-agnostic components. The older `requires_social_backend = True` still
+means `required_backend = SocialBackendApp` but warns as deprecated. An explicit
+`requires_social_backend = False` on a subclass of a social component opts that
+subclass out (any backend, no warning) unless the same class also sets
+`required_backend`, which wins.
 
 ```python
+from silisocs.environments.backends.social.app import SocialBackendApp
+
+
 class MyTimelineObserve(ObservationComponent):
-    requires_social_backend = True  # rejected on a non-social backend at build
+    required_backend = SocialBackendApp  # rejected on a non-social backend at build
     ...
 ```
 

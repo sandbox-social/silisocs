@@ -14,8 +14,10 @@ with the native resolve components), and recording each call to ``harness_events
 
 from __future__ import annotations
 
+import json
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from silisocs.agents.harness.types import ExecutedToolCall
@@ -98,7 +100,27 @@ class ToolSurface:
         (an idempotent re-like, a missing post) is recorded as not committed but is
         not a failure — native turns are not counted for it either.
         """
-        call = self._execute(str(name or "").strip(), dict(arguments or {}))
+        return self._record(self._execute(str(name or "").strip(), dict(arguments or {})))
+
+    def refuse(
+        self, name: str, error: str, result: str, arguments: Mapping[str, Any] | None = None
+    ) -> ExecutedToolCall:
+        """Record a call an adapter refused before it reached :meth:`execute`.
+
+        For refusals only the adapter can detect (arguments that are not a JSON
+        object): counted toward ``harness_tool_failures`` and logged exactly like a
+        Bridge refusal.
+        """
+        call = ExecutedToolCall(
+            name=str(name or "").strip(),
+            arguments=dict(arguments or {}),
+            ok=False,
+            error=error,
+            result=result,
+        )
+        return self._record(call)
+
+    def _record(self, call: ExecutedToolCall) -> ExecutedToolCall:
         if call.error and call.error != _NOT_COMMITTED:
             SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
         self._executed.append(call)
@@ -179,12 +201,34 @@ class ToolSurface:
         )
 
 
+NO_SURFACE_MESSAGE = "No active tool surface; the harness may only act during its turn."
+
+
+def _parse_arguments(raw: Any) -> dict[str, Any] | str:
+    """A tool call's arguments as a dict, or the refusal message when they are not one.
+
+    Harness tool handlers receive arguments as a dict or a JSON string; blank/``None``
+    means no arguments.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return "Could not parse the arguments: expected a JSON object."
+    if not isinstance(raw, Mapping):
+        return "The arguments must be a JSON object."
+    return dict(raw)
+
+
 class SurfaceRegistry:
     """Thread-safe map of a key (agent or harness session) -> its bound ToolSurface.
 
     For harnesses whose tool handlers are process-global and may run on the harness's
     own worker threads (Hermes, OpenClaw's MCP server): an adapter binds the surface for
-    the duration of a turn and the handler looks it up by the key it is called with.
+    the duration of a turn (:meth:`bound`) and the handler routes each call by the key
+    it is called with (:meth:`execute`).
     """
 
     def __init__(self) -> None:
@@ -202,3 +246,32 @@ class SurfaceRegistry:
     def get(self, key: str) -> ToolSurface | None:
         with self._lock:
             return self._surfaces.get(str(key))
+
+    @contextmanager
+    def bound(self, key: str, surface: ToolSurface) -> Iterator[ToolSurface]:
+        """Bind ``surface`` under ``key`` for the ``with`` block (one harness turn)."""
+        self.bind(key, surface)
+        try:
+            yield surface
+        finally:
+            self.clear(key)
+
+    def execute(self, key: str, name: str, arguments: Any = None) -> ExecutedToolCall:
+        """Run one handler-dispatched tool call on the surface bound under ``key``.
+
+        ``arguments`` may be a dict or a JSON string. Every refusal is counted toward
+        ``harness_tool_failures`` exactly once: a call with no bound surface (outside a
+        turn — there is no turn log to write it to, so it is counted only), and
+        arguments that are not a JSON object (counted and logged by the surface, like
+        any Bridge refusal).
+        """
+        surface = self.get(key)
+        if surface is None:
+            SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
+            return ExecutedToolCall(
+                name=str(name or ""), ok=False, error="no-surface", result=NO_SURFACE_MESSAGE
+            )
+        parsed = _parse_arguments(arguments)
+        if isinstance(parsed, str):
+            return surface.refuse(name, "bad-arguments", f"Action '{name}': {parsed}")
+        return surface.execute(name, parsed)

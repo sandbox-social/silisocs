@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
+from silisocs.agents.fixed import plan_from_action_list
 from silisocs.runtime.construction.agent_builders import PersonaPipelineAgentBuilder
 from silisocs.runtime.construction.agent_builders.common import to_plain
 from silisocs.runtime.construction.agent_builders.fixed_actions import FixedActionBuilder
@@ -125,7 +126,7 @@ def test_count_one_without_data_still_builds_one_agent() -> None:
 
 
 def _plan(actions: Any) -> dict[int, list[dict[str, Any]]]:
-    return FixedActionBuilder.normalize_fixed_action_plan(actions)
+    return plan_from_action_list(actions)
 
 
 def test_malformed_episode_raises_instead_of_firing_at_step_zero() -> None:
@@ -161,7 +162,36 @@ def test_valid_plan_groups_by_episode() -> None:
         ]
     )
     assert sorted(plan) == [0, 2]
-    assert plan[0][0]["content"] == "a"
+    # Args pass through verbatim as tool kwargs; no backend argument names are mapped.
+    assert plan[0][0]["tool_kwargs"] == {"status": "a"}
+
+
+def test_parsed_format_raises_on_args_it_cannot_carry() -> None:
+    """Regression: under parsed_action an arg outside content/target_id/reasoning
+    used to vanish, running the action with an empty CONTENT.
+    """
+    from silisocs.agents.fixed import FixedAgent
+    from silisocs.runtime.types import ActionSpec
+
+    agent = FixedAgent(
+        name="N",
+        fixed_action={"actions": [{"action": "post", "args": {"status": "x", "item_id": 7}}]},
+    )
+    spec = ActionSpec(prompt="go", extra_args={"action_format": "parsed_action"})
+    with pytest.raises(ValueError, match=r"\['item_id', 'status'\].*content.*reasoning.*target_id"):
+        agent.act(spec)
+
+
+def test_parsed_format_carries_its_own_fields() -> None:
+    from silisocs.agents.fixed import FixedAgent
+    from silisocs.runtime.types import ActionSpec
+
+    agent = FixedAgent(
+        name="N",
+        fixed_action={"actions": [{"action": "post", "args": {"content": "c", "target_id": "3"}}]},
+    )
+    text = str(agent.act(ActionSpec(prompt="go", extra_args={"action_format": "parsed_action"})))
+    assert "TARGET ID: 3\nCONTENT: c" in text
 
 
 def test_action_set_entry_without_an_action_raises_naming_the_class() -> None:
@@ -238,7 +268,7 @@ def test_root_level_fixed_action_sets_are_loaded(tmp_path: Path) -> None:
 
     agents = build_agent_configs(cfg)
 
-    assert agents[0].params["fixed_action_plan"][0][0]["content"] == "hello"
+    assert agents[0].params["fixed_action"]["actions"][0]["args"] == {"status": "hello"}
 
 
 def test_agents_level_fixed_action_sets_still_win() -> None:
@@ -274,7 +304,7 @@ def test_agents_level_fixed_action_sets_still_win() -> None:
 
     agents = build_agent_configs(cfg)
 
-    assert agents[0].params["fixed_action_plan"][0][0]["content"] == "near"
+    assert agents[0].params["fixed_action"]["actions"][0]["args"] == {"status": "near"}
 
 
 # ------------------------------------------------------------- sim_role_name

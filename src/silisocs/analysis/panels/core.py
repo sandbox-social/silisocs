@@ -6,11 +6,10 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from silisocs.analysis.charts import line_figure, table
-from silisocs.analysis.inputs import event_frame, probe_frame
+from silisocs.analysis.inputs import event_frame
 from silisocs.analysis.panel import Figure, Grid, Markdown, Panel, Table, register_panel
-from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
+from silisocs.evaluations.probe_scoring import extract_probe_records
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
-from silisocs.runtime.text import parse_number
 
 
 @register_panel
@@ -80,14 +79,14 @@ class ProbeTrendsPanel(Panel):
 
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Figure:
         assert isinstance(artifact, RunArtifact)
-        # Same typing and number parsing as the study evaluators, so this panel
-        # and probe_metrics_detailed plot the same values.
-        type_map = load_probe_type_map(artifact.run_dir)
+        # The study evaluators' own numeric records (row typing, number parsing,
+        # hold_last_response carry-forward), so this panel and the numeric plots
+        # of probe_metrics_detailed show the same values.
         by_probe: dict[str, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
-        for event in probe_frame(artifact):
-            numeric = parse_number(event.value)
-            if probe_kind(event.probe, event.value, type_map) == "numeric" and numeric is not None:
-                by_probe[event.probe][event.episode].append(numeric)
+        for record in extract_probe_records(artifact.probes, artifact.run_dir, "numeric")[
+            "numeric"
+        ]:
+            by_probe[record["label"]][record["episode"]].append(record["value"])
         return line_figure(
             {
                 probe: {episode: sum(values) / len(values) for episode, values in episodes.items()}

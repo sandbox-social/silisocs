@@ -20,6 +20,7 @@ from silisocs.evaluations.activity_summary import _summarize_activity
 from silisocs.evaluations.exposure import exposure_action_join
 from silisocs.evaluations.probe_scoring import (
     IMPUTED_MODE,
+    ProbeTyping,
     accumulate_probe_rows,
     aggregated_probe_metrics,
     extract_probe_records,
@@ -96,7 +97,7 @@ def test_unused_action_labels_count_zero_instead_of_missing() -> None:
 def test_answer_shares_cover_the_full_vocabulary() -> None:
     type_map = {"vote": "BinaryProbe", "pick": "ChoiceProbe"}
     rows = [_probe("vote", "Yes"), _probe("pick", "A")]
-    acc = accumulate_probe_rows(rows, type_map, None)
+    acc = accumulate_probe_rows(rows, ProbeTyping(type_map=type_map))
     aggregated = aggregated_probe_metrics(acc, {"pick": ["A", "B"]})
     assert aggregated["probe_vote_share_no"] == 0.0
     assert aggregated["probe_pick_share_b"] == 0.0
@@ -106,7 +107,7 @@ def test_answer_shares_cover_the_full_vocabulary() -> None:
 def test_carry_forward_rows_are_counted_as_imputed_not_observed() -> None:
     rows = [_probe("vote", "Yes", episode=1), _probe("vote", "Yes", episode=2, mode=IMPUTED_MODE)]
     aggregated = aggregated_probe_metrics(
-        accumulate_probe_rows(rows, {"vote": "BinaryProbe"}, None)
+        accumulate_probe_rows(rows, ProbeTyping(type_map={"vote": "BinaryProbe"}))
     )
     assert aggregated["probe_responses_present"] == 1.0
     assert aggregated["probe_responses_imputed"] == 1.0
@@ -206,7 +207,7 @@ def test_numeric_rating_reads_decimals_and_signs() -> None:
 
 def test_colliding_metric_slugs_get_distinct_keys() -> None:
     rows = [_probe("lang", "C++"), _probe("lang", "C")]
-    acc = accumulate_probe_rows(rows, {"lang": "ChoiceProbe"}, None)
+    acc = accumulate_probe_rows(rows, ProbeTyping(type_map={"lang": "ChoiceProbe"}))
     shares = [k for k in aggregated_probe_metrics(acc) if k.startswith("probe_lang_share_")]
     assert len(shares) == 2
     events = [
