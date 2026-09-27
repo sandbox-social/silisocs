@@ -12,11 +12,7 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from silisocs.analysis.panel import Panel
-from silisocs.evaluations.vocabulary import (
-    derive_event_semantics,
-    event_semantics_for,
-    parse_event_semantics,
-)
+from silisocs.environments.backends.event_semantics import resolve_event_semantics
 
 if TYPE_CHECKING:  # Type-only: the backend layer stays a lazy import at runtime.
     from silisocs.environments.backends.base import BackendApp
@@ -25,17 +21,13 @@ if TYPE_CHECKING:  # Type-only: the backend layer stays a lazy import at runtime
 def backend_semantic_roles(
     backend_type: str, backend_class: type[BackendApp] | None = None
 ) -> frozenset[str]:
-    """Semantic roles a backend can populate, registered or class-declared.
+    """Semantic roles a backend can populate: declared, registered, or derived.
 
-    ``backend_type`` covers registered shapes (the social family registers
-    centrally); ``backend_class`` covers a backend that declares on itself,
-    including a custom one reached only by ``class_path``.
+    ``backend_type`` covers registered shapes; ``backend_class`` covers a backend
+    that declares (or decorator-tags) on itself, including a custom one reached
+    only by ``class_path``. Declaration and derived tags merge, as at run time.
     """
-    semantics = event_semantics_for(backend_type) if backend_type else None
-    if semantics is None or not semantics.roles:
-        semantics = parse_event_semantics(getattr(backend_class, "event_semantics", None))
-    if not semantics.roles and backend_class is not None:
-        semantics = derive_event_semantics(backend_class)
+    semantics = resolve_event_semantics(backend_type, backend_class)
     return frozenset(role for role, labels in semantics.roles.items() if labels)
 
 

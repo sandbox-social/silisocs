@@ -29,12 +29,13 @@ from silisocs.studio.routes.lookups import (
     installed_backend_classes,
     record_or_404,
     run_view_names,
+    scenario_roots,
     view_or_404,
 )
 from silisocs.studio.routes.params import panel_param_overrides
 from silisocs.studio.routes.projections import resolve_run_links, run_json
 from silisocs.studio.scenario_repository import ScenarioRepository
-from silisocs.studio.state import studio_state
+from silisocs.studio.state import StudioState, studio_state
 from silisocs.studio.viewers import run_viewers
 
 router = APIRouter()
@@ -203,12 +204,13 @@ def _merge_mapping(target: dict[str, Any], source: dict[str, Any]) -> None:
             target[key] = value
 
 
-def _scenario_baseline_text(scenarios: ScenarioRepository, scenario_name: str | None) -> str:
+def _scenario_baseline_text(state: StudioState, scenario_name: str | None) -> str:
     """Project a scenario's authored config groups into one comparable document."""
-    if not scenario_name:
+    roots = scenario_roots(state, scenario_name)
+    if not roots:
         return ""
     try:
-        scenario = scenarios.load(scenario_name)
+        scenario = ScenarioRepository(roots[0]).load(str(scenario_name))
     except (KeyError, ValueError):
         return ""
 
@@ -311,10 +313,12 @@ def _parent_study(studies: Any, run_dir: Path) -> Any:
         return None
 
 
-def _reproduce_command(repo_root: Path, record: Any) -> str:
+def _reproduce_command(state: StudioState, record: Any) -> str:
     """Return the shell command that reruns a run's scenario, else reports on it."""
-    scenario_path = repo_root / "scenarios" / str(record.artifact.scenario) / "conf"
-    if record.artifact.scenario and scenario_path.is_dir():
+    scenario = record.artifact.scenario
+    roots = scenario_roots(state, scenario)
+    if roots:
+        scenario_path = roots[0] / str(scenario) / "conf"
         return f"uv run silisocs --config-path {shlex.quote(str(scenario_path))}"
     return f"uv run silisocs-report {shlex.quote(str(record.path))}"
 
@@ -366,7 +370,7 @@ def run_page(
     manifest_text = ""
     if active_tab == "config":
         effective_config = _effective_config_text(record.path)
-        baseline_config = _scenario_baseline_text(state.scenarios, record.artifact.scenario)
+        baseline_config = _scenario_baseline_text(state, record.artifact.scenario)
         manifest_text = yaml.safe_dump(record.artifact.manifest or {}, sort_keys=False)
 
     log_lines: list[str] = []
@@ -411,7 +415,7 @@ def run_page(
             "baseline_config": baseline_config,
             "baseline_available": bool(baseline_config),
             "config_diff": _config_diff_lines(baseline_config, effective_config),
-            "reproduce_command": _reproduce_command(state.repo_root, record),
+            "reproduce_command": _reproduce_command(state, record),
             "manifest_text": manifest_text,
             "log_lines": log_lines,
             "log_offset": log_offset,

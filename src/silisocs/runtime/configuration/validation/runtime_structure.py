@@ -27,9 +27,11 @@ COMPONENT_SLOT_NAMES: tuple[str, ...] = (
 BACKEND_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"type", "class_path", "params", "enabled_actions", "excluded_actions", "action_aliases"}
 )
-# Framework-defined keys under sim.engine.step.params (apply across built-in step
-# modes; a custom class_path step strategy may use its own params, so this set is
-# only enforced for built-in step strategies).
+# Framework-defined keys under sim.engine.step.params. The engine consumes
+# agent_to_flow/gm_turn_policies/gm_concurrency_caps; flow_order/flow_turn_policies
+# are resolved and injected into any step strategy (built-in or class_path) that
+# declares them. A built-in strategy takes only these keys; a class_path strategy
+# may add its own (strict at build).
 ENGINE_STEP_PARAM_KEYS: frozenset[str] = frozenset(
     {"flow_order", "agent_to_flow", "gm_turn_policies", "gm_concurrency_caps", "flow_turn_policies"}
 )

@@ -43,8 +43,17 @@ _USAGE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _USAGE_PHASES = ("probe", "action", "other")
 
 
+# The canonical retry-counter keys every model's ``get_retry_counters`` returns (the
+# engine's adaptive-concurrency and retry telemetry read exactly these).
+_RETRY_FIELDS = ("calls_total", "failed_calls_total", "retries_total")
+
+
 def _new_usage_bucket() -> dict[str, int]:
     return dict.fromkeys((*_USAGE_TOKEN_FIELDS, "calls_with_usage", "calls_without_usage"), 0)
+
+
+def _new_retry_bucket() -> dict[str, int]:
+    return dict.fromkeys(_RETRY_FIELDS, 0)
 
 
 class UsageAccumulator:
@@ -61,12 +70,8 @@ class UsageAccumulator:
         self._lock = threading.Lock()
         self._usage_totals = _new_usage_bucket()
         self._phase_usage = {phase: _new_usage_bucket() for phase in _USAGE_PHASES}
-        self._calls_total = 0
-        self._failed_calls_total = 0
-        self._retries_total = 0
-        self._phase_counters = {
-            phase: {"calls": 0, "failed": 0, "retries": 0} for phase in _USAGE_PHASES
-        }
+        self._retry_totals = _new_retry_bucket()
+        self._phase_retries = {phase: _new_retry_bucket() for phase in _USAGE_PHASES}
 
     @staticmethod
     def _norm_phase(phase: str) -> str:
@@ -101,14 +106,11 @@ class UsageAccumulator:
     def record_retry(self, retries: int, *, success: bool, phase: str = "other") -> None:
         phase = self._norm_phase(phase)
         with self._lock:
-            self._calls_total += 1
-            self._retries_total += int(retries or 0)
-            counters = self._phase_counters[phase]
-            counters["calls"] += 1
-            counters["retries"] += int(retries or 0)
-            if not success:
-                self._failed_calls_total += 1
-                counters["failed"] += 1
+            for bucket in (self._retry_totals, self._phase_retries[phase]):
+                bucket["calls_total"] += 1
+                bucket["retries_total"] += int(retries or 0)
+                if not success:
+                    bucket["failed_calls_total"] += 1
 
     def get_usage_counters(self, phase: str = "all") -> dict[str, int]:
         normalized = str(phase).strip().lower()
@@ -118,13 +120,7 @@ class UsageAccumulator:
     def get_retry_counters(self, phase: str = "all") -> dict[str, int]:
         normalized = str(phase).strip().lower()
         with self._lock:
-            if normalized in self._phase_counters:
-                return dict(self._phase_counters[normalized])
-            return {
-                "calls": self._calls_total,
-                "failed": self._failed_calls_total,
-                "retries": self._retries_total,
-            }
+            return dict(self._phase_retries.get(normalized, self._retry_totals))
 
 
 @dataclass

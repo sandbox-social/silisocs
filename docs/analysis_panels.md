@@ -222,7 +222,11 @@ responses = probe_frame(artifact)
 ```
 
 `EventFrame` also provides `where(label=, actor=, episode=, pred=)`,
-`group_by(...)`, `count_by(...)`, and lazy `to_pandas()`. `probe_frame()` returns
+`group_by(...)`, `count_by(...)`, and lazy `to_pandas()`. The frame keeps the
+rows the runtime logs itself (seed posts, setup, scheduled updates, under the
+`system` actor) because thread and network views need them; each `Event` carries
+`is_agent`, and `agent_events()` returns only agent-authored rows — use it for
+any per-agent count. `probe_frame()` returns
 normalized `ProbeEvent` records across the supported probe row shapes. Common
 figures and tables can be built with `line_figure`, `bar_figure`, and `table`.
 

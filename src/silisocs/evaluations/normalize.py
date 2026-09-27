@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
+
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 
 def safe_int(value: Any, default: int = 0) -> int:
@@ -18,6 +20,18 @@ def safe_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def is_agent_event(row: Mapping[str, Any]) -> bool:
+    """Whether an event row records something an agent did.
+
+    An agent event names its actor in ``source_user``; a row with no actor, or
+    stamped with the runtime's :data:`~silisocs.runtime.types.SYSTEM_ACTOR` (seed
+    posts, scheduled backend updates, initialization), is world bookkeeping and
+    never counts as agent activity.
+    """
+    source = str(row.get("source_user") or "").strip()
+    return bool(source) and source != SYSTEM_ACTOR
 
 
 def metric_slug(text: str) -> str:

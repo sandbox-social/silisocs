@@ -10,10 +10,13 @@
 - **studio**: every request needs the printed token (no localhost bypass)
 - **agents**: persona params are strict (offered fields only reach classes that declare them); OpenClaw raises until its transport exists
 - **studies**: unknown `run_defaults` keys and planner-owned override keys raise
+- **interventions**: an unknown key on an intervention action or `{at_step, actions}` entry raises and lists the allowed keys; custom handlers declare theirs in `allowed_keys`
+- **evaluations**: action metrics and agent-facing panels count agent actions only — `system` rows (seed posts, setup, scheduled updates) no longer inflate `num_active_agents`, `actions_<label>` or per-agent counts
 - See [docs/upgrading.md](docs/upgrading.md) → "0.4.0 to 0.5.0" for migrations
 
 ### ✨ Features
 
+- **interventions**: `inject_post` can post as any account; a name no agent has posts from a backend-only account (the optional backend `ensure_account` hook)
 - **runtime,studio**: checkpoint branching from any saved step (`sim.checkpoint.source_step`), per-agent/per-flow action prompt templates, and the `reproduce` agent workflow
 - **demo**: add scenario and study product tours
 - **studio**: optimistic-concurrency saves that keep the author's YAML
@@ -28,6 +31,12 @@
 
 ### 🐛🚑️ Fixes
 
+- **engine**: a `class_path` step strategy is built like a built-in (engine-level keys consumed, `flow_turn_policies` built, `flow_order`/`flow_chains`/`seed` passed when declared); a custom loop that never drives a non-empty intervention schedule fails the run (`prepare_interventions` / `apply_due_interventions` helpers)
+- **telemetry**: harness model-proxy calls reach engine retry telemetry (canonical `calls_total` keys)
+- **gm**: resolve components are covered by the restore guard again
+- **interventions**: `inject_post` refuses an author whose username belongs to another account and warns about non-agent authors; reddit seed and injected posts use the backend's `default_subreddit`
+- **studio**: classes subclassing shipped intermediates (`NativeAgent`, `PlatformBackedSocialApp`, `SimultaneousRoundGame`, concrete components) are discovered; study run counts honour per-condition scenarios/seeds; connected-repo scenarios get their views, baseline and reproduce command
+- **backends**: the manifest and Studio merge a declared `event_semantics` with decorator-derived tags (`resolve_event_semantics`)
 - **security**: Studio no longer executes viewer code named by a run manifest; Host/Origin allowlist blocks DNS rebinding; sandboxed viewers; checkpoints never unpickle; secrets masked in Hydra snapshots and checkpoints; harness proxy tokens are random; `.dockerignore` keeps `.env` out of images; OpenAI keys never sent to other endpoints
 - **backends**: omitted optional arguments get their defaults; `ValueError` rejects an action without counting it; one backend state lock serializes actions and in-memory observation; recommender rank order kept; username collisions raise; reddit hot score; counter/commit fixes across twitter, reddit, mastodon and the reference backends
 - **engines**: hash-seed-independent component order; stateless `fixed_order`; executor seam keeps thread/asyncio semantics identical; empty output ends a turn; per-flow filters reach harness tool bridges

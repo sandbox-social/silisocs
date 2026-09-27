@@ -14,7 +14,11 @@ from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.agents.harness.proxy import HarnessModelProxy, UsageAccumulator
 from silisocs.agents.harness.runtime import _upstream_from_model, setup_harness_proxy
 from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
-from silisocs.runtime.telemetry.engine_metrics import collect_usage_summary
+from silisocs.runtime.telemetry.engine_metrics import (
+    _read_retry_counters,
+    capture_retry_counters,
+    collect_usage_summary,
+)
 
 
 def _http_model() -> OpenAILanguageModel:
@@ -108,6 +112,23 @@ def test_usage_summary_includes_harness_accumulators() -> None:
     assert summary["by_phase"]["action"]["prompt_tokens"] == 100
     assert summary["by_phase"]["probe"]["prompt_tokens"] == 10
     assert summary["per_model"][0]["model"] == "harness-model"
+
+
+def test_retry_counters_use_the_canonical_keys_the_engine_reads() -> None:
+    acc = UsageAccumulator("harness-model")
+    acc.record_retry(2, success=True, phase="action")
+    acc.record_retry(1, success=False, phase="probe")
+    assert _read_retry_counters(acc) == {
+        "calls_total": 2,
+        "failed_calls_total": 1,
+        "retries_total": 3,
+    }
+    assert _read_retry_counters(acc, phase="probe") == {
+        "calls_total": 1,
+        "failed_calls_total": 1,
+        "retries_total": 1,
+    }
+    assert capture_retry_counters([acc])[str(id(acc))]["calls_total"] == 2
 
 
 def test_pricing_applies_to_harness_usage() -> None:

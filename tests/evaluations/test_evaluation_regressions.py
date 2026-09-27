@@ -196,6 +196,9 @@ def test_colliding_metric_slugs_get_distinct_keys() -> None:
     acc = accumulate_probe_rows(rows, {"lang": "ChoiceProbe"}, None)
     shares = [k for k in aggregated_probe_metrics(acc) if k.startswith("probe_lang_share_")]
     assert len(shares) == 2
-    events = [{"event_type": "action", "label": label, "episode": 0} for label in ("a-b", "a b")]
+    events = [
+        {"event_type": "action", "label": label, "source_user": "a", "episode": 0}
+        for label in ("a-b", "a b")
+    ]
     counts = [k for k in build_action_metrics(events)["aggregated"] if k.startswith("actions_a")]
     assert len(counts) == 2

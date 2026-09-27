@@ -17,19 +17,14 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from silisocs.environments.backends.event_semantics import resolve_event_semantics
 from silisocs.evaluations.action_events import (
     resolve_action_event_files,
     resolve_exposure_event_files,
     resolve_harness_event_files,
     resolve_probe_event_files,
 )
-from silisocs.evaluations.vocabulary import (
-    HEALTH_COUNTERS,
-    EventSemantics,
-    derive_event_semantics,
-    event_semantics_for,
-    parse_event_semantics,
-)
+from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, EventSemantics
 from silisocs.runtime.provenance import environment_provenance
 
 logger = logging.getLogger(__name__)
@@ -71,15 +66,9 @@ def _game_master_record(gm: Any, output_dir: Path) -> dict[str, Any]:
     visualizer = getattr(type(backend), "visualizer", None) if backend is not None else None
     db_path = getattr(backend, "db_path", None)
     backend_type = str(getattr(gm, "backend_type", "") or "")
-    event_semantics = event_semantics_for(backend_type) if backend else None
-    if (
-        backend is not None
-        and event_semantics is not None
-        and not (event_semantics.roles or event_semantics.fields or event_semantics.label_tags)
-    ):
-        event_semantics = parse_event_semantics(getattr(type(backend), "event_semantics", None))
-        if not (event_semantics.roles or event_semantics.fields or event_semantics.label_tags):
-            event_semantics = derive_event_semantics(type(backend))
+    event_semantics = (
+        resolve_event_semantics(backend_type, type(backend)) if backend is not None else None
+    )
     try:
         relative_db = (
             str(Path(db_path).resolve().relative_to(output_dir.resolve())) if db_path else None

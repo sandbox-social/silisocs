@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from silisocs.analysis.panel import get_panel
 from silisocs.analysis.views import BUILTIN_VIEWS, load_view, scenario_view_files, view_applies
 from silisocs.studio.catalog import discover_runs, find_run
+from silisocs.studio.scenario_repository import ScenarioRepository
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from silisocs.studio.state import StudioState
@@ -139,6 +140,32 @@ def _parse_view_or_422(source: str | Path, view_name: str) -> Any:
         ) from exc
 
 
+def scenario_roots(state: StudioState, scenario_name: str | None) -> list[Path]:
+    """Scenario roots of every connected repository that ships this scenario.
+
+    Primary workspace first, so it wins a name two repositories share. A run
+    names its scenario but not its repository, so every surface that looks a
+    run's scenario up (views, baseline config, reproduce command) asks here.
+    """
+    try:
+        name = ScenarioRepository.validate_name(scenario_name or "")
+    except ValueError:  # no scenario, or an unsafe name: addresses nothing
+        return []
+    return [
+        source.scenario_root
+        for source in state.workspace.sources
+        if (source.scenario_root / name / "conf").is_dir()
+    ]
+
+
+def scenario_shipped_views(state: StudioState, scenario: str | None) -> dict[str, Path]:
+    """Return the views a scenario ships, by name, across every repository with it."""
+    shipped: dict[str, Path] = {}
+    for root in reversed(scenario_roots(state, scenario)):  # earlier roots win
+        shipped.update(scenario_view_files(str(scenario), root))
+    return shipped
+
+
 def view_or_404(state: StudioState, view_name: str, scenario: str | None = None) -> Any:
     """Load a view by name from the built-ins plus a scenario's shipped views."""
     # The HTTP surface serves built-in views plus the run's scenario-shipped
@@ -146,10 +173,7 @@ def view_or_404(state: StudioState, view_name: str, scenario: str | None = None)
     # which would let a request read (and class_path-import) arbitrary files.
     if view_name in BUILTIN_VIEWS:
         return _parse_view_or_422(view_name, view_name)
-    shipped: dict[str, Path] = {}
-    if scenario:
-        for source in state.workspace.sources:
-            shipped.update(scenario_view_files(scenario, source.scenario_root))
+    shipped = scenario_shipped_views(state, scenario)
     if view_name in shipped:
         return _parse_view_or_422(shipped[view_name], view_name)
     raise HTTPException(status_code=404, detail=f"Unknown view {view_name!r}")
@@ -162,7 +186,7 @@ def run_view_names(state: StudioState, artifact: Any) -> list[str]:
     market run has no Network tab and a social run has no Market tab.
     """
     scenario = artifact.scenario
-    shipped = scenario_view_files(scenario, state.scenarios.root) if scenario else {}
+    shipped = scenario_shipped_views(state, scenario)
     candidates = [name for name, spec in BUILTIN_VIEWS.items() if spec["scope"] == "run"]
     candidates.extend(shipped)
     names = []
@@ -225,8 +249,8 @@ def _shipped_panel_classes(
     """
     seen: set[str] = set()
     for scenario in scenario_names:
-        for source in state.workspace.sources:
-            for path in scenario_view_files(scenario, source.scenario_root).values():
+        for root in scenario_roots(state, scenario):
+            for path in scenario_view_files(scenario, root).values():
                 if str(path) in seen:
                     continue
                 seen.add(str(path))

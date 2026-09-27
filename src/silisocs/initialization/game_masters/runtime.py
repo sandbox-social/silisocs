@@ -17,6 +17,7 @@ from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
 from silisocs.runtime.class_loading import slot_parts
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 
 class GameMasterInitializer(InitializeComponent):
@@ -97,7 +98,7 @@ class SocialMediaGameMasterInitializer(GameMasterInitializer):
         logger = getattr(backend, "_log_action_event", None)
         if callable(logger):
             logger(
-                "system",
+                SYSTEM_ACTOR,
                 "initialize",
                 dict(getattr(backend, "_last_initialization_stats", {}) or {}),
             )

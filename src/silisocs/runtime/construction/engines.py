@@ -12,8 +12,11 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs,
     load_class,
+    reject_unsupported_kwargs,
     slot_parts,
+    supported_kwargs,
 )
+from silisocs.runtime.configuration.validation import ENGINE_STEP_PARAM_KEYS
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.interventions import InterventionSchedule
 from silisocs.simulation_engines.policies.factory import (
@@ -64,30 +67,21 @@ _LOOP_STRATEGIES: dict[str, type[Any]] = {
 }
 
 
-# Multi-GM step built-ins mapped to their flow-chain traversal strategy. The
-# default ``multi_gm`` is the concurrent (independent-pipeline) traversal;
-# ``multi_gm_serial`` is the legacy row-major one and ``multi_gm_staged`` runs a
-# global per-stage barrier (column-major, supports empty/idle slots).
-_MULTI_GM_STRATEGY_TYPES: tuple[type[Any], ...] = (
-    MultiGMStepStrategy,
-    MultiGMSerialStepStrategy,
-    MultiGMStagedStepStrategy,
-)
-_MULTI_GM_STRATEGIES: dict[str, type[Any]] = {
-    str(strategy.name): strategy for strategy in _MULTI_GM_STRATEGY_TYPES
-}
+# Step built-ins. The multi-GM ones route by flow chain: the default ``multi_gm``
+# is the concurrent (independent-pipeline) traversal; ``multi_gm_serial`` is the
+# legacy row-major one and ``multi_gm_staged`` runs a global per-stage barrier
+# (column-major, supports empty/idle slots).
 _STEP_STRATEGY_TYPES: tuple[type[Any], ...] = (
     BaseStepStrategy,
     SequentialStepStrategy,
     FlowStepStrategy,
-    *_MULTI_GM_STRATEGY_TYPES,
+    MultiGMStepStrategy,
+    MultiGMSerialStepStrategy,
+    MultiGMStagedStepStrategy,
 )
 _STEP_STRATEGIES: dict[str, type[Any]] = {
     str(strategy.name): strategy for strategy in _STEP_STRATEGY_TYPES
 }
-_ENGINE_STEP_PARAMS = frozenset(
-    {"flow_order", "agent_to_flow", "flow_turn_policies", "gm_turn_policies", "gm_concurrency_caps"}
-)
 
 
 def engine_strategy_built_ins() -> dict[str, tuple[str, ...]]:
@@ -139,71 +133,77 @@ def _prepare_branch_chains(
     return prepared
 
 
+def _step_strategy_class(built_in: str, class_path: str) -> type[Any]:
+    if class_path:
+        return load_class(class_path, what="step strategy")
+    strategy_cls = _STEP_STRATEGIES.get(built_in or "base")
+    if strategy_cls is None:
+        raise ValueError(f"Unknown sim.engine.step.built_in='{built_in}'.")
+    return strategy_cls
+
+
 def _build_step_strategy(
     step_cfg: Mapping[str, Any],
     flow_chains: Mapping[str, Any] | None = None,
     seed: int = 0,
 ) -> Any:
+    """Build the step strategy; built-in and ``class_path`` strategies share one path.
+
+    The engine-level step params (``agent_to_flow``, ``gm_turn_policies``,
+    ``gm_concurrency_caps``) are consumed by :func:`build_engine`, never passed here.
+    ``flow_order`` is resolved and ``flow_turn_policies`` built; they, the resolved
+    ``flow_chains``, and the run ``seed`` are injected only where the strategy's
+    constructor declares them. Every other ``params`` key is the user's and strict.
+    """
     built_in, class_path, params = slot_parts(step_cfg)
-    chains = dict(flow_chains or {})
-    if class_path:
-        strategy = instantiate_with_supported_kwargs(
-            load_class(class_path), params, config_path="sim.engine.step.params"
-        )
-        # A custom step strategy may be a multi-GM router (e.g. a MultiGMStepStrategy
-        # subclass). Such strategies previously read the chains off the default game
-        # master; now they are supplied here. Set the field post-construction (only
-        # when the strategy declares it and the user did not pass chains explicitly),
-        # so a strategy that does not use chains is never rejected for an extra kwarg.
-        if "flow_chains" not in params and hasattr(strategy, "flow_chains"):
-            custom_flow_order = tuple(str(item) for item in (params.get("flow_order") or ()))
-            strategy.flow_chains = _prepare_branch_chains(
-                chains, flow_order=custom_flow_order, allow_branches=True
-            )
-        if "seed" not in params and hasattr(strategy, "seed"):
-            strategy.seed = seed
-        return strategy
     _reject_retired_chain_execution(params)
-    built_in = built_in or "base"
-    flow_order = _resolve_flow_order(params)
-    flow_turn_policies = build_flow_turn_policies(params.get("flow_turn_policies"))
-    strategy_cls = _STEP_STRATEGIES.get(built_in)
-    if strategy_cls not in _MULTI_GM_STRATEGIES.values() and _chains_have_branch(chains):
+    strategy_cls = _step_strategy_class(built_in, class_path)
+    declared = supported_kwargs(strategy_cls)
+    routes_chains = declared is None or "flow_chains" in declared
+    chains = dict(flow_chains or {})
+    name = class_path or built_in or "base"
+    if _chains_have_branch(chains) and not routes_chains:
         raise ValueError(
             "A branch node in env.gm_orchestration.flow_bindings.flow_to_gms requires a "
-            f"multi_gm* step strategy; sim.engine.step.built_in='{built_in}' does not route "
-            "by flow chain."
+            f"multi_gm* step strategy; sim.engine.step {name!r} does not route by flow chain."
+        )
+    takes_policies = declared is None or "flow_turn_policies" in declared
+    if params.get("flow_turn_policies") and not takes_policies:
+        raise ValueError(
+            "sim.engine.step.params.flow_turn_policies is set but the step strategy "
+            f"{name!r} does not take flow_turn_policies (it does not group agents by flow), "
+            "so it would be ignored. Use built_in 'flow' or a 'multi_gm' strategy."
         )
     if strategy_cls is BaseStepStrategy:
-        return None
-    if strategy_cls is FlowStepStrategy:
-        return FlowStepStrategy(
-            flow_order=flow_order,
-            flow_turn_policies=flow_turn_policies,
+        return None  # the engine's own default
+    if routes_chains and declared is not None and not chains:
+        _LOGGER.warning(
+            "sim.engine.step %r is a multi-GM routing strategy but no flow chains were "
+            "resolved (env.gm_orchestration.flow_bindings.flow_to_gms is empty/unset); "
+            "every flow will route to the default game master only.",
+            name,
         )
-    if strategy_cls in _MULTI_GM_STRATEGIES.values():
-        multi_gm_strategy_cls = cast(type[Any], strategy_cls)
-        if not chains:
-            _LOGGER.warning(
-                "sim.engine.step.built_in=%r is a multi-GM routing strategy but no flow "
-                "chains were resolved (env.gm_orchestration.flow_bindings.flow_to_gms is "
-                "empty/unset); every flow will route to the default game master only.",
-                built_in,
-            )
-        return multi_gm_strategy_cls(
-            flow_order=flow_order,
-            flow_turn_policies=flow_turn_policies,
-            flow_chains=_prepare_branch_chains(chains, flow_order=flow_order, allow_branches=True),
-            seed=seed,
+    flow_order = _resolve_flow_order(params)
+    user_params = {key: value for key, value in params.items() if key not in ENGINE_STEP_PARAM_KEYS}
+    injected = {
+        "flow_order": flow_order,
+        "flow_turn_policies": build_flow_turn_policies(params.get("flow_turn_policies")),
+        "flow_chains": _prepare_branch_chains(chains, flow_order=flow_order, allow_branches=True),
+        "seed": seed,
+    }
+    kwargs = {**injected, **user_params}
+    if declared is not None:
+        config_path = "sim.engine.step.params"
+        reject_unsupported_kwargs(
+            strategy_cls, user_params, config_path=config_path, supported=declared
         )
-    if strategy_cls is not None:
-        strategy_params = {
-            key: value for key, value in params.items() if key not in _ENGINE_STEP_PARAMS
-        }
-        return instantiate_with_supported_kwargs(
-            strategy_cls, strategy_params, config_path="sim.engine.step.params"
-        )
-    raise ValueError(f"Unknown sim.engine.step.built_in='{built_in}'.")
+        kwargs = {key: value for key, value in kwargs.items() if key in declared}
+    return instantiate_with_supported_kwargs(
+        strategy_cls,
+        kwargs,
+        strict_keys=user_params.keys(),
+        config_path="sim.engine.step.params",
+    )
 
 
 _DEFAULT_FLOW_ORDER: tuple[str, ...] = ("fixed_pre", "default")
@@ -274,7 +274,7 @@ def build_engine(
     class_path = str(engine_cfg.get("class_path") or "").strip()
     loop_cfg = _engine_slot(engine_cfg, "loop")
     step_cfg = _engine_slot(engine_cfg, "step")
-    step_built_in, _, step_params = slot_parts(step_cfg)
+    _, _, step_params = slot_parts(step_cfg)
     turn_policy = build_turn_policy(_engine_slot(engine_cfg, "turn_policy"))
     # Turn executor: threads (default) or asyncio; value validated by the engine.
     executor = str(engine_cfg.get("executor") or "threads")
@@ -318,13 +318,6 @@ def build_engine(
             "(sim.engine.class_path); the built-in engine takes no params."
         )
 
-    step_built_in = step_built_in or "base"
-    if step_built_in in {"base", "sequential"} and step_params.get("flow_turn_policies"):
-        raise ValueError(
-            "sim.engine.step.params.flow_turn_policies is set but step.built_in="
-            f"{step_built_in!r} does not group agents by flow, so it would be ignored. Use "
-            "built_in 'flow' or a 'multi_gm' strategy."
-        )
     # One engine; the traversal is chosen entirely by the step strategy.
     # ``_build_step_strategy`` resolves base/sequential/flow/multi_gm* (and any custom
     # ``class_path``) and rejects the retired ``chain_execution`` knob; ``base`` yields

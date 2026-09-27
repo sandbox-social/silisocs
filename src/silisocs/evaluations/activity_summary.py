@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.normalize import safe_int
+from silisocs.evaluations.normalize import is_agent_event, safe_int
 from silisocs.evaluations.run_artifact import load_run
 
 VALID_MODES = {"activity", "probes"}
@@ -30,10 +30,6 @@ def _summarize_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a summary of action labels, users, and episodes from action events."""
     labels = Counter(str(e.get("label", "")) for e in events if e.get("label") is not None)
 
-    def _agent_event(event: dict[str, Any]) -> bool:
-        source = str(event.get("source_user", "")).strip()
-        return bool(source) and source.lower() != "system"
-
     # Count every label an agent committed. Matching against a fixed vocabulary
     # would report an empty breakdown for any backend that isn't social.
     action_counts = {
@@ -41,11 +37,11 @@ def _summarize_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
         for label, count in Counter(
             str(e.get("label", ""))
             for e in events
-            if e.get("label") is not None and _agent_event(e)
+            if e.get("label") is not None and is_agent_event(e)
         ).most_common()
     }
 
-    users = sorted({str(e.get("source_user", "")).strip() for e in events if _agent_event(e)})
+    users = sorted({str(e.get("source_user", "")).strip() for e in events if is_agent_event(e)})
 
     episodes = _episodes(events)
 

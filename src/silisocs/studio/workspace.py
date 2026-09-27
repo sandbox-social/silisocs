@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import functools
 import hashlib
+import importlib
 import os
+import pkgutil
 import sys
 import threading
 from collections import defaultdict
@@ -15,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from silisocs.runtime.class_loading import load_attr
 from silisocs.studio.scenario_repository import ScenarioRepository
 
 _MANIFEST_NAMES = ("silisocs-studio.yaml", "silisocs-studio.yml")
@@ -57,21 +62,28 @@ _SKIPPED_MODULE_PARTS = frozenset(
         "tests",
     }
 )
-_BASE_CATALOGS = {
-    "ActionPromptComponent": "component.action_prompt",
-    "Agent": "agent.classes",
-    "AgentBuilder": "agent.builders",
-    "BackendApp": "backend.classes",
-    "BaseGameMaster": "game_master.classes",
-    "ExplorationScene": "analysis.scenes",
-    "InitializeComponent": "component.initialize",
-    "NextActingComponent": "component.next_acting",
-    "ObservationComponent": "component.observe",
-    "Panel": "analysis.panels",
-    "ParticipationPolicy": "policy.participation",
-    "ResolveComponent": "component.resolve",
-    "SocialBackendApp": "backend.classes",
-    "UpdateComponent": "component.update",
+# The framework's extension roots and the catalog each one's subclasses fill.
+# Everything else is derived from the installed class tree (``_installed_classes``),
+# so a project subclassing a shipped intermediate class (``NativeAgent``,
+# ``PlatformBackedSocialApp``, ``AppObservationComponent``, ...) is discovered too.
+_ROOT_CATALOGS = {
+    "silisocs.agents.base_agent.Agent": "agent.classes",
+    "silisocs.analysis.exploration.ExplorationScene": "analysis.scenes",
+    "silisocs.analysis.panel.Panel": "analysis.panels",
+    "silisocs.environments.backends.base.BackendApp": "backend.classes",
+    "silisocs.environments.backends.base.SocialBackendApp": "backend.classes",
+    "silisocs.environments.gm.base_game_master.BaseGameMaster": "game_master.classes",
+    "silisocs.environments.gm.components.base.ActionPromptComponent": "component.action_prompt",
+    "silisocs.environments.gm.components.base.InitializeComponent": "component.initialize",
+    "silisocs.environments.gm.components.base.NextActingComponent": "component.next_acting",
+    "silisocs.environments.gm.components.base.ObservationComponent": "component.observe",
+    "silisocs.environments.gm.components.observe.ObservationComponent": "component.observe",
+    "silisocs.environments.gm.components.base.ResolveComponent": "component.resolve",
+    "silisocs.environments.gm.components.base.UpdateComponent": "component.update",
+    "silisocs.runtime.construction.agent_builders.base.AgentBuilder": "agent.builders",
+    "silisocs.simulation_engines.policies.participation.ParticipationPolicy": (
+        "policy.participation"
+    ),
 }
 
 
@@ -143,10 +155,98 @@ def discover_extensions(source: RepositorySource) -> dict[str, set[str]]:
     return _manifest_extensions(source)
 
 
+@dataclass(frozen=True)
+class _InstalledClasses:
+    """Every installed framework class under an extension root, by catalog."""
+
+    qualified: Mapping[str, str]
+    by_name: Mapping[str, frozenset[str]]
+    roots: frozenset[str]
+
+
+def _import_package_tree(package: str) -> None:
+    module = importlib.import_module(package)
+    for info in pkgutil.walk_packages(module.__path__, f"{package}.", onerror=lambda _: None):
+        if not info.name.endswith(".__main__"):
+            # An optional dependency a built-in needs may be absent here.
+            with contextlib.suppress(ImportError):
+                importlib.import_module(info.name)
+
+
+@functools.cache
+def _installed_classes() -> _InstalledClasses:
+    """Map each installed ``silisocs`` subclass of a root to the root's catalog.
+
+    Imports happen here, on first discovery (Studio's warm-up thread), never at
+    module import: each root, then the package tree that defines it, so every
+    shipped intermediate class is in ``__subclasses__()`` before the walk.
+    """
+    qualified: dict[str, str] = {}
+    for root_path, catalog in _ROOT_CATALOGS.items():
+        root = load_attr(root_path)
+        _import_package_tree(root.__module__.rpartition(".")[0])
+        pending = [root]
+        while pending:
+            cls = pending.pop()
+            name = f"{cls.__module__}.{cls.__qualname__}"
+            if name in qualified or not cls.__module__.startswith("silisocs."):
+                continue
+            qualified[name] = catalog
+            pending.extend(cls.__subclasses__())
+    by_name: dict[str, set[str]] = defaultdict(set)
+    for name, catalog in qualified.items():
+        by_name[name.rpartition(".")[2]].add(catalog)
+    return _InstalledClasses(
+        qualified=qualified,
+        by_name={name: frozenset(catalogs) for name, catalogs in by_name.items()},
+        roots=frozenset(_ROOT_CATALOGS),
+    )
+
+
 def _base_name(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
         return node.id
     return node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def _dotted_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Attribute):
+        owner = _dotted_name(node.value)
+        return f"{owner}.{node.attr}" if owner else ""
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _imported_names(tree: ast.Module, module_name: str) -> dict[str, str]:
+    """Map each top-level imported local name to the dotted path it names."""
+    names: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            package = module_name.split(".")[: -node.level] if node.level else []
+            origin = ".".join([*package, *([node.module] if node.module else [])])
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{origin}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.partition(".")[0]
+                names[alias.asname or head] = alias.name if alias.asname else head
+    return names
+
+
+def _installed_base_catalog(base: ast.expr, imports: Mapping[str, str]) -> str | None:
+    """Catalog of a base that names an installed framework class, if any."""
+    installed = _installed_classes()
+    dotted = _dotted_name(base)
+    head, _, rest = dotted.partition(".")
+    qualified = ".".join(filter(None, (imports.get(head, head), rest)))
+    if catalog := installed.qualified.get(qualified):
+        return catalog
+    # A package re-export (``from silisocs.agents import NativeAgent``) or a
+    # star import: match the class name, but only when it is unambiguous and
+    # the base was not imported from some other package.
+    if head in imports and not qualified.startswith("silisocs."):
+        return None
+    catalogs = installed.by_name.get(qualified.rpartition(".")[2], frozenset())
+    return next(iter(catalogs)) if len(catalogs) == 1 else None
 
 
 def _method_parameters(node: ast.ClassDef, name: str) -> set[str]:
@@ -180,9 +280,11 @@ def _is_abstract(node: ast.ClassDef) -> bool:
     )
 
 
-def _class_catalog_from_shape(node: ast.ClassDef) -> str | None:  # noqa: PLR0911
+def _class_catalog_from_shape(  # noqa: PLR0911
+    node: ast.ClassDef, imports: Mapping[str, str]
+) -> str | None:
     for base in node.bases:
-        if catalog := _BASE_CATALOGS.get(_base_name(base)):
+        if catalog := _installed_base_catalog(base, imports):
             return catalog
     if _method_parameters(node, "should_run_probe_phase"):
         return "policy.probe"
@@ -205,18 +307,27 @@ def _class_catalogs(module_name: str, source: str) -> dict[str, set[str]]:
     except SyntaxError:
         return {}
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    # A same-module class shadows an import; one the tree does not know is
+    # followed by the fixed point below.
+    imports = _imported_names(tree, module_name) | {
+        name: f"{module_name}.{name}" for name in classes
+    }
+    roots = _installed_classes().roots
+    candidates = {
+        name: node
+        for name, node in classes.items()
+        if f"{module_name}.{name}" not in roots and not _is_abstract(node)
+    }
     catalogs = {
         name: catalog
-        for name, node in classes.items()
-        if name not in _BASE_CATALOGS
-        and not _is_abstract(node)
-        and (catalog := _class_catalog_from_shape(node))
+        for name, node in candidates.items()
+        if (catalog := _class_catalog_from_shape(node, imports))
     }
     changed = True
     while changed:
         changed = False
-        for name, node in classes.items():
-            if name in catalogs or name in _BASE_CATALOGS or _is_abstract(node):
+        for name, node in candidates.items():
+            if name in catalogs:
                 continue
             inherited = next(
                 (
@@ -235,7 +346,7 @@ def _class_catalogs(module_name: str, source: str) -> dict[str, set[str]]:
     return dict(found)
 
 
-def _project_module_files(  # noqa: C901
+def _project_module_files(
     source: RepositorySource,
 ) -> Iterable[tuple[str, Path]]:
     roots = [source.path / "src", source.path]
@@ -258,22 +369,7 @@ def _project_module_files(  # noqa: C901
                     text = path.read_text(encoding="utf-8")
                 except (OSError, UnicodeError):
                     continue
-                if source.primary and "silisocs" in path.parts and not _class_catalogs("", text):
-                    continue
-                # Avoid parsing data-only and command modules further.
-                if "class " not in text or not any(
-                    marker in text
-                    for marker in (
-                        "Agent",
-                        "Backend",
-                        "Component",
-                        "GameMaster",
-                        "Panel",
-                        "Policy",
-                        "Scene",
-                        "Strategy",
-                    )
-                ):
+                if "class " not in text:  # nothing to classify: skip the parse
                     continue
                 relative = path.relative_to(root).with_suffix("")
                 parts = list(relative.parts)

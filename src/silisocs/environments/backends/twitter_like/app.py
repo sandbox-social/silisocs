@@ -23,12 +23,14 @@ from silisocs.environments.backends.base import (
     record_unexpected_action_error,
 )
 from silisocs.environments.backends.event_semantics import social_event_semantics
-from silisocs.environments.backends.social.identity import username_for, username_mapping
+from silisocs.environments.backends.social.accounts import PlatformAccountsMixin
+from silisocs.environments.backends.social.identity import username_for
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
 )
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +47,7 @@ def _coerce_post_id(target_id: Any) -> int | None:
 
 
 @dataclasses.dataclass
-class TwitterLikeApp(PlatformBackedSocialApp):
+class TwitterLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     """Twitter-like social media app.
 
     A microblogging platform where users post tweets, reply, like, repost,
@@ -120,19 +122,7 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         following = dict(following_graph or {})
         agent_bios = dict(agent_bios or {})
 
-        # Create users in ONE bulk transaction (N serialized create round-trips
-        # otherwise dominate init), then log the per-user init events.
-        self._user_mapping.update(username_mapping(agent_names))
-        self._platform.create_users(
-            [
-                (self._user_mapping[display_name], str(agent_bios.get(display_name, "")))
-                for display_name in agent_names
-            ]
-        )
-        for display_name in agent_names:
-            self._log_action_event(
-                display_name, "init_create_user", {"username": self._user_mapping[display_name]}
-            )
+        self._create_accounts(agent_names, agent_bios)
 
         # Apply the follow graph in ONE bulk transaction; log only applied edges
         # (mirrors the per-edge path, which logged only successful follows).
@@ -194,7 +184,7 @@ class TwitterLikeApp(PlatformBackedSocialApp):
             include_like_trace_in_context=include_like_trace_in_context,
         )
         self._log_action_event(
-            source_user="system",
+            source_user=SYSTEM_ACTOR,
             label="recsys_init",
             data={
                 "recsys_type": str(recsys_type),

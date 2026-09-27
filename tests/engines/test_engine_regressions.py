@@ -288,6 +288,43 @@ def test_intervention_naming_an_unknown_agent_fails_before_the_run() -> None:
     schedule.validate_targets(agent_names=["alice", "bobb"], max_steps=5)
 
 
+class _LoopIgnoringInterventions:
+    """A custom LoopStrategy that never calls the intervention helpers."""
+
+    name = "custom_loop"
+
+    def run(self, **kwargs: Any) -> None:
+        del kwargs
+
+
+def test_a_loop_that_never_drives_the_schedule_fails_the_run() -> None:
+    engine = RuntimeEngine(
+        loop_strategy=_LoopIgnoringInterventions(),  # type: ignore[arg-type]
+        interventions=_schedule([{"kind": "broadcast_observation", "text": "hi"}]),
+    )
+    with pytest.raises(RuntimeError, match="custom_loop"):
+        engine.run_loop(
+            game_masters=[],
+            agents=[],
+            max_steps=3,
+            start_step=0,
+            verbose=False,
+            checkpoint_callback=None,
+        )
+
+
+def test_a_loop_without_a_schedule_is_not_checked() -> None:
+    engine = RuntimeEngine(loop_strategy=_LoopIgnoringInterventions())  # type: ignore[arg-type]
+    engine.run_loop(
+        game_masters=[],
+        agents=[],
+        max_steps=3,
+        start_step=0,
+        verbose=False,
+        checkpoint_callback=None,
+    )
+
+
 def test_intervention_past_the_horizon_warns(caplog: pytest.LogCaptureFixture) -> None:
     schedule = _schedule([{"kind": "broadcast_observation", "text": "hi"}], at_step=9)
     with caplog.at_level(logging.WARNING):

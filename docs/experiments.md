@@ -451,6 +451,10 @@ execution:
 | `builtin.probe_freetext_detailed` | yes | `probe_events.jsonl` |
 | `builtin.study_eval` | yes, if your `eval.py` emits `aggregated` | whatever your script reads |
 
+The action presets count agent actions only: rows the runtime logs under the
+`system` actor (seed posts, setup, scheduled updates) appear in `total_events` but
+not in per-label, per-agent, or active-agent counts.
+
 ### Which presets produce comparable metrics
 
 Only the flat numeric `aggregated` block of an evaluator's JSON reaches the

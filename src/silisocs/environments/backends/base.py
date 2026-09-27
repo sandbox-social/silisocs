@@ -24,7 +24,11 @@ import termcolor
 from silisocs.environments.backends.event_semantics import EventSemantics
 from silisocs.exceptions import ActionError, BackendError
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
-from silisocs.runtime.types import RUNTIME_AGENT_PARAM, RUNTIME_OWNED_ACTION_PARAMS
+from silisocs.runtime.types import (
+    RUNTIME_AGENT_PARAM,
+    RUNTIME_OWNED_ACTION_PARAMS,
+    SYSTEM_ACTOR,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _ACTION_LOG_SCOPES: ContextVar[tuple[list[bool], ...]] = ContextVar(
@@ -1144,7 +1148,7 @@ class BackendApp(metaclass=abc.ABCMeta):
                 data.update(dict(extra or {}))
                 if "message" not in data:
                     data["message"] = message
-                source_user = str(processed.get(RUNTIME_AGENT_PARAM) or "system")
+                source_user = str(processed.get(RUNTIME_AGENT_PARAM) or SYSTEM_ACTOR)
                 self._log_action_event(source_user, descriptor.log_as, data)
             return committed, message
 
@@ -1501,7 +1505,7 @@ class PlatformBackedSocialApp(SocialBackendApp):
                 # A scoped update matching no platform users refreshes nothing;
                 # deliberately NOT a fall-through to a full-population recompute.
                 self._log_action_event(
-                    source_user="system",
+                    source_user=SYSTEM_ACTOR,
                     label="recsys_update",
                     data={
                         "active_user_ids_count": 0,
@@ -1520,7 +1524,7 @@ class PlatformBackedSocialApp(SocialBackendApp):
             )
         )
         self._log_action_event(
-            source_user="system",
+            source_user=SYSTEM_ACTOR,
             label="recsys_update",
             data={
                 "active_user_ids_count": len(active_user_ids or []),

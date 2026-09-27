@@ -119,7 +119,7 @@ class AgentTimelinePanel(Panel):
 
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Figure:
         assert isinstance(artifact, RunArtifact)
-        rows = event_frame(artifact)
+        rows = event_frame(artifact).agent_events()
         agent = params.get("agent")
         if not agent:
             tally = Counter(event.actor for event in rows)

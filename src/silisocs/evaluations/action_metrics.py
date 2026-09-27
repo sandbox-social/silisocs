@@ -2,7 +2,10 @@
 
 Overall, per-episode, per-agent, per-agent-per-episode, and label-transition
 counts over a run's committed action events, plus the flat ``aggregated`` block
-study summaries compare across conditions.
+study summaries compare across conditions. Every count is of AGENT actions
+(:func:`~silisocs.evaluations.normalize.is_agent_event`): rows the runtime logs
+as the system actor (seed posts, scheduled updates) appear only in ``total_events``,
+matching the ``activity`` summary's ``action_counts``.
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from typing import Any
 
-from silisocs.evaluations.normalize import metric_slugs, safe_int
+from silisocs.evaluations.normalize import is_agent_event, metric_slugs, safe_int
 
 
 def build_action_metrics(
@@ -23,7 +26,11 @@ def build_action_metrics(
     (:attr:`RunArtifact.action_labels`): every label in it gets an ``aggregated``
     count, 0 when unused, so replicates stay comparable label by label.
     """
-    action_rows = [row for row in events if str(row.get("event_type", "")).lower() == "action"]
+    action_rows = [
+        row
+        for row in events
+        if str(row.get("event_type", "")).lower() == "action" and is_agent_event(row)
+    ]
     label_counts = Counter(str(row.get("label", "")) for row in action_rows)
 
     per_episode_counts: dict[int, Counter[str]] = defaultdict(Counter)
@@ -36,7 +43,7 @@ def build_action_metrics(
 
     for row in action_rows:
         episode = safe_int(row.get("episode"))
-        agent = str(row.get("source_user", "")).strip() or "unknown"
+        agent = str(row["source_user"]).strip()
         label = str(row.get("label", "")).strip() or "unknown"
         per_episode_counts[episode][label] += 1
         per_episode_agents[episode].add(agent)

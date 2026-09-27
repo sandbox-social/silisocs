@@ -128,9 +128,16 @@ class InterventionHandler(ABC):
 
     kind: ClassVar[str]
     persistent: ClassVar[bool]
+    # Action keys this kind reads besides ``kind`` (and ``class_path``/``params`` for
+    # ``kind: custom``, and the ``agent_keys``/``account_keys`` below). Any other key fails the parse,
+    # so a misspelled key is never silently ignored.
+    allowed_keys: ClassVar[frozenset[str]] = frozenset()
     # Action keys naming agents (a name or a list of names); checked against the
     # live roster before the run's first step, so a misspelled name fails loudly.
     agent_keys: ClassVar[tuple[str, ...]] = ()
+    # Action keys naming an account that need not be an agent: a name no agent has
+    # is legal, so it is warned about (a likely typo) instead of refused.
+    account_keys: ClassVar[tuple[str, ...]] = ()
 
     def validate(
         self,
@@ -240,6 +247,7 @@ def _ensure_ban_wrapper(engine: Any) -> BanFilterParticipation:
 class _SetParticipation(InterventionHandler):
     kind = "set_participation"
     persistent = True
+    allowed_keys = frozenset({"slot"})
 
     def validate(
         self,
@@ -311,6 +319,7 @@ class _SetComponentParams(InterventionHandler):
 
     kind = "set_component_params"
     persistent = True
+    allowed_keys = frozenset({"params", "gm"})
 
     def validate(
         self,
@@ -341,6 +350,7 @@ class _SetRecsys(InterventionHandler):
 
     kind = "set_recsys"
     persistent = True
+    allowed_keys = frozenset({"recsys_type", "gm"})
 
     def validate(
         self,
@@ -376,6 +386,7 @@ class _SetTurnPolicy(InterventionHandler):
 
     kind = "set_turn_policy"
     persistent = True
+    allowed_keys = frozenset({"slot", "flow", "gm"})
 
     def validate(
         self,
@@ -427,6 +438,7 @@ class _SetRouter(InterventionHandler):
 
     kind = "set_router"
     persistent = True
+    allowed_keys = frozenset({"slot", "flow"})
 
     def validate(
         self,
@@ -478,6 +490,7 @@ class _SwapComponent(InterventionHandler):
 
     kind = "swap_component"
     persistent = True
+    allowed_keys = frozenset({"role", "slot", "gm"})
 
     def validate(
         self,
@@ -525,6 +538,7 @@ class _InjectAction(InterventionHandler):
 
     kind = "inject_action"
     persistent = False
+    allowed_keys = frozenset({"action", "args", "gm"})
     agent_keys = ("agent",)
 
     def validate(
@@ -557,11 +571,15 @@ class _InjectPost(InterventionHandler):
     The text-to-action mapping is the same declarative per-backend table the
     seed-post initializer uses; ``action_mapping`` extends it for custom
     backends (same schema as the initializer's ``action_mappings`` param).
+    ``author`` may be any account, not only a simulated agent: a name no agent
+    has posts from a backend-only account (``ensure_account``), created on its
+    first post.
     """
 
     kind = "inject_post"
     persistent = False
-    agent_keys = ("author",)
+    allowed_keys = frozenset({"text", "action_mapping", "subreddit", "gm"})
+    account_keys = ("author",)
 
     def validate(
         self,
@@ -595,16 +613,35 @@ class _InjectPost(InterventionHandler):
             post_text=str(action["text"]),
             context=getattr(ctx.engine, "_initialization_context", None),
             mapping_overrides=action.get("action_mapping"),
-            default_subreddit=str(action.get("subreddit") or "general"),
+            default_subreddit=str(action.get("subreddit") or "").strip() or None,
+            backend=getattr(gm, "backend", None),
         )
         if output.output_type == OutputType.SKIP:
             return
+        if author not in {agent.name for agent in ctx.agents}:
+            _ensure_account(gm, author)
         ctx.resolve_action(gm, author, output)
+
+
+def _ensure_account(gm: Any, author: str) -> None:
+    """Give a non-agent ``inject_post`` author an account on the GM's backend."""
+    ensure_account = getattr(gm.backend, "ensure_account", None)
+    if not callable(ensure_account):
+        raise ValueError(
+            f"inject_post: {author!r} is not a simulated agent and backend "
+            f"{type(gm.backend).__name__} has no accounts to post from (ensure_account)."
+        )
+    try:
+        ensure_account(author)
+    except ValueError as exc:
+        raise ValueError(f"inject_post: cannot post as {author!r}: {exc}") from exc
+    logger.info("inject_post: %r is not a simulated agent; posting from its own account.", author)
 
 
 class _BroadcastObservation(InterventionHandler):
     kind = "broadcast_observation"
     persistent = False
+    allowed_keys = frozenset({"text"})
     agent_keys = ("agents",)
 
     def validate(
@@ -697,6 +734,30 @@ def _to_plain(node: Any) -> Any:
     return node
 
 
+_ENTRY_KEYS = frozenset({"at_step", "actions"})
+
+
+def _reject_unknown_keys(
+    config: Mapping[str, Any], allowed: Collection[str], *, what: str, where: str
+) -> None:
+    unknown = sorted(set(config) - set(allowed))
+    if unknown:
+        raise ValueError(
+            f"{where}: unknown key(s) {unknown} for {what}; allowed: {sorted(allowed)}."
+        )
+
+
+def _parse_action(raw: Any, *, where: str) -> _Action:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where}: each action must be a mapping with a 'kind'.")
+    handler = _resolve_handler(raw, where=where)
+    kind = str(raw.get("kind") or "").strip()
+    common = {"kind", "class_path", "params"} if kind == "custom" else {"kind"}
+    allowed = common | handler.allowed_keys | {*handler.agent_keys, *handler.account_keys}
+    _reject_unknown_keys(raw, allowed, what=f"intervention kind {kind!r}", where=where)
+    return _Action(handler=handler, config=dict(raw))
+
+
 def _parse_interventions(raw: Any) -> list[_Intervention]:
     """Structurally validate + resolve handlers (raises on malformed config)."""
     raw = _to_plain(raw)
@@ -709,6 +770,9 @@ def _parse_interventions(raw: Any) -> list[_Intervention]:
         entry = _to_plain(raw_entry)
         if not isinstance(entry, Mapping):
             raise ValueError("each intervention must be a mapping with 'at_step' and 'actions'.")
+        _reject_unknown_keys(
+            entry, _ENTRY_KEYS, what="an intervention", where=f"interventions[{entry_index}]"
+        )
         try:
             at_step = int(entry["at_step"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -718,16 +782,21 @@ def _parse_interventions(raw: Any) -> list[_Intervention]:
         actions_raw = _to_plain(entry.get("actions"))
         if not isinstance(actions_raw, (list, tuple)) or not actions_raw:
             raise ValueError(f"intervention at step {at_step} needs a non-empty 'actions' list.")
-        actions = []
-        for action_index, raw_action in enumerate(actions_raw):
-            plain = _to_plain(raw_action)
-            where = f"interventions[{entry_index}].actions[{action_index}]"
-            actions.append(
-                _Action(handler=_resolve_handler(plain, where=where), config=dict(plain))
+        actions = [
+            _parse_action(
+                _to_plain(raw_action), where=f"interventions[{entry_index}].actions[{index}]"
             )
+            for index, raw_action in enumerate(actions_raw)
+        ]
         parsed.append(_Intervention(at_step=at_step, actions=actions))
     parsed.sort(key=lambda i: i.at_step)  # stable: same-step entries keep declaration order
     return parsed
+
+
+def _names_outside(value: Any, roster: Collection[str]) -> list[str]:
+    """Return the names in ``value`` (a name or a list of names) that ``roster`` lacks."""
+    names = [value] if isinstance(value, str) else list(value or [])
+    return sorted({str(name).strip() for name in names} - set(roster))
 
 
 class InterventionSchedule:
@@ -739,9 +808,49 @@ class InterventionSchedule:
         self._interventions = interventions
         self._sim_roles = dict(sim_roles or {})
         self._log: list[dict[str, Any]] = []
+        self._driven = False
 
     def __bool__(self) -> bool:
         return bool(self._interventions)
+
+    @property
+    def driven(self) -> bool:
+        """Whether a loop strategy has driven this schedule (``prepare``/``apply_due``)."""
+        return self._driven
+
+    def require_driven(self, *, loop_name: str = "") -> None:
+        """Raise if this non-empty schedule was never driven; call at run end.
+
+        A custom ``LoopStrategy`` that forgets the intervention helpers would
+        otherwise run to completion with the whole schedule silently skipped.
+        """
+        if self._interventions and not self._driven:
+            raise RuntimeError(
+                f"{len(self._interventions)} configured intervention(s) never ran: the loop "
+                f"strategy {loop_name or '(unnamed)'!r} did not drive the schedule. Call "
+                "prepare_interventions() before the loop and apply_due_interventions() at "
+                "each step boundary (silisocs.simulation_engines.policies.loops)."
+            )
+
+    def prepare(
+        self,
+        *,
+        engine: Any,
+        game_masters: Sequence[Any],
+        agents: Sequence[Any],
+        start_step: int,
+        max_steps: int,
+    ) -> None:
+        """Check targets against the live run and replay persistent state on resume.
+
+        Call once before the first step; see :meth:`validate_targets` and
+        :meth:`replay_persistent`.
+        """
+        self._driven = True
+        self.validate_targets(agent_names=[agent.name for agent in agents], max_steps=max_steps)
+        self.replay_persistent(
+            start_step=start_step, engine=engine, game_masters=game_masters, agents=agents
+        )
 
     @classmethod
     def parse(cls, cfg: Any, *, sim_roles: Mapping[str, str] | None = None) -> InterventionSchedule:
@@ -754,8 +863,9 @@ class InterventionSchedule:
         """Check the schedule against the live run before its first step.
 
         An agent name no agent has raises (a misspelled ban would otherwise do
-        nothing); an ``at_step`` past the run's horizon is warned about, since it
-        legitimately never fires in a shorter (e.g. branched) run.
+        nothing); an account name no agent has is warned about, as is an
+        ``at_step`` past the run's horizon, since it legitimately never fires in a
+        shorter (e.g. branched) run.
         """
         roster = {str(name) for name in agent_names}
         for intervention in self._interventions:
@@ -766,21 +876,27 @@ class InterventionSchedule:
                     max_steps - 1,
                 )
             for action in intervention.actions:
+                where = f"intervention {action.handler.kind!r} at step {intervention.at_step}"
                 for key in action.handler.agent_keys:
-                    value = action.config.get(key)
-                    names = [value] if isinstance(value, str) else list(value or [])
-                    unknown = sorted({str(name).strip() for name in names} - roster)
+                    unknown = _names_outside(action.config.get(key), roster)
                     if unknown:
-                        raise ValueError(
-                            f"intervention {action.handler.kind!r} at step "
-                            f"{intervention.at_step} names unknown agent(s) {unknown} in "
-                            f"'{key}'."
+                        raise ValueError(f"{where} names unknown agent(s) {unknown} in '{key}'.")
+                for key in action.handler.account_keys:
+                    unknown = _names_outside(action.config.get(key), roster)
+                    if unknown:
+                        logger.warning(
+                            "%s: %s in '%s' is not a simulated agent and will act from a "
+                            "backend-only account; check the spelling.",
+                            where,
+                            unknown,
+                            key,
                         )
 
     def apply_due(
         self, *, step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
     ) -> None:
         """Fire every action whose ``at_step == step`` (persistent and one-shot)."""
+        self._driven = True
         self._dispatch(
             engine=engine,
             game_masters=game_masters,

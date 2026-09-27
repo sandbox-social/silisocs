@@ -408,6 +408,13 @@ platform engine, subclass `PlatformBackedSocialApp` — assign the engine to
 `get_timeline_mode` and `update_recommendations`, including their
 `timeline_retrieval` / `recsys_update` action-log rows.
 
+An `inject_post` intervention may post as a name no agent has (a news outlet). It
+asks the backend for that account through an optional
+`ensure_account(display_name, bio="")` method, which creates the account or
+raises `ValueError`. A backend without the method refuses such posts. The SQLite
+backends get it from `social/accounts.py::PlatformAccountsMixin`, and Mastodon
+accepts only names in its `user_mapping`.
+
 #### Minimal viable custom backend
 
 The checklist below is the whole contract. Only the first two items are enforced

@@ -21,7 +21,7 @@ class HealthSummaryPanel(Panel):
 
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Grid:
         assert isinstance(artifact, RunArtifact)
-        actions = len(event_frame(artifact))
+        actions = len(event_frame(artifact).agent_events())
         failures = sum(artifact.health.values())
         usage = artifact.llm_usage or {}
         totals = usage.get("totals", {}) if isinstance(usage, dict) else {}
@@ -46,7 +46,7 @@ class ActionTrendsPanel(Panel):
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Figure:
         assert isinstance(artifact, RunArtifact)
         counts: dict[str, Counter[int]] = defaultdict(Counter)
-        for event in event_frame(artifact):
+        for event in event_frame(artifact).agent_events():
             counts[event.label][event.episode] += 1
         cumulative = bool(params.get("cumulative", False))
         series: dict[str, dict[int, int]] = {}
@@ -111,7 +111,7 @@ class AgentInspectorPanel(Panel):
     def build(self, artifact: RunArtifact | StudyArtifact, params: dict[str, Any]) -> Table:
         assert isinstance(artifact, RunArtifact)
         counts: dict[str, Counter[str]] = defaultdict(Counter)
-        for event in event_frame(artifact):
+        for event in event_frame(artifact).agent_events():
             counts[event.actor][event.label] += 1
         rows = []
         for agent, labels in sorted(

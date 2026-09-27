@@ -24,11 +24,13 @@ from silisocs.environments.backends.base import (
 )
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
-from silisocs.environments.backends.social.identity import username_for, username_mapping
+from silisocs.environments.backends.social.accounts import PlatformAccountsMixin
+from silisocs.environments.backends.social.identity import username_for
 from silisocs.environments.backends.sqlite_state import (
     restore_sqlite_database,
     snapshot_sqlite_database,
 )
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,7 +83,7 @@ def _subreddit_name(sub_cfg: Any) -> str:
 
 
 @dataclasses.dataclass
-class RedditLikeApp(PlatformBackedSocialApp):
+class RedditLikeApp(PlatformAccountsMixin, PlatformBackedSocialApp):
     """Reddit-like social media app.
 
     A forum-style platform where users create posts in subreddits, comment
@@ -189,7 +191,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
             sub_desc = sub_cfg.get("description", "") if isinstance(sub_cfg, dict) else ""
             self._platform.create_subreddit(sub_name, sub_desc)
             self._log_action_event(
-                "system",
+                SYSTEM_ACTOR,
                 "init_create_subreddit",
                 {
                     "subreddit": sub_name,
@@ -197,19 +199,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
                 },
             )
 
-        # Create users in ONE bulk transaction (N serialized create round-trips
-        # otherwise dominate init), then log the per-user init events.
-        self._user_mapping.update(username_mapping(agent_names))
-        self._platform.create_users(
-            [
-                (self._user_mapping[display_name], str(agent_bios.get(display_name, "")))
-                for display_name in agent_names
-            ]
-        )
-        for display_name in agent_names:
-            self._log_action_event(
-                display_name, "init_create_user", {"username": self._user_mapping[display_name]}
-            )
+        self._create_accounts(agent_names, agent_bios)
 
         # Subscribe agents to subreddits based on role.
         sub_count = 0
@@ -288,7 +278,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
         )
         self._platform.init_recsys(recsys_type=recsys_type)
         self._log_action_event(
-            source_user="system",
+            source_user=SYSTEM_ACTOR,
             label="recsys_init",
             data={"recsys_type": str(recsys_type)},
         )
@@ -396,6 +386,11 @@ class RedditLikeApp(PlatformBackedSocialApp):
         if username in set(self._user_mapping.values()):
             return username
         raise ValueError(f"No username found for display name: {display_name}")
+
+    @property
+    def default_subreddit(self) -> str:
+        """Subreddit a post targets when none is named (graph_config.default_subreddit)."""
+        return self._default_subreddit
 
     def shutdown(self) -> None:
         """Clean shutdown of the platform engine."""

@@ -567,6 +567,11 @@ class SocialNetworkApp(SocialBackendApp):
                 )
         raise ValueError(f"No username found for display name: {display_name}")
 
+    def ensure_account(self, display_name: str, bio: str = "") -> None:
+        """Accept only names with a server account (``user_mapping``); none are created."""
+        del bio
+        self._get_username(display_name)
+
     def public_get_username(self, display_name: str) -> str:
         """Public interface to get the username."""
         return self._get_username(display_name)

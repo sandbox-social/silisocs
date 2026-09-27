@@ -689,7 +689,7 @@ def test_inject_post_resolves_action_on_gm() -> None:
             }
         )
     )
-    sched.apply_due(step=7, engine=_Engine(), game_masters=[gm], agents=[])
+    sched.apply_due(step=7, engine=_Engine(), game_masters=[gm], agents=[_Agent("NewsBot")])
     assert len(gm.resolved) == 1
     author, action, episode = gm.resolved[0]
     assert author == "NewsBot"
@@ -805,7 +805,7 @@ def test_inject_post_action_mapping_unlocks_custom_backend() -> None:
             }
         )
     )
-    sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[])
+    sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[_Agent("NewsBot")])
     call = gm.resolved[0][1].tool_calls[0]
     assert call.name == "make_post"
     assert call.arguments == {"body": "breaking"}
@@ -977,4 +977,114 @@ def test_custom_handler_must_subclass() -> None:
                     ]
                 }
             )
+        )
+
+
+# --------------------------------------------------------------- strict action keys
+
+
+def _one_action(action: dict[str, Any], **entry: Any) -> Any:
+    return OmegaConf.create({"interventions": [{"at_step": 1, "actions": [action], **entry}]})
+
+
+def test_parse_rejects_unknown_action_key_listing_allowed() -> None:
+    with pytest.raises(ValueError, match=r"unknown key\(s\) \['recsys'\]") as exc:
+        InterventionSchedule.parse(_one_action({"kind": "set_recsys", "recsys": "twhin"}))
+    assert "'recsys_type'" in str(exc.value)
+    assert "actions[0]" in str(exc.value)
+
+
+def test_parse_rejects_unknown_entry_key() -> None:
+    with pytest.raises(ValueError, match=r"unknown key\(s\) \['note'\]"):
+        InterventionSchedule.parse(
+            _one_action({"kind": "ban_agents", "agents": ["A"]}, note="midpoint")
+        )
+
+
+def test_every_documented_key_of_a_builtin_is_accepted() -> None:
+    action = {
+        "kind": "inject_post",
+        "author": "A",
+        "text": "hi",
+        "gm": "social",
+        "subreddit": "news",
+        "action_mapping": {},
+    }
+    assert InterventionSchedule.parse(_one_action(action))
+
+
+class _KeyedHandler(InterventionHandler):
+    kind = "custom"
+    persistent = False
+    allowed_keys = frozenset({"message"})
+    agent_keys = ("target",)
+
+    def apply(self, action: Any, ctx: InterventionContext) -> None:
+        del action, ctx
+
+
+def test_custom_handler_declares_its_action_keys() -> None:
+    path = f"{__name__}._KeyedHandler"
+    ok = {"kind": "custom", "class_path": path, "params": {}, "message": "m", "target": "A"}
+    assert InterventionSchedule.parse(_one_action(ok))
+    with pytest.raises(ValueError, match=r"unknown key\(s\) \['mesage'\]"):
+        InterventionSchedule.parse(_one_action({"kind": "custom", "class_path": path, "mesage": 1}))
+
+
+def test_custom_handler_without_declared_keys_takes_no_extra_keys() -> None:
+    action = {"kind": "custom", "class_path": f"{__name__}._RecordingHandler", "extra": 1}
+    with pytest.raises(ValueError, match=r"unknown key\(s\) \['extra'\]"):
+        InterventionSchedule.parse(_one_action(action))
+
+
+# --------------------------------------------------------------- driving the schedule
+
+
+def _ban_schedule() -> InterventionSchedule:
+    return InterventionSchedule.parse(_one_action({"kind": "ban_agents", "agents": ["A"]}))
+
+
+def test_an_undriven_schedule_fails_at_run_end() -> None:
+    schedule = _ban_schedule()
+    with pytest.raises(RuntimeError, match="never ran.*'my_loop'"):
+        schedule.require_driven(loop_name="my_loop")
+    InterventionSchedule.parse(OmegaConf.create({})).require_driven()  # empty: fine
+
+
+def test_loop_helpers_drive_the_schedule() -> None:
+    from silisocs.simulation_engines.policies.loops import (
+        apply_due_interventions,
+        prepare_interventions,
+    )
+
+    engine = _Engine(participation=AllParticipation())
+    engine.interventions = _ban_schedule()  # type: ignore[attr-defined]
+    agents = [_Agent("A"), _Agent("B")]
+    prepare_interventions(engine, agents=agents, game_masters=[], start_step=0, max_steps=3)
+    assert engine.interventions.driven  # type: ignore[attr-defined]
+    engine.interventions.require_driven()  # type: ignore[attr-defined]
+    apply_due_interventions(engine, step=1, agents=agents, game_masters=[])
+    assert isinstance(engine.participation, BanFilterParticipation)
+    assert engine.participation.banned == {"A"}
+
+
+def test_loop_helpers_are_noops_without_a_schedule() -> None:
+    from silisocs.simulation_engines.policies.loops import (
+        apply_due_interventions,
+        prepare_interventions,
+    )
+
+    engine = _Engine()
+    prepare_interventions(engine, agents=[], game_masters=[], start_step=0, max_steps=1)
+    apply_due_interventions(engine, step=0, agents=[], game_masters=[])
+
+
+def test_prepare_still_checks_targets() -> None:
+    from silisocs.simulation_engines.policies.loops import prepare_interventions
+
+    engine = _Engine()
+    engine.interventions = _ban_schedule()  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="unknown agent"):
+        prepare_interventions(
+            engine, agents=[_Agent("B")], game_masters=[], start_step=0, max_steps=3
         )

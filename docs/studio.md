@@ -104,7 +104,13 @@ redirects job databases and logs.
 The project may contain `scenarios/` plus importable packages at its root or
 under `src/`. Studio statically classifies class bases and structural method
 signatures against the runtime contracts, without executing project modules
-during discovery. The existing class-path seam imports only an implementation
+during discovery. A base is matched against the installed framework class
+tree, so a subclass of any shipped class (`NativeAgent`,
+`PlatformBackedSocialApp`, `SimultaneousRoundGame`, `AppObservationComponent`,
+...) is classified under its extension root, not only a direct subclass of the
+root; inheritance between project classes is followed within one module. A
+run's scenario-shipped views, baseline config, and reproduce command are found
+in whichever connected repository ships that scenario. The existing class-path seam imports only an implementation
 the user selects. Agent, builder, backend, game-master, component, and policy
 class paths then appear in free-entry composer controls. No Studio list
 duplicates runtime built-ins; built-in names come from the factories that

@@ -13,10 +13,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from silisocs.agents.harness.bridge import EVENT_TURN_COMPLETED
 from silisocs.environments.backends.base import ActionResult
-from silisocs.environments.gm.components.base import (
-    ComponentState,
-    ResolveComponent,
-)
+from silisocs.environments.gm.components.base import ResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
     HARNESS_TURN_KEY,
@@ -400,14 +397,6 @@ class _BaseResolveComponent(ResolveComponent):
     def resolve(self, *, active_agent: str, action: ActionOutput | str) -> str:
         """Resolve raw action text into backend operation result."""
         raise NotImplementedError
-
-    def get_state(self) -> ComponentState:
-        """Return serializable component state."""
-        return {}
-
-    def set_state(self, state: ComponentState) -> None:
-        """Restore component state."""
-        del state
 
 
 @dataclass(eq=False)

@@ -202,24 +202,27 @@ def build_seed_post_action(
     post_text: str,
     context: InitializationContext | None = None,
     mapping_overrides: Mapping[str, Any] | None = None,
-    default_subreddit: str = "general",
+    default_subreddit: str | None = None,
+    backend: Any = None,
 ) -> ActionOutput:
     """Map seed text to a typed backend action payload.
 
     ``context`` is accepted for API symmetry with the seed-post initializer but
     is not consulted by the default mappings, so mid-run callers (the
-    ``inject_post`` intervention) may omit it.
+    ``inject_post`` intervention) may omit it. An unset ``default_subreddit``
+    means the target ``backend``'s own default (its ``default_subreddit``).
     """
     text = str(post_text or "").strip()
     if not text:
         return ActionOutput.skip()
     mapping = _seed_mapping(backend_type, context, mapping_overrides)
+    subreddit = default_subreddit or getattr(backend, "default_subreddit", None) or "general"
     payload = {
         str(key): str(value).format(
             agent_name=agent_name,
             post_text=text,
             title=text[:100],
-            default_subreddit=str(default_subreddit or "general"),
+            default_subreddit=str(subreddit),
         )
         for key, value in dict(mapping.get("arguments", {}) or {}).items()
     }

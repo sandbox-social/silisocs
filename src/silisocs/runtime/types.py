@@ -36,6 +36,11 @@ HARNESS_TURN_KEY = "harness_turn"
 RUNTIME_AGENT_PARAM = "agent_name"
 RUNTIME_OWNED_ACTION_PARAMS = frozenset({RUNTIME_AGENT_PARAM})
 
+# The ``source_user`` the runtime stamps on an event no agent performed (a seed post,
+# a scheduled backend update, an injected action without an actor). Analysis tells
+# agent activity apart from it; see ``silisocs.evaluations.normalize.is_agent_event``.
+SYSTEM_ACTOR = "system"
+
 
 @dataclass(frozen=True, init=False)
 class ActionSpec:

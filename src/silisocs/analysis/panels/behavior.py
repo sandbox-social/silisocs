@@ -32,7 +32,7 @@ class BehaviorBreakdownPanel(Panel):
 
         counts: dict[str, Counter[int]] = defaultdict(Counter)
         episodes: set[int] = set()
-        for event in event_frame(artifact):
+        for event in event_frame(artifact).agent_events():
             if wanted and event.backend_type != wanted:
                 continue
             episodes.add(event.episode)

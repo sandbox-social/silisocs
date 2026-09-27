@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import typing
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, cast
 
@@ -109,8 +110,13 @@ def supported_kwargs(target: Any) -> set[str] | None:
     introspected, e.g. a C-implemented callable), so nothing may be filtered out and
     the target itself owns validation. Otherwise the returned set is exactly the
     keyword-passable parameters — the contract every ``class_path`` seam checks a
-    config's ``params`` against.
+    config's ``params`` against. A class inheriting a ``Protocol`` base's placeholder
+    ``__init__`` declares nothing, although that signature reads ``(*args, **kwargs)``.
     """
+    if isinstance(target, type) and getattr(target, "__init__", None) is getattr(
+        typing, "_no_init_or_replace_init", None
+    ):
+        return set()
     try:
         params = inspect.signature(target).parameters
     except (TypeError, ValueError):

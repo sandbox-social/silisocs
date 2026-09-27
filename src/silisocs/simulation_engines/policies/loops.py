@@ -70,6 +70,48 @@ def emit_run_event(engine: Any, kind: str, **fields: Any) -> None:
         log.emit(kind, **fields)
 
 
+def prepare_interventions(
+    engine: Any,
+    *,
+    agents: list[Any],
+    game_masters: list[Any],
+    start_step: int,
+    max_steps: int,
+) -> None:
+    """Ready the engine's ``interventions`` schedule; call once before the first step.
+
+    Checks the schedule's targets against the live roster and, on resume,
+    replays the persistent actions the checkpoint does not capture. A custom
+    ``LoopStrategy`` must call this and :func:`apply_due_interventions`: a run
+    whose non-empty schedule was never driven fails at its end. No-op without a
+    schedule.
+    """
+    schedule = getattr(engine, "interventions", None)
+    if schedule:
+        schedule.prepare(
+            engine=engine,
+            game_masters=game_masters,
+            agents=agents,
+            start_step=int(start_step),
+            max_steps=int(max_steps),
+        )
+
+
+def apply_due_interventions(
+    engine: Any, *, step: int, agents: list[Any], game_masters: list[Any]
+) -> None:
+    """Fire the interventions due at ``step``; call at each episode boundary.
+
+    The default strategy calls it after the ``pre_step`` probes (which measure the
+    pre-intervention world) and before ``engine.run_step``. It must run on the
+    single-threaded loop boundary: handlers mutate engine/GM state without locks.
+    No-op without a schedule.
+    """
+    schedule = getattr(engine, "interventions", None)
+    if schedule:
+        schedule.apply_due(step=step, engine=engine, game_masters=game_masters, agents=agents)
+
+
 def run_probe_phase(
     engine: Any,
     *,
@@ -165,16 +207,9 @@ class FixedStepsLoopStrategy(LoopStrategy):
         agent_flows = _collect_agent_flows(game_masters)
         models = _collect_models(game_masters, agents)
         probe_anchors = _probe_anchors_in_use(getattr(engine, "probe_runner", None))
-        interventions = getattr(engine, "interventions", None)
-        if interventions:
-            interventions.validate_targets(
-                agent_names=[agent.name for agent in agents], max_steps=int(max_steps)
-            )
-            # Reconstruct persistent intervention state (participation/ban/recsys
-            # swaps) that isn't in the checkpoint. No-op on a fresh run.
-            interventions.replay_persistent(
-                start_step=step, engine=engine, game_masters=game_masters, agents=agents
-            )
+        prepare_interventions(
+            engine, agents=agents, game_masters=game_masters, start_step=step, max_steps=max_steps
+        )
         executed_last_step: int | None = None
         while step < int(max_steps):
             # Interactive run control (no-op unless sim.engine.control attached a gate).
@@ -191,12 +226,7 @@ class FixedStepsLoopStrategy(LoopStrategy):
                 models=models,
                 anchor="pre_step",
             )
-            if interventions:
-                # After probes (which measure the pre-intervention world), before
-                # the step. Single-threaded boundary — handlers mutate freely.
-                interventions.apply_due(
-                    step=step, engine=engine, game_masters=game_masters, agents=agents
-                )
+            apply_due_interventions(engine, step=step, agents=agents, game_masters=game_masters)
             step_result = engine.run_step(
                 step_index=step,
                 game_masters=game_masters,

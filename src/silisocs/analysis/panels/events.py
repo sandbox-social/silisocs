@@ -48,7 +48,7 @@ class ExposureFunnelPanel(Panel):
         actions: Counter[int] = Counter()
         for row in artifact.exposures:
             exposures[episode_of(row)] += _exposure_size(row)
-        for event in event_frame(artifact):
+        for event in event_frame(artifact).agent_events():
             actions[event.episode] += 1
         episodes = sorted(set(exposures) | set(actions))
         return Figure(

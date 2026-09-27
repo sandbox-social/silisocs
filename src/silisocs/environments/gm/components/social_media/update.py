@@ -22,6 +22,7 @@ from typing import Any
 
 from silisocs.environments.gm.components.base import UpdateComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
             return
         log_fn = getattr(self.backend, "_log_action_event", None)
         if callable(log_fn):
-            log_fn("system", label, {"step_count": self._step_count, **data})
+            log_fn(SYSTEM_ACTOR, label, {"step_count": self._step_count, **data})
 
     def _current_episode(self) -> int | None:
         """Return current engine episode index when available."""

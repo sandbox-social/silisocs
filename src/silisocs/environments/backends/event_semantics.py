@@ -223,6 +223,15 @@ def derive_event_semantics(cls: type[Any]) -> EventSemantics:
     )
 
 
+def _merged_semantics(backend_type: str, cls: type[Any] | None) -> EventSemantics:
+    """Registration (else the class declaration) merged with the class's derived tags."""
+    declared = _EVENT_SEMANTICS.get(backend_type)
+    if declared is None and cls is not None:
+        declared = declared_event_semantics(cls)
+    derived = derive_event_semantics(cls) if cls is not None else EventSemantics()
+    return merge_event_semantics(declared or EventSemantics(), derived)
+
+
 def event_semantics_for(backend_type: str) -> EventSemantics:
     """Resolve a backend type's semantics.
 
@@ -238,18 +247,29 @@ def event_semantics_for(backend_type: str) -> EventSemantics:
         return cached
 
     cls = _backend_class(key)
-    declared = _EVENT_SEMANTICS.get(key)
-    if declared is None and cls is not None:
-        declared = declared_event_semantics(cls)
-    declared = declared or EventSemantics()
-    derived = derive_event_semantics(cls) if cls is not None else EventSemantics()
-    semantics = merge_event_semantics(declared, derived)
-    if cls is None and not (declared.roles or declared.fields or declared.label_tags):
+    semantics = _merged_semantics(key, cls)
+    if cls is None and not (semantics.roles or semantics.fields or semantics.label_tags):
         # Nothing known yet; don't cache so a later-registered runtime class
         # (or registration) is picked up on the next call.
         return semantics
     _RESOLVED_EVENT_SEMANTICS[key] = semantics
     return semantics
+
+
+def resolve_event_semantics(
+    backend_type: str, backend_class: type[Any] | None = None
+) -> EventSemantics:
+    """Resolve semantics for a backend type, reading ``backend_class`` when given.
+
+    The same merge as :func:`event_semantics_for` — registration, else the class
+    declaration, with the decorator-derived tags merged in — but taken from the
+    class actually in hand (a live backend, or a class the composer imported)
+    instead of whichever class the type last resolved to. That is what a
+    ``custom`` backend reached only by ``class_path`` needs.
+    """
+    if backend_class is None:
+        return event_semantics_for(backend_type)
+    return _merged_semantics(str(backend_type).strip(), backend_class)
 
 
 def social_event_semantics(

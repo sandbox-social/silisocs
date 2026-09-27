@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, cast, overload
 
+from silisocs.evaluations.normalize import is_agent_event
 from silisocs.evaluations.vocabulary import EventSemantics
 
 _UNSET = object()
@@ -15,7 +16,12 @@ _UNSET = object()
 
 @dataclass(frozen=True)
 class Event:
-    """One normalized committed backend action."""
+    """One normalized committed backend action.
+
+    ``is_agent`` is false for rows the runtime logged as the system actor (seed
+    content, scheduled updates): world content panels keep them, activity counts
+    read :meth:`EventFrame.agent_events` instead.
+    """
 
     label: str
     actor: str
@@ -25,6 +31,7 @@ class Event:
     gm_name: str
     tags: tuple[str, ...]
     _semantics: EventSemantics = field(repr=False, compare=False)
+    is_agent: bool = True
 
     def field(self, name: str) -> Any:
         """Resolve a semantic field from this event's backend payload."""
@@ -93,6 +100,10 @@ class EventFrame:
 
         return EventFrame(event for event in self if matches(event))
 
+    def agent_events(self) -> EventFrame:
+        """Return only the events an agent performed (no system rows)."""
+        return EventFrame(event for event in self if event.is_agent)
+
     def group_by(self, key: str | Callable[[Event], Hashable]) -> dict[Hashable, EventFrame]:
         """Group events by an attribute, semantic field, or callable."""
         grouped: dict[Hashable, list[Event]] = {}
@@ -129,6 +140,7 @@ class EventFrame:
                     "backend_type": event.backend_type,
                     "gm_name": event.gm_name,
                     "tags": event.tags,
+                    "is_agent": event.is_agent,
                 }
                 for event in self
             ]
@@ -165,6 +177,7 @@ def event_frame(artifact: Any) -> EventFrame:
                 gm_name=str(row.get("gm_name") or ""),
                 tags=semantics.tags_of(label),
                 _semantics=semantics,
+                is_agent=is_agent_event(row),
             )
         )
     frame = EventFrame(events)

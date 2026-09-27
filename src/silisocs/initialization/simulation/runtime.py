@@ -52,12 +52,13 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
         type: str = "agent",  # noqa: A002
         params: Mapping[str, Any] | None = None,
         action_mappings: Mapping[str, Any] | None = None,
-        default_subreddit: str = "general",
+        default_subreddit: str | None = None,
     ) -> None:
         provider_cfg = {"type": type, "params": dict(params or {})}
         self.seed_post_provider = seed_post_provider or build_seed_post_provider(provider_cfg)
         self.action_mappings = dict(action_mappings or {})
-        self.default_subreddit = str(default_subreddit or "general")
+        # None = each target backend's own default subreddit.
+        self.default_subreddit = str(default_subreddit or "").strip() or None
 
     def initialize(
         self,
@@ -89,6 +90,7 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
                 context=context,
                 mapping_overrides=self.action_mappings,
                 default_subreddit=self.default_subreddit,
+                backend=getattr(game_master, "backend", None),
             )
             if action.output_type == OutputType.SKIP:
                 continue

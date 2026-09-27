@@ -358,6 +358,14 @@ class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
                 verbose=verbose,
                 checkpoint_callback=checkpoint_callback,
             )
+            if self.interventions:
+                # A custom loop that never called the intervention helpers would
+                # otherwise run its whole schedule as a silent no-op.
+                self.interventions.require_driven(
+                    loop_name=str(
+                        getattr(self.loop_strategy, "name", "") or type(self.loop_strategy).__name__
+                    )
+                )
         finally:
             # Release executor resources deterministically with the run. Steps
             # driven outside run_loop (tests, custom callers) call close() or rely

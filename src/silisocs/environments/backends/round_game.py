@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from silisocs.environments.backends.base import BackendApp
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 
 @dataclass
@@ -137,7 +138,7 @@ class SimultaneousRoundGame(BackendApp):
         self._resolved.add(rnd)
         self._record(result.narrative)
         self._log_action_event(
-            "system",
+            SYSTEM_ACTOR,
             "round_resolved",
             {
                 "round": int(rnd),

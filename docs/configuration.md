@@ -280,7 +280,7 @@ live in `sim.llm`, and they have opposite rules:
 | `sim.checkpoint.save.built_in` | `monolithic_json` | On-disk checkpoint layout: `monolithic_json` (one JSON per step, the long-standing format) or `sharded` (a `step_N_checkpoint.json` manifest + NDJSON object shards + raw SQLite sidecar `.db` files with sha256; `params.objects_per_shard`, default 500). Restore reads both layouts transparently; `class_path` accepts a custom `CheckpointSaveStrategy` |
 | `sim.checkpoint.restore.built_in` | `social_action_event_replay` | Checkpoint restore strategy when `source_run` is set |
 | `sim.telemetry.record_active_agent_names` | `false` | Retain each episode's active-agent *name list* in `sim_metrics.json` (kept in memory for the whole run — O(active × steps)). Counts (`active_agents`) are always recorded |
-| `sim.engine.step.built_in` | `base` | Engine step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, or `multi_gm_staged`. The three `multi_gm*` strategies select the flow-chain traversal mode: `multi_gm` (concurrent, default — flows advance as independent pipelines, serializing only when two flows touch the same GM), `multi_gm_serial` (legacy row-major — each flow runs its full GM chain to completion before the next), `multi_gm_staged` (column-major with a global per-stage barrier — all flows advance one stage at a time) |
+| `sim.engine.step.built_in` | `base` | Engine step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, or `multi_gm_staged`. The three `multi_gm*` strategies select the flow-chain traversal mode: `multi_gm` (concurrent, default — flows advance as independent pipelines, serializing only when two flows touch the same GM), `multi_gm_serial` (legacy row-major — each flow runs its full GM chain to completion before the next), `multi_gm_staged` (column-major with a global per-stage barrier — all flows advance one stage at a time). A `class_path` strategy is built the same way: the engine-level keys (`agent_to_flow`, `gm_turn_policies`, `gm_concurrency_caps`) are consumed by the engine, and `flow_order`, `flow_turn_policies` (as built turn policies), `flow_chains`, and `seed` are passed only when its constructor declares them; every other key is its own strict param |
 | `sim.engine.step.params.gm_turn_policies` | `{}` | Per-GM turn policy overrides keyed by GM name, each value a turn-policy [slot](#slots); applies under any step mode and is resolved per batch by GM name |
 | `sim.engine.step.params.gm_concurrency_caps` | `{}` | Per-GM concurrency caps (`{gm_name: int}`); caps how many of that GM's agent turns run at once via a per-GM semaphore. Effective per-GM limit = `min(cap, sim.max_concurrent_actions)`; empty map = the global cap governs every GM. Applies under any step mode |
 | `sim.engine.turn_policy.built_in` | `single_action` | Global turn policy — how many actions an agent takes per step: `single_action`, `fixed_count`, or `open_ended` |
@@ -2187,7 +2187,7 @@ interventions:
   - at_step: 8
     actions:
       - kind: inject_post                # one-shot (sugar for inject_action)
-        author: NewsBot                  # an agent in this run (checked before step 0)
+        author: Daily News               # any account; a non-agent gets its own account
         text: "BREAKING: ..."
       - kind: inject_action              # one-shot (the generic form)
         agent: Moderator
@@ -2213,9 +2213,15 @@ state) or *one-shot* (a single event):
 | `set_router` | persistent | re-point the router at `flow`'s branch node with `slot` (a stateless plain callable, rebuilt via `build_router`); needs a `multi_gm*` step strategy whose chain for `flow` contains a branch |
 | `swap_component` | persistent | hot-swap a **stateless** GM component — `role` ∈ `observe` / `next_acting` / `update` — with `slot` (rebuilt with the GM's live wiring); refused when the outgoing OR incoming component has non-empty `get_state()` (retune stateful components with `set_component_params` instead) |
 | `inject_action` | one-shot | invoke any backend catalog action as `agent` (a typed tool call — `action` name + `args` — resolved through the GM's resolve component, which validates against the catalog and injects the runtime actor) |
-| `inject_post` | one-shot | sugar for `inject_action`: post `text` as `author` via the backend's canonical post action (the same per-backend mapping the seed-post initializer uses; `action_mapping` extends it for custom backends, `subreddit` targets reddit-likes) |
+| `inject_post` | one-shot | sugar for `inject_action`: post `text` as `author` (any account — a name no agent has posts from a backend-only account created on its first post) via the backend's canonical post action (the same per-backend mapping the seed-post initializer uses; `action_mapping` extends it for custom backends, `subreddit` targets reddit-likes and defaults to the backend's own `graph_config.default_subreddit`) |
 | `broadcast_observation` | one-shot | deliver `text` to targeted agents' memory (`agents: []` = all) |
-| `custom` | declared by the class | `class_path` to an `InterventionHandler` subclass, built with `params` (it may list agent-name action keys in an optional `agent_keys` to get the same roster check as the built-ins) |
+| `custom` | declared by the class | `class_path` to an `InterventionHandler` subclass, built with `params`. The action keys it reads are declared on the class: `allowed_keys` (a frozenset; default empty), `agent_keys` (agent names, roster-checked like the built-ins), and `account_keys` (account names that need not be agents; a non-agent name is warned about) |
+
+**Action keys are strict.** Each action accepts exactly `kind` plus its kind's
+keys (the fields shown above; `class_path`/`params` plus the declared keys for
+`custom`), and each schedule entry exactly `at_step` and `actions`. Any other key
+— a typo such as `recsys:` for `recsys_type:` — fails config validation with the
+list of allowed keys, instead of being silently ignored.
 
 **Component tunables.** `set_component_params` is the extension seam for
 mid-run retuning: a component opts a parameter in by listing it in its
@@ -2241,10 +2247,16 @@ declared in config (class `flow_tag`s, `flow_order`, `agent_to_flow`,
 when no flows are declared (e.g. a custom step strategy) the check defers to
 fire time, mirroring the `gm` target rule. Agent names (`agents` on
 `ban_agents` / `unban_agents` / `broadcast_observation`, `agent` on
-`inject_action`, `author` on `inject_post`) are checked against the live roster
-before the first step, so a misspelled name fails the run instead of silently
-doing nothing; an `at_step` at or past `num_steps` is warned about (it never
-fires in that run).
+`inject_action`) are checked against the live roster before the first step, so
+a misspelled name fails the run instead of silently doing nothing. `author` on
+`inject_post` is the exception: it may name any account. An author no agent has
+is warned about before the first step (check its spelling) and gets an account
+from the GM's backend (`ensure_account`) on its first post — `twitter_like` /
+`reddit_like` create one, refusing a name whose platform username already
+belongs to someone else (`alice` beside agent `Alice`); Mastodon only posts from
+accounts already in its `user_mapping`, and a backend without accounts refuses
+the post. An `at_step` at or past `num_steps` is warned about (it never fires in
+that run).
 `swap_component` replaces a whole GM component (`observe` /
 `next_acting` / `update`) from its `slot`, but ONLY when both the outgoing and
 the freshly built incoming component are stateless (empty `get_state()`) — a
@@ -2262,6 +2274,17 @@ backend/agent state). Fired-ness is a pure function of `(schedule, step)`, so
 resuming reproduces the exact intervention state with no checkpoint-schema
 change. Interventions are recorded in `sim_metrics.json`
 (`meta.interventions` + the `interventions_fired` counter).
+
+**Custom loop strategies.** The schedule is driven by the loop strategy. The
+default `fixed_steps` loop does it for you; a custom `sim.engine.loop.class_path`
+strategy calls the two helpers in `silisocs.simulation_engines.policies.loops`
+(the same place as `await_step_permission` / `run_probe_phase`):
+`prepare_interventions(engine, agents=..., game_masters=..., start_step=...,
+max_steps=...)` once before its first step (roster checks + resume replay), and
+`apply_due_interventions(engine, step=..., agents=..., game_masters=...)` at each
+episode boundary, on the loop's own thread, before `engine.run_step`. Both are
+no-ops without a schedule. A run whose non-empty schedule was never driven
+fails at its end rather than silently skipping every intervention.
 
 **Scope.** Only the whitelisted kinds above are hot-swappable; model/agent
 construction, GM topology, backend schema, the executor / step-strategy / loop
