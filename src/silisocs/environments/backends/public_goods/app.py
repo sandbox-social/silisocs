@@ -145,7 +145,7 @@ class PublicGoodsApp(SimultaneousRoundGame):
         tags=("game.contribution",),
         fields={"game.contribution": "contribution", "game.round": "round"},
     )
-    def contribute(self, agent_name: str, amount: int = 0) -> ActionResult:
+    def contribute(self, agent_name: str, amount: int) -> ActionResult:
         """Buffer the actor's contribution for the current round (resolved in update())."""
         # Reject rather than clamp: a malformed amount is a formatting error the
         # agent can retry, and silently coercing it to a valid contribution would

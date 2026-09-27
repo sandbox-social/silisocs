@@ -462,13 +462,14 @@ This mode works with any agent (Concordia or custom) that implements the basic i
 
 ### Harness Agents (real agent harnesses as silisocs agents) — EXPERIMENTAL
 
-> **Experimental.** The harness integration is new and evolving; the deterministic core
-> (Tool Bridge, agent/probe/checkpoint contract, Model Proxy) is tested with the
-> dependency-free `FakeHarnessAgent`, but live Hermes/OpenClaw runs are opt-in and less
-> exercised. Expect the config surface and internals to change.
+> **Experimental.** The deterministic core (Tool Bridge, agent/probe/checkpoint
+> contract, Model Proxy) is tested with the dependency-free `FakeHarnessAgent`; Hermes
+> needs the external `hermes-agent` package and is not exercised in CI; OpenClaw is not
+> runnable yet (`OpenClawAgent` raises at construction — its gateway/transport is
+> unbuilt). Expect the config surface and internals to change.
 
 A **harness agent** (`silisocs.agents.harness`) embeds a real agent harness — Hermes
-(in-process) or OpenClaw (out-of-process) — as an `Agent`. The harness runs its own
+(in-process) today — as an `Agent`. The harness runs its own
 model→tool loop inside ONE `act()` call (bounded by its `max_iterations`), so for a
 harness class the effective turn policy is `single_action` around one complete run. The
 design is deliberately thin at the edges:
@@ -481,14 +482,17 @@ design is deliberately thin at the edges:
   GM's backend. The backend owns the catalog: `schemas()` returns
   `backend.generate_tool_schemas()` and `execute()` forwards to
   `backend.invoke_action_detailed()` (which validates the call, logs committed actions,
-  and reports whether it committed — a call is `ok` only when it committed; every other
-  call counts toward `harness_tool_failures`). The surface adds only the harness
+  and reports whether it committed — a call is `ok` only when it committed). Calls the
+  Bridge refuses (not in the offered tools, bad arguments, reserved/flow-filtered) count
+  toward `harness_tool_failures`; a well-formed call the backend declines is recorded,
+  not counted. The surface adds only the harness
   concerns: the resolve component's per-flow filter (bound by the action-prompt
   component via `bind_action_filter`), injecting the actor argument (via
   `backend.action_accepts_param`, shared with the resolve components), and recording
   `harness_events.jsonl`. It is the single seam every adapter consumes, so harness
-  agents are backend-agnostic by construction. One-shot questions (probes, seed posts,
-  routing) never become harness turns; `HarnessAgent` answers them on its probe path.
+  agents are backend-agnostic by construction. Any spec without a Tool Bridge is a
+  one-shot question (probes, seed posts, routing) and never becomes a harness turn;
+  `HarnessAgent` answers it on its probe path.
 - **One adapter seam — `HarnessAdapter` (Protocol).** Concrete harnesses implement only
   `run_turn` (optionally `run_turn_async`/`run_probe`/`snapshot`/`restore`/
   `bind_model_proxy`). `FakeHarnessAdapter`/`FakeHarnessAgent` are the deterministic,
@@ -558,7 +562,7 @@ semantics live in `environments/backends/event_semantics.py` (the declaring
 layer); `evaluations/vocabulary.py` re-exports them for analysis-side readers
 over the same registry. Layering is machine-enforced: import-linter contracts in
 `pyproject.toml` (pre-commit hook `lint-imports`) keep the runtime kernel
-(`runtime/{types,io,telemetry,class_loading,language_models,concurrency,model_fields,plugins,provenance,prompts}`)
+(`runtime/{types,io,telemetry,class_loading,language_models,concurrency,model_fields,plugins,provenance,prompts,text}`)
 free of upper-layer imports and the package layers one-directional. The contract
 in `pyproject.toml` is the authority on that list; add a kernel module there, not
 only here.

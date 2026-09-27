@@ -11,9 +11,10 @@ import json
 
 import pytest
 
-from silisocs.analysis.panel import Panel, get_panel
+from silisocs.analysis.panel import Figure, Grid, Panel, Table, get_panel
 from silisocs.analysis.panels._shared import run_has_tags, run_semantic_roles
 from silisocs.analysis.views import build_view, load_view, skip_reason, view_applies
+from silisocs.environments.backends.base import BackendApp
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.evaluations.vocabulary import event_semantics_for
 from silisocs.studio.capabilities import backend_panel_names, panel_supports
@@ -187,21 +188,26 @@ def test_views_are_offered_only_where_their_subject_applies(market_run, social_r
 
 def test_market_panels_read_declared_fields_not_backend_names(market_run):
     figure = get_panel("market_activity")().build(market_run, {})
+    assert isinstance(figure, Figure)
     traded = {trace["name"]: trace["y"] for trace in figure.figure["data"]}
     assert traded == {"Wood": [3]}  # only the buy_listing trade, in episode 1 (display-cased)
 
     value = get_panel("market_activity")().build(market_run, {"measure": "value"})
+    assert isinstance(value, Figure)
     assert {trace["name"]: trace["y"] for trace in value.figure["data"]} == {"Wood": [5]}
 
 
 def test_market_ledger_attributes_flow_to_agents(market_run):
     grid = get_panel("market_ledger")().build(market_run, {})
+    assert isinstance(grid, Grid)
     table = grid.items[0]
+    assert isinstance(table, Table)
     rows = {row["agent"]: row for row in table.rows}
     assert rows["Alex"]["produced/consumed"] == 2
     assert rows["Blair"]["listed"] == 3
     assert rows["Alex"]["traded"] == 3
     flows = grid.items[2]
+    assert isinstance(flows, Table)
     assert flows.rows == [{"from": "Alex", "to": "Blair", "units": 3}]
 
 
@@ -221,7 +227,7 @@ def test_composer_offers_only_panels_the_chosen_backend_can_feed():
 def test_a_custom_backend_declares_capabilities_on_its_own_class():
     """No central registration: the class is the declaration."""
 
-    class LedgerWorld:
+    class LedgerWorld(BackendApp):
         event_semantics = {
             "roles": {"market.trade": ["settle"]},
             "fields": {"market.resource": ["asset"]},

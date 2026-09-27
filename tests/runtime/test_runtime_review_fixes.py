@@ -8,6 +8,7 @@ mastodon token caching.
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 
 import pytest
@@ -75,8 +76,8 @@ def test_clear_runtime_context_is_thread_local() -> None:
     t.join()
 
     # The main thread's context must survive the worker's clear.
-    assert getattr(model._local, "episode_idx", None) == 5
-    assert getattr(model._local, "agent_name", None) == "Main"
+    assert model.runtime_context().get("episode_idx") == 5
+    assert model.runtime_context().get("agent_name") == "Main"
 
 
 # --------------------------------------------------------------------------- #
@@ -88,17 +89,16 @@ def test_writer_loop_rolls_back_partial_item(tmp_path) -> None:
     platform = TwitterLikePlatform(db_path=str(tmp_path / "tw.db"), use_queue=True)
     try:
         # Create the scratch table on the writer connection itself.
-        platform._execute_write([("CREATE TABLE scratch (id INTEGER)", ())], sync=True)
+        platform._execute_write([("CREATE TABLE scratch (id INTEGER)", ())])
 
         # An item whose main statement succeeds but whose subsidiary statement
         # fails must roll back the whole item, not commit the partial insert.
-        with pytest.raises(Exception):
+        with pytest.raises(sqlite3.OperationalError, match="no_such_table"):
             platform._execute_write(
                 [
                     ("INSERT INTO scratch (id) VALUES (1)", ()),
                     ("INSERT INTO no_such_table (id) VALUES (1)", ()),
-                ],
-                sync=True,
+                ]
             )
 
         with platform.get_connection() as conn:
@@ -150,7 +150,7 @@ def test_mastodon_login_caches_access_token(monkeypatch) -> None:
             calls["log_in"] += 1
             return "tok-123"
 
-    monkeypatch.setattr(login_mod, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr(login_mod, "get_client", _FakeClient)
     monkeypatch.setattr(login_mod, "get_env_variable", lambda name: "x")
 
     try:

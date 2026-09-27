@@ -18,6 +18,7 @@ from silisocs.runtime.class_loading import (
 from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
+from silisocs.runtime.class_loading import slot_parts
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import OutputType
 
@@ -98,13 +99,11 @@ def build_simulation_initializer(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> SimulationInitializer:
     """Build a simulation initializer from ``sim.initialization.simulation`` config."""
-    cfg = dict(slot_cfg or {})
-    class_path = str(cfg.get("class_path") or "").strip()
-    params = dict(cfg.get("params") or {})
+    built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
         initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
     else:
-        built_in = str(cfg.get("built_in") or "none").strip()
+        built_in = built_in or "none"
         built_ins: dict[str, type[SimulationInitializer]] = {
             "none": NoOpSimulationInitializer,
             "disabled": NoOpSimulationInitializer,

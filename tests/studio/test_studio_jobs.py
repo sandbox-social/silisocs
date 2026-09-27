@@ -124,19 +124,87 @@ def test_a_job_that_cannot_start_fails_without_stopping_the_queue(tmp_path):
     assert manager._worker.is_alive()
 
 
-def test_interactive_runs_take_no_run_slot(tmp_path):
-    """A paused interactive parent must not starve the branches queued behind it."""
-    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
-    held = manager.submit(
+def _interactive(manager, tmp_path, name, *, start_paused):
+    run = tmp_path / "outputs" / name
+    return manager.submit(
         kind="run",
-        command=[sys.executable, "-c", "import time; time.sleep(30)"],
+        command=[
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            f"sim.engine.control.start_paused={'true' if start_paused else 'false'}",
+        ],
         cwd=tmp_path,
-        control_path=tmp_path / "held.control",
+        output_dir=run,
+        control_path=run / "run.control",
     )
+
+
+def test_a_paused_interactive_run_releases_its_slot(tmp_path):
+    """A paused parent must not starve the (start-paused) branches queued behind it."""
+    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    held = _interactive(manager, tmp_path, "parent", start_paused=True)
     _until(lambda: manager.store.get(held.id).pid)
     child = manager.submit(kind="run", command=[sys.executable, "-c", "pass"], cwd=tmp_path)
     assert _wait(manager, child.id).status == "finished"
     manager.stop(held.id, grace_seconds=0.2)
+
+
+def test_a_playing_interactive_run_takes_its_slot(tmp_path):
+    """Unpaused interactive runs (e.g. 32 branches) must not bypass the limit."""
+    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    manager.close()
+    first = _interactive(manager, tmp_path, "a", start_paused=False)
+    second = _interactive(manager, tmp_path, "b", start_paused=False)
+
+    manager._start_ready_jobs()
+    assert manager.store.get(first.id).status == "running"
+    assert manager.store.get(second.id).status == "queued"
+
+    # Paused at its boundary (target reached by its per-step checkpoint): slot freed.
+    (tmp_path / "outputs" / "a" / "checkpoints").mkdir(parents=True)
+    (tmp_path / "outputs" / "a" / "run.control").write_text(json.dumps({"target": 1}))
+    (tmp_path / "outputs" / "a" / "checkpoints" / "step_1_checkpoint.json").write_text("{}")
+    manager._start_ready_jobs()
+    assert manager.store.get(second.id).status == "running"
+    manager.stop(first.id, grace_seconds=0.2)
+    manager.stop(second.id, grace_seconds=0.2)
+
+
+def test_one_studio_per_state_directory(tmp_path):
+    first = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    try:
+        JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    except RuntimeError as exc:
+        assert "--state-dir" in str(exc)
+    else:
+        raise AssertionError("a second Studio shared the state directory")
+    first.close()
+    JobManager(tmp_path / "state", output_root=tmp_path / "outputs").close()
+
+
+def test_children_never_inherit_the_studio_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_AUTH_TOKEN", "secret")
+    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    script = "import os; print('token:', os.environ.get('STUDIO_AUTH_TOKEN'))"
+    job = manager.submit(kind="run", command=[sys.executable, "-c", script], cwd=tmp_path)
+
+    assert "token: None" in Path(_wait(manager, job.id).log_path).read_text()
+
+
+def test_credentials_are_masked_in_the_api_and_the_snapshot(tmp_path):
+    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
+    manager.close()
+    job = manager.submit(
+        kind="run",
+        command=["true", "sim.llm.api_key=sk-live-123"],
+        cwd=tmp_path,
+        snapshot={"overrides": ["sim.llm.api_key=sk-live-123"]},
+    )
+
+    assert "sk-live-123" not in json.dumps(job.to_dict())
+    assert "sk-live-123" not in Path(str(job.config_snapshot_path)).read_text()
+    assert "sk-live-123" in job.command["argv"][1]  # the process still receives it
 
 
 def test_a_study_job_takes_one_slot_per_concurrent_replicate(tmp_path):
@@ -454,6 +522,10 @@ def test_for_output_finds_only_the_run_job_that_wrote_a_directory(tmp_path):
     viewer = manager.submit(kind="viewer_x", command=["true"], cwd=tmp_path, output_dir=run)
     job = manager.submit(kind="run", command=["true"], cwd=tmp_path, output_dir=run / ".")
 
-    assert manager.store.for_output(run).id == job.id
-    assert manager.store.for_output(run, kind="viewer_x").id == viewer.id
+    found_run = manager.store.for_output(run)
+    found_viewer = manager.store.for_output(run, kind="viewer_x")
+    assert found_run is not None
+    assert found_run.id == job.id
+    assert found_viewer is not None
+    assert found_viewer.id == viewer.id
     assert manager.store.for_output(tmp_path / "elsewhere") is None

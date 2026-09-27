@@ -395,9 +395,11 @@ No capability flags, no context facade, no engine-provided ask helper.
   transient model failure never aborts the run unless you opt into `raise`
   (default `random` is a replay-stable pick). Continuing is tracked, not silent:
   each fallback increments the `routing_fallbacks` [run-health
-  counter](usage.md#run-health). It uses the shared `match_choice`
-  helper (exact, then case-insensitive, then contained-once), which custom
-  routers can import too.
+  counter](usage.md#run-health). It uses the shared
+  `silisocs.runtime.text.match_choice` (exact, then whole-word with the longest
+  choice first; never a substring, so "unknown" names neither `no` nor `yes`) —
+  the same matcher probes and harness agents use, which custom routers can import
+  too.
 
 A custom router is a `class_path` to a callable — a plain function (config
 `params` bound as keyword arguments) or a class (built with `params`, instances
@@ -409,8 +411,8 @@ custom-router authoring recipe.
 chain-driver thread, outside the turn pool — they are not governed by
 `sim.max_concurrent_actions` or `gm_concurrency_caps` (under `multi_gm_staged`
 they additionally block the stage barrier). With an LLM-backed router, budget
-one model call per routed agent per branch stage (asked concurrently, bounded
-at 32 in flight); keep
+one model call per routed agent per branch stage (asked concurrently, at most the
+step's worker limit in flight across all routing flows); keep
 `agent_choice` branches to modestly-sized flows, or use the `random` router for
 large ones. Additionally, under the concurrent `multi_gm` traversal, branch
 hops resolve on chain-driver threads whose *ordering* is timing-dependent: if

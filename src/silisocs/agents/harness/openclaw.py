@@ -127,6 +127,11 @@ class OpenClawAdapter:
         files = state.get("workspace")
         if not isinstance(files, dict) or self._workspace_dir is None:
             return
+        # Only what snapshot() writes: plain top-level ``*.md`` names, so a checkpoint
+        # can never place a file outside the workspace (``../x.md``, ``/etc/x.md``).
+        bad = sorted(n for n in map(str, files) if Path(n).name != n or not n.endswith(".md"))
+        if bad:
+            raise ValueError(f"OpenClaw workspace snapshot has invalid file names: {bad}")
         self._workspace_dir.mkdir(parents=True, exist_ok=True)
         for name, content in files.items():
             (self._workspace_dir / str(name)).write_text(str(content), encoding="utf-8")

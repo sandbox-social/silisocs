@@ -158,7 +158,7 @@ def create_app(
 
     token = auth_token or os.environ.get("STUDIO_AUTH_TOKEN") or secrets.token_urlsafe(32)
     hosts = LOCAL_HOSTS | {_host_name(host) for host in allowed_hosts if host}
-    viewers = ViewerDispatch(root, token)
+    viewers = ViewerDispatch()
     # Started here, not in the lifespan: the server must be answering while it
     # warms, and a plain (lifespan-less) ``TestClient`` gets the same app.
     warmup = StudioWarmup(workspace)
@@ -282,20 +282,28 @@ def create_app(
         # user is "localhost" too, so reads and writes alike need the token.
         host = request.headers.get("host", "")
         if _host_name(host) not in hosts:
-            return Response(f"Studio does not answer to host {host!r}", status_code=400)
+            return Response(
+                f"Studio does not answer to host {host!r}; start it with "
+                f"--allow-host {_host_name(host) or '<name>'} to allow it",
+                status_code=400,
+            )
+        if request.url.path.startswith("/viewers/") and request.method in ("GET", "HEAD"):
+            # A viewer page runs in a sandboxed iframe: opaque origin (it sends
+            # `Origin: null`) and no Studio cookie. The dispatcher authorizes it
+            # by its capability path, minted by the token-gated start route.
+            return await call_next(request)
         origin = request.headers.get("origin")
         if origin and urlsplit(origin).netloc != host:
             # A browser attaches Origin to cross-origin requests (another site,
             # or another port on this host); only Studio's own pages may call it.
             return Response("Cross-origin Studio request rejected", status_code=403)
-        if request.url.path.startswith("/viewers/"):
-            # Viewer pages run in a sandboxed iframe without Studio's cookie; the
-            # dispatcher authorizes them by their per-viewer capability path.
-            return await call_next(request)
+        # Cookies are shared across ports, so each Studio names its own.
+        cookie = f"{TOKEN_COOKIE}_{request.url.port or 80}"
+        scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
         via_query = request.query_params.get("token", "")
         supplied = (
-            request.headers.get("authorization", "").removeprefix("Bearer "),
-            request.cookies.get(TOKEN_COOKIE, ""),
+            bearer if scheme.lower() == "bearer" else "",
+            request.cookies.get(cookie, ""),
             via_query,
         )
         if not any(_token_matches(value, token) for value in supplied):
@@ -307,12 +315,13 @@ def create_app(
         if _token_matches(via_query, token) and request.method == "GET":
             # Trade the token for the session cookie, then redirect to the same
             # URL WITHOUT it so the secret never lands in history or copied links.
+            # One leading slash keeps the target on this origin (`//x` would not).
             stripped = urlencode(
                 [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
             )
-            target = request.url.path + (f"?{stripped}" if stripped else "")
+            target = "/" + request.url.path.lstrip("/") + (f"?{stripped}" if stripped else "")
             response: Response = RedirectResponse(target, status_code=303)
-            response.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="lax")
+            response.set_cookie(cookie, token, httponly=True, samesite="lax")
             return response
         return await call_next(request)
 

@@ -43,9 +43,9 @@ class ExecutedToolCall:
 
     ``ok`` is ``True`` only when the backend COMMITTED the call (a state change or a
     deliberate read). Otherwise ``error`` names why — a Bridge refusal (``empty-name``,
-    ``reserved-argument``, ``flow-filtered``) or ``not-committed`` (the backend rejected
-    it: unknown action, bad arguments, a raised error, or an idempotent no-op) — and
-    ``result`` is the message fed back to the harness either way.
+    ``reserved-argument``, ``flow-filtered``, ``unknown-action``, ``bad-arguments``) or
+    ``not-committed`` (the backend declined a well-formed call, e.g. an idempotent
+    re-like) — and ``result`` is the message fed back to the harness either way.
     """
 
     name: str

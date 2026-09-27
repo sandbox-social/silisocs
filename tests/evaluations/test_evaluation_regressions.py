@@ -1,4 +1,4 @@
-"""Regression tests for the evaluation review fixes.
+"""Regression tests for evaluations: answer normalization, metrics, and probes.
 
 One shared answer normalizer, verbatim choice scoring, full-vocabulary aggregates
 (an unused label or answer reads 0, not missing), imputed probe rows counted
@@ -18,7 +18,6 @@ import yaml
 from silisocs.evaluations.action_metrics import build_action_metrics
 from silisocs.evaluations.activity_summary import _summarize_activity
 from silisocs.evaluations.exposure import exposure_action_join
-from silisocs.evaluations.normalize import normalize_binary, parse_number
 from silisocs.evaluations.probe_scoring import (
     IMPUTED_MODE,
     accumulate_probe_rows,
@@ -30,6 +29,7 @@ from silisocs.evaluations.probes.types import BinaryProbe, ChoiceProbe
 from silisocs.evaluations.run_artifact import RunArtifact, load_study
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from silisocs.runtime.text import normalize_binary, parse_number
 
 
 @pytest.mark.parametrize(
@@ -173,3 +173,29 @@ def test_choice_answers_match_whole_options_longest_first() -> None:
     assert probe.parse_answer("Cand") is None  # no substring matches
     named = ChoiceProbe({"choices": ["Bill Fredrickson", "Bradley Carter"]})
     assert named.parse_answer("Fredrickson all the way") == "Bill Fredrickson"  # distinct token
+
+
+def test_one_matcher_never_reads_a_common_word_or_substring_as_a_choice() -> None:
+    from silisocs.runtime.text import match_choice
+
+    assert match_choice("unknown", ["no", "yes"]) is None  # was "no" by substring
+    assert match_choice("I will not vote", ["Vote for Alice", "Abstain"]) is None
+    assert match_choice("Fredrickson", ["Bill Fredrickson", "Bradley Carter"]) == "Bill Fredrickson"
+
+
+def test_numeric_rating_reads_decimals_and_signs() -> None:
+    from silisocs.evaluations.probes.types import NumericRatingProbe
+
+    probe = NumericRatingProbe({"lo": -5, "hi": 10})
+    assert probe.parse_answer("about 7.5") == "7.5"
+    assert probe.parse_answer("-3, sadly") == "-3"
+
+
+def test_colliding_metric_slugs_get_distinct_keys() -> None:
+    rows = [_probe("lang", "C++"), _probe("lang", "C")]
+    acc = accumulate_probe_rows(rows, {"lang": "ChoiceProbe"}, None)
+    shares = [k for k in aggregated_probe_metrics(acc) if k.startswith("probe_lang_share_")]
+    assert len(shares) == 2
+    events = [{"event_type": "action", "label": label, "episode": 0} for label in ("a-b", "a b")]
+    counts = [k for k in build_action_metrics(events)["aggregated"] if k.startswith("actions_a")]
+    assert len(counts) == 2

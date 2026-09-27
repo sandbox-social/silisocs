@@ -177,15 +177,17 @@ def test_native_agent_caps_memory_text_growth() -> None:
         name="Alice",
         model=NoLanguageModel(),
         memory_history=10,
+        observation_history=5,
     )
 
     for i in range(50):
         entity.observe(f"observation {i}")
 
+    # Observations enter memory as they leave the 5-item recent window.
     memories = entity.get_all_memories_as_text()
     assert len(memories) == 10
-    assert memories[0] == "observation 40"
-    assert memories[-1] == "observation 49"
+    assert memories[0] == "observation 35"
+    assert memories[-1] == "observation 44"
 
 
 def test_native_agent_memory_history_is_config_settable() -> None:

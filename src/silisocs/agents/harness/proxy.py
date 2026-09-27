@@ -23,14 +23,21 @@ response replayed as a server-sent-event stream.
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
+
+_LOGGER = logging.getLogger(__name__)
+_SOCKET_TIMEOUT_S = 30.0  # per client socket read/write
+_MAX_BODY_BYTES = 32 * 1024 * 1024
+_STOP_GRACE_S = 60.0  # how long stop() waits for in-flight calls
 
 _USAGE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _USAGE_PHASES = ("probe", "action", "other")
@@ -141,7 +148,6 @@ class Upstream:
     phase: str = "action"
     scripted_content: str = "Scripted proxy response."
     scripted_usage: tuple[int, int] = (8, 4)
-    extra_headers: dict[str, str] = field(default_factory=dict)
 
 
 class HarnessModelProxy:
@@ -156,6 +162,8 @@ class HarnessModelProxy:
         self._thread: threading.Thread | None = None
         self._client: httpx.Client | None = None
         self._lock = threading.Lock()
+        self._inflight = 0
+        self._idle = threading.Condition()
 
     # ------------------------------------------------------------------ #
     # Registration
@@ -180,7 +188,6 @@ class HarnessModelProxy:
         model_label: str = "harness-model",
         phase: str = "action",
         scripted_content: str = "Scripted proxy response.",
-        extra_headers: dict[str, str] | None = None,
     ) -> str:
         """Register an agent's upstream and return its routing token (its api_key).
 
@@ -199,7 +206,6 @@ class HarnessModelProxy:
                 model_label=model_label,
                 phase=phase,
                 scripted_content=scripted_content,
-                extra_headers=dict(extra_headers or {}),
             )
         return token
 
@@ -240,8 +246,8 @@ class HarnessModelProxy:
         self._thread.start()
 
     def stop(self) -> None:
-        """Stop serving; ``server_close`` joins in-flight requests, so every call's
-        usage is recorded before the run summarizes it.
+        """Stop serving, then wait (bounded) for in-flight calls so their usage is
+        recorded before the run summarizes it.
         """
         server, thread, client = self._server, self._thread, self._client
         self._server, self._thread, self._client = None, None, None
@@ -250,8 +256,26 @@ class HarnessModelProxy:
             server.server_close()
         if thread is not None:
             thread.join(timeout=5)
+        with self._idle:
+            if not self._idle.wait_for(lambda: self._inflight == 0, timeout=_STOP_GRACE_S):
+                _LOGGER.warning(
+                    "Model Proxy stopped with %d call(s) still in flight; their usage is "
+                    "not in llm_usage.",
+                    self._inflight,
+                )
         if client is not None:
             client.close()
+
+    @contextmanager
+    def _tracked(self) -> Iterator[None]:
+        with self._idle:
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._idle:
+                self._inflight -= 1
+                self._idle.notify_all()
 
     def __enter__(self) -> HarnessModelProxy:
         self.start()
@@ -265,13 +289,9 @@ class HarnessModelProxy:
     # ------------------------------------------------------------------ #
 
     def handle_chat_completion(
-        self, token: str, body: dict[str, Any]
+        self, upstream: Upstream, body: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
         """Forward (or script) one chat-completion; record usage; return (status, json)."""
-        upstream = self.upstream_for_token(token)
-        if upstream is None:
-            return 401, _error("Unknown harness routing token.", "auth")
-
         if upstream.kind == "scripted":
             status, response = self._scripted_response(upstream, body)
         else:
@@ -310,7 +330,6 @@ class HarnessModelProxy:
         headers = {"Content-Type": "application/json"}
         if upstream.api_key:
             headers["Authorization"] = f"Bearer {upstream.api_key}"
-        headers.update(upstream.extra_headers)
         # Always non-streaming upstream so usage is in the single JSON response;
         # ``stream_options`` is only legal alongside ``stream: true``.
         forwarded = {key: value for key, value in body.items() if key != "stream_options"}
@@ -405,14 +424,16 @@ def _sse_chunks(response: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 
 class _ProxyServer(ThreadingHTTPServer):
-    # Non-daemon request threads are tracked, so ``server_close`` joins in-flight calls.
-    daemon_threads = False
+    # Daemon request threads: shutdown never blocks on a client; ``stop`` waits for
+    # in-flight calls itself, with a bound.
+    daemon_threads = True
 
 
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
     """Minimal OpenAI-compatible request handler bound to a :class:`HarnessModelProxy`."""
 
     _proxy: HarnessModelProxy
+    timeout = _SOCKET_TIMEOUT_S  # a stalled client cannot hold a handler thread forever
 
     def log_message(self, *args: Any) -> None:  # silence default stderr access log
         del args
@@ -450,17 +471,35 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._send_json(404, _error("Not found"))
             return
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        raw = self.rfile.read(length) if length else b""
+        # Authenticate before reading anything, and read only a declared, bounded body.
+        upstream = self._proxy.upstream_for_token(self._token())
+        if upstream is None:
+            self._send_json(401, _error("Unknown harness routing token.", "auth"))
+            return
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._send_json(411, _error("Content-Length is required."))
+            return
         try:
-            body = json.loads(raw or b"{}")
+            length = int(raw_length)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_json(400, _error("Invalid Content-Length."))
+            return
+        if length > _MAX_BODY_BYTES:
+            self._send_json(413, _error(f"Request body exceeds {_MAX_BODY_BYTES} bytes."))
+            return
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
             body = None
         if not isinstance(body, dict):
             self._send_json(400, _error("Request body must be a JSON object."))
             return
-        status, payload = self._proxy.handle_chat_completion(self._token(), body)
-        if body.get("stream") and status == 200:
-            self._send_sse(payload)
-        else:
-            self._send_json(status, payload)
+        with self._proxy._tracked():
+            status, payload = self._proxy.handle_chat_completion(upstream, body)
+            if body.get("stream") and status == 200:
+                self._send_sse(payload)
+            else:
+                self._send_json(status, payload)

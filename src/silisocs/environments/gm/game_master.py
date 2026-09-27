@@ -209,8 +209,8 @@ class ComponentGameMaster(BaseGameMaster):
                 bind(self._action_allowed)
         self._initialized = False
         # The step next_acting selects for; set by update(), which the engine runs
-        # at every step boundary before any turn selection.
-        self._step = 0
+        # at every step boundary before any turn selection (None until then).
+        self._step: int | None = None
 
     @property
     def name(self) -> str:
@@ -308,7 +308,8 @@ class ComponentGameMaster(BaseGameMaster):
 
         Candidates are grouped by the next_acting component their flow routes to
         (a single group on a plain GM), so a batch mixing flows still honors each
-        flow's component.
+        flow's component. Before any ``update(step=...)`` there is no step to pass,
+        so components are asked through the step-free ``acting_agent_names()``.
         """
         groups: dict[str, list[str]] = {}
         for agent in candidate_agents:
@@ -319,7 +320,12 @@ class ComponentGameMaster(BaseGameMaster):
         for key, candidates in groups.items():
             component = cast(NextActingComponent, self._component_registry[key])
             allowed = set(candidates)
-            for raw_name in component.select_acting(candidates, step=self._step):
+            selected = (
+                component.acting_agent_names()
+                if self._step is None
+                else component.select_acting(candidates, step=self._step)
+            )
+            for raw_name in selected:
                 name = str(raw_name).strip()
                 if name in allowed:
                     names.append(name)

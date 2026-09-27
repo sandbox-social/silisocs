@@ -75,7 +75,7 @@ def _isolate_backend_capability_registries():
     the same process-global maps. Both would otherwise leak a test's throwaway
     backend type into later tests.
     """
-    snapshots = [
+    snapshots: list[tuple[dict, dict]] = [
         (backend_factory._RUNTIME_BACKEND_CLASSES, dict(backend_factory._RUNTIME_BACKEND_CLASSES)),
         (event_semantics._EVENT_SEMANTICS, dict(event_semantics._EVENT_SEMANTICS)),
         (

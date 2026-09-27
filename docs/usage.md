@@ -576,9 +576,10 @@ middle level is the `jobname_format` template from the world config
 (`N${num_agents}_T${num_steps}_${experiment_name}_${run_name}`); the leaf is
 Hydra's job name, which carries the timestamp, so **re-running the same
 parameters creates a new directory rather than overwriting the previous run**.
-Hydra's own composed-config snapshot is written next to the run directory, not
-inside it — `<jobname_format>/configs/<jobname_format>/` (there is no `.hydra/`
-directory; `hydra.output_subdir` is redirected).
+A copy of the redacted effective config is written next to the run directory, not
+inside it — `<jobname_format>/configs/<jobname_format>/`. Hydra's own snapshot is
+not written (`hydra.output_subdir: null`, so no `.hydra/` directory): it would
+carry CLI credentials verbatim.
 
 Setting a non-empty `output_dir` replaces this whole layout with the literal
 path you give — see
@@ -605,7 +606,7 @@ directory above:
 
 | Path | Description |
 |------|-------------|
-| `configs/<jobname_format>/` | Hydra's snapshot: `config.yaml` (composed config), `hydra.yaml`, `overrides.yaml` (the CLI overrides for this run), and a copy of `effective_config.yaml` |
+| `configs/<jobname_format>/` | A copy of `effective_config.yaml` (credentials masked) |
 | `<scenario_name>_<timestamp>.log` | Hydra's per-job log — the runner's Python logging output for this job, named after the Hydra job name |
 
 Both stay outside `output_dir`, so overriding `output_dir` moves the artifact

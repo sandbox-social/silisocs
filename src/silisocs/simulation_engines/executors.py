@@ -66,7 +66,10 @@ class ThreadTurnExecutor:
 
     def close(self) -> None:
         if self._pool is not None:
-            self._pool.shutdown(wait=False)
+            # Wait for in-flight turns (and drop queued ones): an interrupted run
+            # (Ctrl-C / SIGTERM) must not tear down backends and event logs under
+            # turns that are still writing to them. Idle at a normal phase boundary.
+            self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
 
 

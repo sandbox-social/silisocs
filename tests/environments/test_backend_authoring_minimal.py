@@ -8,16 +8,28 @@ checkpoint replay — must stay invisible: the author writes only ``name``,
 
 from __future__ import annotations
 
+import json
+import re
+import sqlite3
 import sys
+import textwrap
 import threading
 import typing
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from silisocs.environments.backends.base import BackendApp, Parameter, app_action
 from silisocs.environments.backends.factory import create_backend_app
+from silisocs.environments.backends.public_goods.app import PublicGoodsApp
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.gm.components.observe import AppObservationComponent
+from silisocs.environments.gm.components.resolve import ParsedActionResolveComponent
+from silisocs.environments.gm.components.social_media.observe import TimelineMakeObservation
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+
+_DOCS = Path(__file__).resolve().parents[2] / "docs" / "backends.md"
 
 
 class Counter(BackendApp):
@@ -154,3 +166,123 @@ def _race_errors() -> list[BaseException]:
     for thread in threads:
         thread.join()
     return errors
+
+
+def test_the_backend_guide_example_runs_verbatim() -> None:
+    """docs/backends.md's "implement a new generic environment" code must work as written."""
+    block = re.search(
+        r"```python\n(\s*from silisocs[^`]*class YourBackendApp[^`]*)```", _DOCS.read_text()
+    )
+    assert block is not None
+    namespace: dict[str, Any] = {}
+    exec(textwrap.dedent(block.group(1)), namespace)
+    app = namespace["YourBackendApp"]()
+    app.initialize(["Ada"])
+    assert app.invoke_action_detailed("act", {"agent_name": "Ada", "value": 2})[0] is True
+    assert app.invoke_action_detailed("act", {"agent_name": "Ada", "value": 0})[0] is False
+    assert app.observe("Ada") == "Your score: 2"
+
+
+class _Fragile(BackendApp):
+    def name(self) -> str:
+        return "fragile"
+
+    def description(self) -> str:
+        return "fragile"
+
+    @app_action
+    def parse(self, agent_name: str) -> str:
+        """Parse something (a bug: invalid JSON from library code).
+
+        Args:
+            agent_name: The acting agent.
+        """
+        return json.loads("{not json")
+
+
+def test_value_error_subclasses_are_bugs_not_rejections() -> None:
+    metrics = SimMetricsCollector.reset()
+    committed, _ = _Fragile().invoke_action_detailed("parse", {"agent_name": "Ada"})
+    assert committed is False
+    assert metrics.counter("backend_action_errors") == 1  # JSONDecodeError is counted
+
+
+def test_committed_log_order_matches_state_order() -> None:
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        app = Counter()
+        app.initialize([f"a{i}" for i in range(32)])
+        with ThreadPoolExecutor(32) as pool:
+            list(
+                pool.map(
+                    lambda i: app.invoke_action_detailed("add", {"agent_name": f"a{i % 32}"}),
+                    range(4000),
+                )
+            )
+        totals = [int(e["data"]["message"].rsplit(" ", 1)[1]) for e in app.iter_committed_events()]
+        per_agent: dict[str, list[int]] = {}
+        for event, total in zip(app.iter_committed_events(), totals, strict=True):
+            per_agent.setdefault(event["source_user"], []).append(total)
+        assert all(seq == sorted(seq) for seq in per_agent.values())
+    finally:
+        sys.setswitchinterval(previous)
+
+
+def test_optional_list_argument_parses_as_a_list() -> None:
+    assert Parameter("x", list[str] | None, None, False).value_from_text("12,34") == ["12", "34"]
+
+
+def test_contribution_amount_is_required() -> None:
+    app = PublicGoodsApp()
+    app.initialize(["A", "B"])
+    committed, message = app.invoke_action_detailed("contribute", {"agent_name": "A"})
+    assert committed is False and "Missing required argument" in message
+
+
+def test_read_only_view_of_a_pre_rank_database(tmp_path: Path) -> None:
+    path = str(tmp_path / "old.db")
+    platform = TwitterLikePlatform(path)
+    platform.create_users([("a", ""), ("b", "")])
+    post_id = platform.create_post("a", "hi")
+    platform.shutdown()
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE recommendations")
+        conn.execute(
+            "CREATE TABLE recommendations (user_id INTEGER, post_id INTEGER, recsys_type TEXT)"
+        )
+        conn.execute("INSERT INTO recommendations VALUES (2, ?, 'twitter')", (post_id,))
+    view = TwitterLikePlatform(path, read_only=True)
+    try:
+        assert [p["id"] for p in view.get_recommendations("b", 5)] == [post_id]
+    finally:
+        view.shutdown()
+
+
+class _LockCheckingBackend(Counter):
+    """Records whether the state lock was held while the framework called in."""
+
+    held: list[bool]
+
+    def parse_and_resolve_action(self, user_name: str, action_data: dict) -> str:
+        self.held.append(self.state_lock._is_owned())  # type: ignore[attr-defined]
+        return "ok"
+
+    def get_timeline_mode(self, *_args: Any, **_kwargs: Any) -> list[dict]:
+        self.held.append(self.state_lock._is_owned())  # type: ignore[attr-defined]
+        return []
+
+    def format_timeline_for_observation(self, timeline: list[dict]) -> str:
+        return ""
+
+
+def test_custom_mode_and_timeline_observe_run_under_the_state_lock() -> None:
+    backend = _LockCheckingBackend()
+    backend.held = []
+    ParsedActionResolveComponent(backend=backend).resolve(
+        active_agent="Ada", action="ACTION TYPE: POST\nTARGET ID:\nCONTENT: hi\n"
+    )
+    TimelineMakeObservation(model=None, agent_names=["Ada"], backend=backend).make_observation(
+        "Ada"
+    )
+    assert backend.held == [True, True]

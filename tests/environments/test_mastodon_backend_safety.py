@@ -12,6 +12,7 @@ import yaml
 from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.backends.mastodon import apps as mastodon_apps
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 
 def _rejected(result: object) -> str:
@@ -208,12 +209,13 @@ def test_mastodon_already_liked_or_boosted_noop_logs_no_event() -> None:
 
 
 def test_mastodon_failed_live_op_leaves_no_committed_row() -> None:
-    """A raising live Mastodon op must not be auto-logged as a committed action.
+    """A raising live Mastodon op is never a committed action.
 
-    The ops re-raise after logging, so the app action reports a typed
-    non-committed result: nothing reached the server, and ``get_state`` embeds
-    the committed history that ``set_state`` replays on restore.
+    A transport/server failure is not the agent's mistake: it is counted as an
+    unexpected backend error (and still leaves no committed row), while a
+    request the server refused as invalid is a plain rejection.
     """
+    metrics = SimMetricsCollector.reset()
 
     class Logger:
         def __init__(self) -> None:
@@ -237,28 +239,33 @@ def test_mastodon_failed_live_op_leaves_no_committed_row() -> None:
     app.perform_operations = True
     app._mastodon_ops = ops
 
-    for action, payload, expected in (
-        (
-            "follow_user",
-            {"agent_name": "Alice Smith", "target_user": "Bob Jones"},
-            "Error trying to follow",
-        ),
-        (
-            "block_user",
-            {"agent_name": "Alice Smith", "target_user": "Bob Jones"},
-            "Error trying to block",
-        ),
-        (
-            "update_profile",
-            {"agent_name": "Alice Smith", "bio": "new bio"},
-            "Error updating profile",
-        ),
+    for action, payload in (
+        ("follow_user", {"agent_name": "Alice Smith", "target_user": "Bob Jones"}),
+        ("block_user", {"agent_name": "Alice Smith", "target_user": "Bob Jones"}),
+        ("update_profile", {"agent_name": "Alice Smith", "bio": "new bio"}),
     ):
         committed, message = app.invoke_action_detailed(action, payload)
         assert committed is False, action
-        assert expected in message, action
+        assert "server unreachable" in message, action
+    assert metrics.counter("backend_action_errors") == 3
     assert logger.events == []
     assert app.count_committed_events() == 0
+
+    # A refused request (unknown account) is a rejection: not counted.
+    class NotFoundError(Exception):
+        pass
+
+    def _missing(*_args: object, **_kwargs: object) -> None:
+        raise NotFoundError("no such account")
+
+    app._mastodon_ops = SimpleNamespace(
+        REJECTED_ERRORS=(NotFoundError,), relationship=lambda _u, _t: {}, follow=_missing
+    )
+    committed, message = app.invoke_action_detailed(
+        "follow_user", {"agent_name": "Alice Smith", "target_user": "Bob Jones"}
+    )
+    assert committed is False and "Error trying to follow" in message
+    assert metrics.counter("backend_action_errors") == 3
 
 
 class _EventLogger:
@@ -292,7 +299,7 @@ def test_mastodon_failed_profile_read_leaves_no_committed_row() -> None:
     )
 
     assert committed is False
-    assert "Error reading profile" in message
+    assert "rate limited" in message
     assert logger.events == []
     assert app.count_committed_events() == 0
 

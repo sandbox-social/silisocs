@@ -336,7 +336,12 @@ Only numeric `aggregated` values are averaged; any other value stays in the
 run's entry and is skipped by the statistics. The built-in evaluators emit a
 count for every action label the run's backends declare and a share for every
 answer of a binary (`Yes`/`No`) or choice (its declared `choices`) probe, so a
-label or answer nobody used reads `0` in that replicate rather than missing.
+label or answer nobody used reads `0` in that replicate rather than missing. A
+metric with no defined value is left out instead of zero-filled (e.g.
+`probe_response_rate` for a run with no probe rows), so it shows in `n_missing`.
+Labels or answers whose metric keys would collide ("C++" and "C", "-1" and "+1")
+each get a short stable hash suffix (`probe_lang_share_c_1a2b3c`), never
+overwriting one another.
 
 ### config.yaml
 

@@ -7,10 +7,11 @@ result, the harness continues, and eventually finishes — many model/tool calls
 policy), so for a harness class the effective turn policy is ``single_action`` around
 one complete harness run.
 
-This class is backend/GM/engine-agnostic: it reads the per-turn :class:`ToolSurface`
-from the action spec (bound by the default action-prompt component), buffers
-observations, answers one-shot questions (probes, seed posts, routing choices) without
-running a turn, snapshots adapter state for checkpoints, and packages the turn into an
+This class is backend/GM/engine-agnostic. A spec carrying the per-turn
+:class:`ToolSurface` (bound by the default action-prompt component) is a turn; any other
+spec (a probe, seed-post request, routing choice) is a one-shot question answered on the
+probe path, so it never drains the buffered observations or enters the harness's own
+memory. It also snapshots adapter state for checkpoints and packages the turn into an
 ``ActionOutput`` whose ``structured['harness_turn']`` payload the shared resolve base
 records. Everything harness-specific lives behind the :class:`HarnessAdapter`.
 """
@@ -19,7 +20,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -31,14 +31,8 @@ from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
 from silisocs.agents.native import history_size
 from silisocs.runtime.language_models import LanguageModel
+from silisocs.runtime.text import match_choice, parse_number
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
-
-# One-shot questions are answered on the probe path (``probe_mode``), never as a harness
-# turn: a turn would drain the buffered observations, write the question into the
-# harness's own memory, and book its tokens as simulation spend.
-_PROBE_OUTPUT_TYPES = frozenset({OutputType.CHOICE, OutputType.STRUCTURED, OutputType.FLOAT})
-_PROBE_TAGS = frozenset({"probe", "structured_probe"})
-_ONE_SHOT_TAGS = _PROBE_TAGS | {"routing", "seed_post"}
 
 
 def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
@@ -53,7 +47,15 @@ def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
 # render order. Concrete agents (FakeHarnessAgent, HermesAgent, ...) declare the ones they
 # use and call this so the harness's identity is seeded from the same declarative persona
 # data native agents use.
-_PERSONA_FIELDS = ("context", "persona_context", "bio", "goal", "style", "instructions")
+_PERSONA_FIELDS = (
+    "context",
+    "persona_context",
+    "world_context",
+    "bio",
+    "goal",
+    "style",
+    "instructions",
+)
 
 
 def compose_persona(explicit: str = "", **persona_fields: Any) -> str:
@@ -73,23 +75,6 @@ def compose_persona(explicit: str = "", **persona_fields: Any) -> str:
             parts.append(text)
     # Deduplicate while preserving order (personas often repeat world context).
     return "\n\n".join(dict.fromkeys(parts))
-
-
-def _match_choice(answer: str, options: list[str]) -> str:
-    """The single option ``answer`` names (whole-word match), or raise ``ValueError``."""
-    lowered = answer.strip().lower()
-    exact = [option for option in options if option.strip().lower() == lowered]
-    if exact:
-        return exact[0]
-    named = [
-        option
-        for option in options
-        if option.strip()
-        and re.search(rf"(?<!\w){re.escape(option.strip().lower())}(?!\w)", lowered)
-    ]
-    if len(named) != 1:
-        raise ValueError(f"Harness probe answer names {len(named)} of {options}: {answer!r}")
-    return named[0]
 
 
 class HarnessAgent(Agent):
@@ -165,21 +150,19 @@ class HarnessAgent(Agent):
     # Acting
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _is_one_shot(action_spec: ActionSpec) -> bool:
-        return action_spec.output_type in _PROBE_OUTPUT_TYPES or action_spec.tag in _ONE_SHOT_TAGS
-
     def act(self, action_spec: ActionSpec) -> ActionOutput:
-        if self._is_one_shot(action_spec):
+        surface = action_spec.extra_args.get("tool_surface")
+        if not isinstance(surface, ToolSurface):
             return self._act_probe(action_spec)
-        request = self._build_turn_request(action_spec)
+        request = self._build_turn_request(action_spec, surface)
         result = self._coerce_turn_result(self._adapter.run_turn(request))
-        return self._turn_to_output(result, request.surface)
+        return self._turn_to_output(result, surface)
 
     async def act_async(self, action_spec: ActionSpec) -> ActionOutput:
-        if self._is_one_shot(action_spec):
+        surface = action_spec.extra_args.get("tool_surface")
+        if not isinstance(surface, ToolSurface):
             return await asyncio.to_thread(self._act_probe, action_spec)
-        request = self._build_turn_request(action_spec)
+        request = self._build_turn_request(action_spec, surface)
         run_turn_async = getattr(self._adapter, "run_turn_async", None)
         if callable(run_turn_async):
             result = self._coerce_turn_result(await run_turn_async(request))
@@ -187,17 +170,11 @@ class HarnessAgent(Agent):
             result = self._coerce_turn_result(
                 await asyncio.to_thread(self._adapter.run_turn, request)
             )
-        return self._turn_to_output(result, request.surface)
+        return self._turn_to_output(result, surface)
 
-    def _build_turn_request(self, action_spec: ActionSpec) -> HarnessTurnRequest:
-        surface = action_spec.extra_args.get("tool_surface")
-        if not isinstance(surface, ToolSurface):
-            raise TypeError(
-                f"Harness agent '{self._name}' got a turn without a Tool Bridge "
-                "(ActionSpec.extra_args['tool_surface']). The GM's action_prompt component "
-                "must bind one for agents declaring `wants_tool_surface` (the default "
-                "component does)."
-            )
+    def _build_turn_request(
+        self, action_spec: ActionSpec, surface: ToolSurface
+    ) -> HarnessTurnRequest:
         return HarnessTurnRequest(
             agent_name=self._name,
             prompt=action_spec.prompt,
@@ -241,8 +218,8 @@ class HarnessAgent(Agent):
                 prompt=action_spec.prompt,
                 options=tuple(action_spec.options),
             )
-            phase = "probe" if action_spec.tag in _PROBE_TAGS else "other"
-            with self._proxy_phase(phase):
+            # One-shot answers are evaluation-style spend, not simulation turns.
+            with self._proxy_phase("probe"):
                 answer = str(run_probe(request) or "")
             return self._probe_answer_to_output(action_spec, answer)
         # Default 'model' mode: answer through our own LanguageModel with a summary of
@@ -271,13 +248,17 @@ class HarnessAgent(Agent):
         """
         output_type = action_spec.output_type
         if output_type == OutputType.CHOICE:
-            choice = _match_choice(answer, [str(option) for option in action_spec.options])
+            choice = match_choice(answer, action_spec.options)
+            if choice is None:
+                raise ValueError(
+                    f"Harness probe answer names none or several of {list(action_spec.options)}: "
+                    f"{answer!r}"
+                )
             return ActionOutput.choice_response(choice, raw=answer)
         if output_type == OutputType.FLOAT:
-            try:
-                value = float(answer.strip())
-            except ValueError as exc:
-                raise ValueError(f"Harness probe answer is not a number: {answer!r}") from exc
+            value = parse_number(answer)
+            if value is None:
+                raise ValueError(f"Harness probe answer has no number: {answer!r}")
             return ActionOutput.float_response(value, raw=answer)
         if output_type == OutputType.STRUCTURED:
             parsed = json.loads(answer)

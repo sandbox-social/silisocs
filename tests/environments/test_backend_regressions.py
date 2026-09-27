@@ -1,4 +1,4 @@
-"""Regression tests for the backend review fixes (SQLite social + in-memory backends)."""
+"""Regression tests for the shipped backends (SQLite social + in-memory backends)."""
 
 from __future__ import annotations
 
@@ -150,10 +150,29 @@ def test_read_only_viewer_never_creates_a_database(tmp_path: Any) -> None:
 
 
 def test_reddit_hot_score_favours_newer_posts() -> None:
-    newer = RedditLikePlatform.reddit_hot_score(5, 0, 1_000_000.0)
-    older = RedditLikePlatform.reddit_hot_score(5, 0, 1_000_000.0 - 36_000)
+    # Recency is the creation episode (sim time), not the wall clock.
+    newer = RedditLikePlatform.reddit_hot_score(5, 0, 2)
+    older = RedditLikePlatform.reddit_hot_score(5, 0, 1)
     assert newer > older
-    assert math.isclose(RedditLikePlatform.reddit_hot_score(0, 0, 45000.0), 1.0)
+    assert math.isclose(RedditLikePlatform.reddit_hot_score(10, 0, 1), 2.0)
+
+
+def test_reddit_posts_record_their_episode(tmp_path: Any) -> None:
+    class _Logger:
+        episode_idx = 4
+
+        def log(self, row: dict) -> None:
+            del row
+
+    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"), action_logger=_Logger())
+    try:
+        app.setup_social_state(agent_names=["Alice"])
+        _call(app, "create_reddit_post", agent_name="Alice", subreddit="general", title="t",
+              content="c")  # fmt: skip
+        with app._platform.get_connection() as conn:
+            assert conn.execute("SELECT episode FROM posts").fetchone()["episode"] == 4
+    finally:
+        app.shutdown()
 
 
 def test_reddit_duplicate_membership_changes_are_not_commits(tmp_path: Any) -> None:

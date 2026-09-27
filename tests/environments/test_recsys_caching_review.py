@@ -20,6 +20,7 @@ from __future__ import annotations
 import sys
 import types
 from collections import Counter
+from typing import Any
 
 import numpy as np
 import pytest
@@ -127,7 +128,7 @@ def test_reddit_rec_embedding_caches_posts_across_updates(monkeypatch):
 
     platform = RedditLikePlatform.__new__(RedditLikePlatform)  # skip DB init
     model = _SpyModel()
-    state = {"type": "twhin", "model": model, "embeddings_cache": {}}
+    state: dict[str, Any] = {"type": "twhin", "model": model, "embeddings_cache": {}}
 
     users = _make_users(3)
     posts = _make_posts(5)
@@ -165,7 +166,7 @@ def test_reddit_rec_embedding_encodes_only_new_posts(monkeypatch):
     posts = _make_posts(3)
     platform._rec_embedding(users, posts, max_posts=3, recsys_state=state)
 
-    new_post = {
+    new_post: dict[str, Any] = {
         "id": 999,
         "user_id": 9999,
         "content": "a brand new post",
@@ -234,7 +235,7 @@ def test_twitter_embeddings_cache_stays_bounded_across_updates(monkeypatch):
     model = _SpyModel()
     # context_recent_posts > 0 so each user's context string changes per step,
     # which is exactly the unbounded-growth scenario the fix targets.
-    state = {
+    state: dict[str, Any] = {
         "type": "twitter",
         "backend": "sentence_transformer",
         "model": model,

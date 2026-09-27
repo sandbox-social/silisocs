@@ -87,6 +87,7 @@ def _run_study_subprocess(study_yaml: Path, tmp_path: Path) -> subprocess.Comple
         capture_output=True,
         text=True,
         timeout=600,
+        check=False,  # callers assert on the return code with the run's output
     )
 
 

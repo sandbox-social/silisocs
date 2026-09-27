@@ -16,7 +16,10 @@ hydra:
     name: ${scenario_name}_${now:%Y-%m-%d_%H-%M-%S}
   run:
     dir: outputs/${scenario_name}/${jobname_format}
-  output_subdir: configs/${jobname_format}
+  # Hydra's own snapshot (config.yaml / hydra.yaml / overrides.yaml) would carry
+  # CLI credentials verbatim; the runtime writes the redacted effective config to
+  # configs/<run dir name>/ instead.
+  output_subdir: null
   # Turns an unresolvable run-dir interpolation (the classic symptom of a scenario
   # world group replacing the base one) into an actionable message.
   callbacks:

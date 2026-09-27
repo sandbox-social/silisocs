@@ -20,6 +20,7 @@ import yaml
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.execution.resume import (
     ResumePlan,
+    discard_abandoned_timeline,
     plan_checkpoint_resume,
     truncate_event_logs,
 )
@@ -89,15 +90,23 @@ def test_non_boolean_auto_resume_is_rejected(tmp_path):
         _plan(tmp_path, _auto(auto_resume="false"))
 
 
-def test_fresh_start_refuses_a_directory_holding_a_prior_run(tmp_path):
+def test_fresh_start_refuses_a_directory_holding_a_prior_runs_data(tmp_path):
     _prior_run(tmp_path, config={"num_steps": 2}, checkpoint_step=None)
-    with pytest.raises(ValueError, match="already holds a run"):
+    (tmp_path / "run_manifest.json").write_text(json.dumps({"status": "failed"}), "utf-8")
+    (tmp_path / "twitter_like.db").write_bytes(b"")
+    with pytest.raises(ValueError, match="ended 'failed' before its first checkpoint"):
         _plan(tmp_path, _auto())
+
+
+def test_a_failed_attempt_that_wrote_no_data_can_be_retried_in_place(tmp_path):
+    _prior_run(tmp_path, config={"num_steps": 2}, checkpoint_step=None)
+    (tmp_path / "run_manifest.json").write_text(json.dumps({"status": "failed"}), "utf-8")
+    assert _plan(tmp_path, _auto()) == ResumePlan()
 
 
 def test_disabled_auto_resume_refuses_a_checkpointed_directory(tmp_path):
     _prior_run(tmp_path, config={"num_steps": 2}, checkpoint_step=1)
-    with pytest.raises(ValueError, match="already holds a run"):
+    with pytest.raises(ValueError, match="already holds a run's data"):
         _plan(tmp_path, _auto(auto_resume=False))
 
 
@@ -106,8 +115,27 @@ def test_branch_child_refuses_a_directory_with_action_events(tmp_path):
     _prior_run(parent, config={"num_steps": 2}, checkpoint_step=1)
     child.mkdir()
     (child / "action_events.jsonl").write_text("{}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="already holds a run"):
-        _plan(child, _auto(source_run=str(parent)))
+    branch = SimpleNamespace(id="b1")
+    with pytest.raises(ValueError, match="relaunch it into a fresh output_dir"):
+        _plan(child, _auto(source_run=str(parent), branch=branch))
+
+
+def test_resuming_a_run_that_already_covers_num_steps_is_refused(tmp_path):
+    _prior_run(tmp_path, config={"num_steps": 2, "seed": 1}, checkpoint_step=2)
+    with pytest.raises(ValueError, match="Nothing to run"):
+        _plan(tmp_path, _auto())
+
+
+def test_run_control_changes_and_new_defaults_do_not_block_auto_resume(tmp_path, caplog):
+    _prior_run(tmp_path, config={"num_steps": 2, "seed": 1}, checkpoint_step=1)
+    config = {
+        "num_steps": 2,
+        "seed": 1,
+        "sim": {"engine": {"control": {"built_in": "stdin"}}, "new_default": True},
+    }
+    with caplog.at_level("WARNING"):
+        assert _plan(tmp_path, _auto(), config=config).start_step == 1
+    assert "sim.new_default" in caplog.text
 
 
 def test_auto_resume_refuses_a_drifted_config(tmp_path):
@@ -131,23 +159,36 @@ def test_auto_resume_allows_extending_the_run(tmp_path):
     assert plan.checkpoint_meta["auto_resumed"] is True
 
 
-def test_in_place_resume_truncates_event_logs_past_the_checkpoint(tmp_path):
-    _prior_run(tmp_path, config={"num_steps": 2, "seed": 1}, checkpoint_step=1)
+def test_discarding_the_abandoned_timeline_truncates_logs_and_later_checkpoints(tmp_path):
+    _prior_run(tmp_path, config={"num_steps": 5, "seed": 1}, checkpoint_step=1)
+    checkpoints = tmp_path / "checkpoints"
+    for later in ("step_3_checkpoint.json", "step_3_objects_0000.jsonl", "step_3_gm_00.db"):
+        (checkpoints / later).write_text("{}", encoding="utf-8")
     rows = [{"episode": None}, {"episode": 0}, {"episode": 1}, {"episode": 2}]
     (tmp_path / "action_events.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    (tmp_path / "probe_events.jsonl").write_text(
+        json.dumps({"episode": 0, "anchor": "run_end"}) + "\n", encoding="utf-8"
     )
     (tmp_path / "prompts_and_responses.jsonl").write_text(
         json.dumps({"episode_idx": -1}) + "\n" + json.dumps({"episode_idx": 1}) + "\n",
         encoding="utf-8",
     )
 
-    _plan(tmp_path, _auto())
+    plan = _plan(tmp_path, _auto(source_run=str(tmp_path), source_step=1))
+    assert plan.in_place
+    # Planning alone changes nothing: the session discards only after restoring.
+    assert (checkpoints / "step_3_checkpoint.json").is_file()
+
+    discard_abandoned_timeline(tmp_path, step=plan.start_step)
 
     kept = (tmp_path / "action_events.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["episode"] for line in kept] == [None, 0]
+    assert (tmp_path / "probe_events.jsonl").read_text(encoding="utf-8") == ""
     prompts = (tmp_path / "prompts_and_responses.jsonl").read_text(encoding="utf-8")
     assert [json.loads(line)["episode_idx"] for line in prompts.splitlines()] == [-1]
+    assert sorted(path.name for path in checkpoints.iterdir()) == ["step_1_checkpoint.json"]
 
 
 def test_truncate_event_logs_covers_per_gm_logs(tmp_path):

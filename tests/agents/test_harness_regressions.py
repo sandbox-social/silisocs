@@ -1,5 +1,5 @@
 # mypy: disable-error-code="arg-type, union-attr, index"
-"""Regression tests for the harness review fixes: Tool Bridge commit accounting and flow
+"""Regression tests for harness agents: Tool Bridge commit accounting and flow
 filtering, one-shot routing (probes / seed posts never run a harness turn), strict probe
 answer parsing, bounded observation buffers, and Model Proxy hardening.
 """
@@ -7,7 +7,9 @@ answer parsing, bounded observation buffers, and Model Proxy hardening.
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -53,22 +55,29 @@ def _turn_spec(surface: ToolSurface) -> ActionSpec:
 
 
 @pytest.mark.parametrize(
-    ("name", "arguments"),
+    ("name", "arguments", "error"),
     [
-        ("no_such_action", {}),  # unknown action
-        ("create_tweet", {}),  # missing required argument
-        ("create_tweet", {"status": "x", "bogus": 1}),  # unexpected argument
-        ("like_tweet", {"post_id": "99999"}),  # backend rejects: no such post
+        ("no_such_action", {}, "unknown-action"),
+        ("create_tweet", {}, "bad-arguments"),  # missing required argument
+        ("create_tweet", {"status": "x", "bogus": 1}, "bad-arguments"),  # unexpected one
     ],
 )
-def test_uncommitted_calls_are_failures_and_counted(
-    twitter: Any, name: str, arguments: dict
+def test_malformed_calls_are_refused_and_counted(
+    twitter: Any, name: str, arguments: dict, error: str
 ) -> None:
     surface = ToolSurface(backend=twitter, agent_name="Alice")
     call = surface.execute(name, arguments)
-    assert not call.ok
-    assert call.error == "not-committed"
+    assert (call.ok, call.error) == (False, error)
     assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 1
+
+
+def test_declined_well_formed_call_is_not_a_failure(twitter: Any) -> None:
+    # A no-op the backend declines (here: no such post) is recorded, not counted: a
+    # healthy harness run must not be flagged degraded for it.
+    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    call = surface.execute("like_tweet", {"post_id": "99999"})
+    assert (call.ok, call.error) == (False, "not-committed")
+    assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 0
 
 
 def test_turn_payload_counts_only_committed_calls(twitter: Any) -> None:
@@ -126,10 +135,12 @@ def test_one_shot_text_never_runs_a_harness_turn(tag: str) -> None:
     assert agent.get_state()["observations"] == ["timeline: Bob posted X"]  # not drained
 
 
-def test_turn_without_tool_bridge_raises() -> None:
-    agent = FakeHarnessAgent(ScriptedLanguageModel(), name="A")
-    with pytest.raises(TypeError, match="Tool Bridge"):
-        agent.act(ActionSpec(prompt="Act.", output_type=OutputType.TEXT))
+def test_any_spec_without_a_tool_bridge_is_one_shot() -> None:
+    # e.g. a custom router or probe with its own tag: answered, never a turn.
+    agent = FakeHarnessAgent(ScriptedLanguageModel(text_response="answer"), name="A")
+    out = agent.act(ActionSpec(prompt="Pick a lane.", output_type=OutputType.TEXT, tag="custom"))
+    assert out.text == "answer"
+    assert agent.adapter.snapshot()["turns"] == 0
 
 
 def _harness_probe(answer: str) -> HarnessAgent:
@@ -154,7 +165,7 @@ def test_choice_probe_matches_whole_words() -> None:
     [
         (OutputType.CHOICE, ("Agree", "Disagree"), "no idea"),
         (OutputType.CHOICE, ("Agree", "Disagree"), "I agree, I disagree"),
-        (OutputType.FLOAT, (), "about 0.7"),
+        (OutputType.FLOAT, (), "no idea at all"),
         (OutputType.STRUCTURED, (), "[1, 2]"),
     ],
 )
@@ -258,6 +269,55 @@ def test_streaming_request_gets_sse_and_upstream_never_streams() -> None:
         assert "stream_options" not in forwarded
     finally:
         upstream.close()
+
+
+def _raw_request(proxy: HarnessModelProxy, headers: str, body: bytes = b"") -> socket.socket:
+    port = int(proxy.base_url.split(":")[2].split("/")[0])
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n{headers}\r\n".encode() + body)
+    return sock
+
+
+def test_a_stalled_client_cannot_block_stop() -> None:
+    proxy = HarnessModelProxy()
+    proxy.start()
+    token = proxy.register_agent("Alice")
+    # Declares 100 bytes, sends 1, and never finishes.
+    sock = _raw_request(proxy, f"Authorization: Bearer {token}\r\nContent-Length: 100\r\n", b"{")
+    try:
+        time.sleep(0.2)
+        started = time.monotonic()
+        proxy.stop()
+        assert time.monotonic() - started < 5
+    finally:
+        sock.close()
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ("", "411"),  # no Content-Length
+        ("Content-Length: -5\r\n", "400"),
+        (f"Content-Length: {64 * 1024 * 1024}\r\n", "413"),
+    ],
+)
+def test_undeclared_or_oversized_bodies_are_refused_unread(headers: str, status: str) -> None:
+    with HarnessModelProxy() as proxy:
+        token = proxy.register_agent("Alice")
+        sock = _raw_request(proxy, f"Authorization: Bearer {token}\r\n{headers}")
+        try:
+            assert sock.recv(64).split()[1].decode() == status
+        finally:
+            sock.close()
+
+
+def test_unknown_token_is_refused_before_the_body_is_read() -> None:
+    with HarnessModelProxy() as proxy:
+        sock = _raw_request(proxy, "Authorization: Bearer nope\r\nContent-Length: 100\r\n")
+        try:
+            assert sock.recv(64).split()[1] == b"401"  # answered without the 100 bytes
+        finally:
+            sock.close()
 
 
 def test_non_object_body_is_a_400() -> None:

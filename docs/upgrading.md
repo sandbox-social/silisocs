@@ -308,7 +308,7 @@ config keeps its behavior.
   dispatchers in `except Exception` and returned `Error performing <action>: ...`
   as an ordinary observation, so a database failure was indistinguishable from a
   rejected like — and `backend_action_errors` stayed at zero while nothing
-  landed. Those handlers now catch only `ValueError`, the platform's language for
+  landed. Those handlers now treat only a plain `ValueError` (or `ActionError`) as
   a legitimate rejection (unknown user, missing post id). Anything else
   increments `backend_action_errors` and re-raises into the engine's per-turn
   isolation: the turn is lost and counted (`agent_turn_failures`), the step
@@ -334,6 +334,10 @@ config keeps its behavior.
 
 - **The `aws` extra was removed.** Nothing in silisocs imports `boto3`; install it
   yourself if your own code needs it. `silisocs[all]` now means every extra.
+- **The `analysis` extra is trimmed to what silisocs imports** (matplotlib,
+  pandas, jinja2). `plotly`, `scipy`, `seaborn`, `powerlaw`, `python-louvain`,
+  `tiktoken` and `ipympl` were a notebook stack nothing in the package used;
+  install them yourself for your own notebooks.
 
 ### Health and telemetry
 
@@ -352,6 +356,11 @@ config keeps its behavior.
   warning, `run_manifest.json`'s `health` block, and `RunArtifact.health`, so a
   run that hits one now ends with a degraded-health warning it did not print
   before.
+- **`probe_failures`** counts probe questions that raised (the row is logged with
+  `probe_error` and no answer); they used to be logged and forgotten.
+- **Resumed runs keep their health.** A resume seeds the collector from the
+  previous `sim_metrics.json`, so counters, usage and episode metrics cover the
+  whole run rather than only the last segment.
 
 ### Runs, checkpoints, and providers
 
@@ -364,13 +373,18 @@ config keeps its behavior.
   branch routers, interventions) are unaffected. Checkpoints older than v7 are
   refused as before.
 - **Output directories (BREAKING).** A fresh run now refuses an `output_dir` that
-  already holds a run (`effective_config.yaml`, checkpoints, or action events)
-  instead of appending to its logs and database; use a new directory or delete the
-  old run. Setting `sim.checkpoint.auto_resume=false` no longer starts fresh inside
-  a used directory. Auto-resume refuses a config that changed since the
-  checkpoints were written, except for `num_steps`, `output_dir` and
-  `sim.checkpoint.*`; continue deliberately with `sim.checkpoint.source_run`. An
-  in-place resume trims event logs back to the checkpoint step. See
+  already holds run *data* (checkpoints, event logs, `prompts_and_responses.jsonl`,
+  or a backend database) instead of appending to its logs and database; use a new
+  directory or delete the old run. A directory holding only a failed attempt's
+  config and manifest is reused. Setting `sim.checkpoint.auto_resume=false` no
+  longer starts fresh inside a used directory. Auto-resume refuses a config that
+  changed since the checkpoints were written, except for `num_steps`,
+  `output_dir`, `sim.checkpoint.*`, `sim.engine.control.*` and interpolated values
+  (a key the old config lacks, e.g. a new default, only warns); continue
+  deliberately with `sim.checkpoint.source_run`. A resume whose checkpoint already
+  covers `num_steps` fails with "Nothing to run" instead of rewriting the run's
+  artifacts. An in-place resume or rewind trims event logs and discards later
+  checkpoints only after the restore succeeds. See
   [Configuration → Fresh start vs resume](configuration.md).
 - **Providers.** `provider: openai` now honours `sim.llm.api_base`.
   `openai_compatible` and keyless presets no longer fall back to `OPENAI_API_KEY`;
@@ -379,8 +393,15 @@ config keeps its behavior.
   only connection errors, timeouts, 408/409/429 and 5xx are retried.
 - **Run status.** Ctrl-C and SIGTERM record `status: interrupted` in
   `run_manifest.json` (they used to record `success`).
-- **Secrets.** API keys are masked in the Hydra `configs/` snapshot and in
-  checkpoint params as well as in `effective_config.yaml`.
+- **Secrets.** Hydra's own snapshot (`config.yaml` / `hydra.yaml` /
+  `overrides.yaml`) is no longer written (`hydra.output_subdir: null`) because it
+  carried CLI credentials verbatim; `configs/<run>/` holds only the redacted
+  `effective_config.yaml`, and a multirun's `multirun.yaml` is redacted when each
+  job starts. Re-enabling `hydra.output_subdir` opts back into an unredacted
+  snapshot. Masking covers any key named like a credential (`api_key`, `token`,
+  `secret`, `password`, `authorization`, ...), URL userinfo and secret query
+  parameters, and checkpoint params. `silisocs.exceptions.ConfigurationError` is
+  now also a `ValueError`.
 - **Stricter config.** Unknown keys under `sim.checkpoint` (and `.save` /
   `.restore`) fail validation; `auto_resume` must be a boolean; `source_step`
   without `source_run` raises; an agent and a game master may no longer share a
@@ -388,50 +409,87 @@ config keeps its behavior.
   the built-in one; `flow_turn_policies` under the `base`/`sequential` step modes
   (which never read it) raises; intervention agent names must exist in the roster.
 
-### Engine and agents
+### Scheduling and turns
 
 - **`fixed_order` is stateless.** Step `s` acts `sequence[s % n]` among the
-  candidates, so per-flow and multi-GM selection no longer skip agents. Its old
-  cursor in a checkpoint is ignored.
+  candidates, so per-flow and multi-GM selection no longer skip agents. It reads the
+  step the engine announces through `gm.update(step=...)`; a custom whole engine
+  that never announces a step gets a clear error instead of `sequence[0]` forever.
+  Its old cursor in a checkpoint is ignored.
 - **Turns.** An empty or `SKIP` output ends the turn under `fixed_count` and
-  `open_ended` (it used to be re-prompted up to the limit). A `next_acting` that
-  selects the same agent twice in one batch raises.
+  `open_ended` (it used to be re-prompted up to the limit); a non-empty structured
+  output counts as one action. A `next_acting` that selects the same agent twice in
+  one batch raises.
 - **Component state.** Restoring a component that saved state but only inherits
   the no-op `set_state()` raises; override both `get_state` and `set_state`.
-- **Persona params.** Standard persona fields the builder offers (`bio`,
-  `username`, `shared_memories`, ...) reach a class only if its constructor
-  declares them; every other key must be accepted, so a typo in `params` fails at
-  build. The shipped agents no longer swallow unknown keys via `**extra_params`.
+- **Routing.** `agent_choice` routing calls run concurrently, bounded by the step's
+  worker limit across all flows. Choice answers (routers, probes, harness probes)
+  share one whole-word matcher, `silisocs.runtime.text.match_choice`: longest option
+  first, never a substring (`"unknown"` no longer matches `no`).
+
+### Agents
+
+- **NativeAgent prompts changed — runs are not reproducible against 0.4.0.** An
+  observation now enters memory only when it scrolls out of the "Recent
+  observations" window (`observation_history`), so the Memory section no longer
+  repeats recent observations; it shows the seeded memories and older observations
+  instead. Prompt text, and therefore sampled actions, differs from 0.4.0 for every
+  NativeAgent (a 3-step scripted `campus_rumor` run's action prompts shrank 22%).
+  A 0.4.0 checkpoint still resumes, but its saved memory already holds the
+  then-recent observations, which may appear twice until they age out.
+- **Agent params.** Keys a class's own `params`/`field_map` name must be accepted
+  by the class, so a typo fails at build; what `persona_pipeline.defaults` and the
+  builder fill in reaches a class only if its constructor declares it. The shipped
+  agents no longer swallow unknown keys via `**extra_params`, and the
+  `election_info` alias is gone — use `world_context`.
 - **`shared_memories` are class-scoped** (they used to leak into every class), and
   seeded memories appear once in a native agent's prompt.
 - **Data files.** A misspelled memory-file name raises instead of becoming literal
-  memory text; `max_records: 0` means zero rows for every source; a seed-post file
-  matching none of the run's agents raises.
+  memory text; `max_records: 0` means zero rows for every source; a `file`
+  seed-post source matching none of the run's agents raises (the `fallback` source
+  generates the missing posts instead).
 - **Custom `MemoryPolicy`** must implement `set_state` (it is abstract now).
 - **FixedAgent** no longer silently rewrites a plan action the backend doesn't
   offer into a different action; the plan action is emitted as written.
-- **OpenClaw harness agents** raise at construction: the live gateway transport is
-  not implemented yet. Hermes and the fake harness are unaffected.
+- **Harness agents.** A tool call counts toward `harness_tool_failures` only when
+  the Tool Bridge refuses it (not an offered tool, bad arguments, reserved or
+  flow-filtered); a well-formed call the backend declines is recorded, not
+  counted. Per-flow `flow_action_filters` now apply to harness tools. Any request
+  without a Tool Bridge is answered as a one-shot question. `probe_mode: harness`
+  raises on an unparseable answer instead of defaulting to the first option. The
+  Model Proxy forwards only to `openai`/`openai_compatible` providers (`scripted` and
+  `disabled` get the scripted upstream); any other provider raises.
+  **OpenClaw** harness agents raise at construction: the live gateway transport is
+  not implemented yet.
 
 ### Backend behavior
 
-- **Rejecting an action.** A backend action that raises `ValueError` (or
-  `ActionError`) is an uncommitted rejection whose message goes to the agent, and
-  is no longer counted in `backend_action_errors`. Omitted optional arguments get
-  the method's own default instead of `None`.
+- **Rejecting an action.** A backend action that raises a plain `ValueError`
+  (exactly that type) or an `ActionError` is an uncommitted rejection whose message
+  goes to the agent, and is not counted. Anything else — including `ValueError`
+  subclasses such as `JSONDecodeError`, which signal bugs — counts in
+  `backend_action_errors`. Omitted optional arguments get the method's own default
+  instead of `None`.
+- **Locking.** The framework serializes every action, every in-memory observation,
+  custom-mode `parse_and_resolve_action`, and social timeline observation through
+  one backend state lock, and writes the committed log in commit order. A custom
+  backend needs no lock of its own.
 - **Social backends.** Recommendations keep the recommender's rank order and drop
   muted/blocked authors; two agents whose names map to the same username raise at
-  setup (they used to share an account); Reddit's hot score now favours newer
-  posts; unfollow/leave/join no-ops are no longer logged as commits; SQL `LIMIT`s
-  are clamped to 1–100.
+  setup (they used to share an account); Reddit's hot-score recency is the post's
+  creation episode (sim time, replay-stable) rather than wall-clock age;
+  unfollow/leave/join no-ops are no longer logged as commits; SQL `LIMIT`s are
+  clamped to 1–100.
 - **Reference backends.** `resource_market` produces only declared resources in
   whole quantities; `messaging` delivers a message to others at the next round;
   `virtual_space` events are visible only in their room; `public_goods` accepts
-  whole tokens and rejects contributions after `num_rounds`.
+  whole tokens, requires an explicit `amount`, and rejects contributions after
+  `num_rounds`.
 - **Mastodon.** Credentials are written to `MASTODON_CREDENTIALS_DIR` (default
   `~/.config/silisocs/mastodon`, mode 0600), never to the working directory or the
-  log; media attachments require an explicit `media_dir`; the `loguru` dependency
-  was dropped from the `mastodon` extra.
+  log; media attachments require an explicit `media_dir`; transport, auth and
+  server failures are counted instead of reported as agent rejections; the
+  `loguru` dependency was dropped from the `mastodon` extra.
 
 ### Studies
 
@@ -439,13 +497,24 @@ config keeps its behavior.
   `max_concurrent`, `timeout_seconds`, `scenarios`) raise; overrides of
   planner-owned keys (`seed`, `output_dir`, `run_name`, `experiment_name`, with or
   without `+`/`++`) raise; duplicate run ids or output directories raise.
-- **Summaries.** A metric a run did not report counts as zero where the evaluator
-  declares its vocabulary, and every stat carries `n_missing`; same-named metrics
-  from two evaluators are namespaced `<eval_id>/<name>` instead of averaged.
-- **Retries.** A failed run directory without a checkpoint is moved aside to
-  `<dir>.stale-<timestamp>` before the retry; an evaluator counts as successful
-  only if it exits 0 and writes its output.
-- **Choice probes** match whole option names, longest first.
+- **Overrides.** Merged override maps keep the longest `+`/`++` prefix any layer
+  used for a key, and the most specific layer is emitted last. Relative study
+  output directories (default layout and `output_root_override`) resolve against
+  `--repo-root`, not a condition's `working_directory`.
+- **Summaries.** The built-in evaluators emit their full label vocabulary, so a
+  count a run did not reach is a real zero; every summary stat carries
+  `n_missing`; same-named metrics from two evaluators are namespaced
+  `<eval_id>/<name>` instead of averaged; metric keys that would collide get a
+  short hash suffix; `probe_response_rate` is omitted (not 0) for a run with no
+  probe rows; records for runs no longer in `study.yaml` are left out.
+- **Retries and stopping.** A failed run directory without a checkpoint is moved
+  aside to `<dir>.stale-<timestamp>` before the retry; an evaluator counts as
+  successful only if it exits 0 and writes its output; stopping a study (SIGTERM)
+  or a timeout stops every run's process group (TERM, grace, then KILL).
+  `silisocs-study run`/`organize` need a filesystem that supports `flock` for
+  `generated/`.
+- **Probes.** Choice probes match whole option names, longest first;
+  `NumericRatingProbe` reads decimals and negative numbers (`7.5`, `-3`).
 
 ### Studio
 
@@ -455,6 +524,13 @@ config keeps its behavior.
   printed URL in the browser; scripts send `Authorization: Bearer <token>`.
   Requests must also use an allowed `Host` (add names with `--allow-host`) and
   carry no foreign `Origin`. See [Studio → Access control](studio.md#access-control).
+- **Viewers.** Studio builds a platform viewer only from a backend class that is
+  installed or in a connected repository, never from a class path a run manifest
+  names; embedded viewers load sandboxed under a per-session capability URL.
+- **One Studio per state directory** (a second one fails with a clear error); the
+  session cookie is named per port, so Studios on different ports no longer log
+  each other out. Every launch writes Hydra's `configs/` into its own output
+  directory.
 
 ### Analysis
 

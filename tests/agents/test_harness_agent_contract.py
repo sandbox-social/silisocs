@@ -146,7 +146,9 @@ def test_tool_surface_backend_exception_becomes_result(monkeypatch: Any, twitter
     call = surface.execute("create_tweet", {"status": "x"})
     assert not call.ok
     assert "backend exploded" in call.result
-    assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 1
+    # Counted once, by the backend's own error boundary (as for a native turn).
+    assert SimMetricsCollector.get().counter("backend_action_errors") == 1
+    assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 0
 
 
 # --------------------------------------------------------------------------- #

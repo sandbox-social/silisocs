@@ -76,7 +76,17 @@ Every `run` invocation appends its records to the append-only
 `study_enriched.yaml`, and `organized/` from **every** run's latest record in that
 log (under a lock on `generated/`). So a filtered `run` (`--only-condition c2`),
 or parallel Slurm/submitit tasks, add to the study instead of replacing it.
-`plan.json` and `run_study.sh` always describe the whole unfiltered plan.
+Records of runs the current `study.yaml` no longer plans (a removed seed or
+condition) are left out, and a torn last line (a writer killed mid-append) is
+skipped with a warning. `plan.json` and `run_study.sh` always describe the whole
+unfiltered plan. The lock is an `flock` on `generated/.lock`; on a filesystem
+without flock support (e.g. Lustre mounted without `flock`), `run` stops with a
+clear error before launching anything.
+
+Stopping a study (`Ctrl-C`, `SIGTERM` — how Studio's **Stop** ends it) stops
+every live run and evaluator: each runs in its own process group, which gets
+`SIGTERM`, a 10-second grace, then `SIGKILL`. A timed-out run is stopped the
+same way.
 
 ### Selection filters
 
@@ -181,8 +191,11 @@ before you spend anything.
 How override maps become Hydra tokens:
 
 - Layers merge `run_defaults` → hypothesis → condition, matched by config path
-  (so a condition's `++sim.x` replaces a default `sim.x`), and are emitted in
-  that order, most specific last — Hydra keeps the last value of a path.
+  (so a condition's `sim.x` replaces a default `++sim.x`), and are emitted in
+  that order, most specific last — Hydra keeps the last value of a path. The
+  merged key keeps the longest `+`/`++` prefix any layer used for that path, so
+  re-setting a key that only `+` can add stays valid; a `~` deletion is emitted
+  as written.
 - Values keep their YAML type: a string such as `"true"`, `"123"`, `"café"`, or
   `"a, b"` reaches the run as that exact string (it is quoted in Hydra's
   grammar), and dict keys must be plain identifiers Hydra would not retype.
@@ -297,10 +310,11 @@ uv run silisocs-study --study experiments/studies/my_study run --force
 
 Resume applies only to runs with a deterministic planned output directory (the
 default `experiments/studies/{study_id}/runs/...` layout or an explicit
-`output_root_override`), resolved against the run's `working_directory` exactly
-as the runner resolves it. Failed or timed-out runs never write a marker, so
-they re-run automatically. A timed-out or interrupted run is killed together
-with every process it spawned.
+`output_root_override`). A relative output directory — the default layout or an
+`output_root_override` — resolves against `--repo-root`, never a condition's
+`working_directory`, and is passed to the runner as an absolute path, so one
+study keeps one tree. Failed or timed-out runs never write a marker, so they
+re-run automatically.
 
 The runtime refuses a fresh start into a non-empty output directory, and resumes
 one that holds a checkpoint. So before launching a pending run whose planned

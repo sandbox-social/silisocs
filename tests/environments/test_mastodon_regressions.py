@@ -1,4 +1,4 @@
-"""Regression tests for the Mastodon review fixes (dry-run / fake ops; no server)."""
+"""Regression tests for the Mastodon backend (dry-run / fake ops; no server)."""
 
 from __future__ import annotations
 

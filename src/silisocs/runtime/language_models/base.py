@@ -11,6 +11,7 @@ from silisocs.runtime.types import ToolCall
 DEFAULT_MAX_TOKENS = 1200
 DEFAULT_TERMINATORS: Collection[str] | None = ()
 DEFAULT_TIMEOUT_SECONDS = 60.0
+_TURN_FIELDS = ("agent_name", "episode_idx", "phase", "tag")
 
 
 class InvalidResponseError(RuntimeError):
@@ -154,6 +155,20 @@ class LanguageModel(ABC):
         """Async twin of :meth:`sample_structured`; default runs it on a helper thread."""
         return await asyncio.to_thread(self.sample_structured, prompt, schema, **kwargs)
 
+    # --- Per-turn runtime context -------------------------------------------
+    # The engine stamps each turn's identity (agent, episode, phase, tag) on the
+    # model before the turn and clears it after. It lives per thread AND per
+    # asyncio task (see ContextLocal), never on the shared model object, so
+    # concurrent turns cannot read each other's. Providers read it with
+    # ``runtime_context()``; nothing needs overriding.
+
+    @property
+    def _turn_context(self) -> "ContextLocal":
+        local = self.__dict__.get("_turn_local")
+        if local is None:  # created lazily: subclasses need not call super().__init__
+            local = self.__dict__.setdefault("_turn_local", ContextLocal())
+        return local
+
     def set_runtime_context(
         self,
         *,
@@ -162,10 +177,29 @@ class LanguageModel(ABC):
         phase: str | None = None,
         action_tag: str | None = None,
     ) -> None:
-        del agent_name, episode_idx, phase, action_tag
+        """Stamp the current thread/task's turn context (``None`` leaves a field as is)."""
+        turn = self._turn_context
+        if agent_name is not None:
+            turn.agent_name = str(agent_name)
+        if episode_idx is not None:
+            turn.episode_idx = int(episode_idx)
+        if phase is not None:
+            turn.phase = str(phase)
+        if action_tag is not None:
+            turn.tag = str(action_tag)
 
     def clear_runtime_context(self) -> None:
-        return
+        """Clear only the current thread/task's turn context."""
+        turn = self._turn_context
+        for attr in _TURN_FIELDS:
+            delattr(turn, attr)
+
+    def runtime_context(self) -> dict[str, Any]:
+        """The current thread/task's turn context: any of ``agent_name``,
+        ``episode_idx``, ``phase``, ``tag`` that the engine set.
+        """
+        turn = self._turn_context
+        return {attr: getattr(turn, attr) for attr in _TURN_FIELDS if hasattr(turn, attr)}
 
 
 class NoLanguageModel(LanguageModel):

@@ -192,4 +192,6 @@ def test_probe_metrics_aggregated_without_responses(tmp_path: Path) -> None:
     payload = _build_payload("probe_metrics", [], run_dir)
 
     assert payload["aggregated"]["total_probe_events"] == 0
-    assert payload["aggregated"]["probe_response_rate"] == 0.0
+    # No probe rows means no rate: missing (n_missing in the summary), never a 0
+    # that would drag the cross-replicate mean down.
+    assert "probe_response_rate" not in payload["aggregated"]

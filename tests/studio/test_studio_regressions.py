@@ -149,7 +149,28 @@ def test_job_stream_ends_with_done_and_resumes_the_log(tmp_path):
     body = studio_client(app).get("/api/jobs/done/stream?log_offset=4").text
 
     assert '"line": "new"' in body and '"line": "old"' not in body
+    assert "id: 8\nevent: log_line" in body  # each line's id is the offset after it
     assert body.rstrip().splitlines()[-2] == "event: done"
+
+    # A reconnecting EventSource resumes after the last event it saw.
+    resumed = studio_client(app).get("/api/jobs/done/stream", headers={"Last-Event-ID": "4"}).text
+    assert '"line": "new"' in resumed and '"line": "old"' not in resumed
+
+
+def test_a_huge_log_is_streamed_in_bounded_chunks(tmp_path):
+    from silisocs.studio.jobs import JobEventTail
+
+    run = _run(tmp_path, "demo/run-1")
+    app = _app(tmp_path)
+    line = "x" * 1023 + "\n"
+    app.state.studio.jobs.store.insert(_job(tmp_path, "big", run, log=line * 1024))  # 1 MiB
+    tail = JobEventTail(app.state.studio.jobs.store, "big")
+
+    first = tail.poll()
+    assert 0 < sum(item["event"] == "log_line" for item in first) <= 256
+    assert not tail.done  # the rest arrives over later polls
+    while not tail.done:
+        tail.poll()
 
 
 def test_launch_output_must_stay_inside_the_output_root(tmp_path):

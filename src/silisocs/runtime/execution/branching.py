@@ -9,6 +9,7 @@ any backend implementation.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,16 +25,30 @@ from silisocs.runtime.checkpointing import (
     load_checkpoint_file,
     resolve_checkpoint_source,
 )
+from silisocs.runtime.execution.config_drift import config_drift, interpolated_paths, under
 
-_LAUNCHER_OWNED_PATHS = (
-    "output_dir",
-    "seed",
-    "hydra",
-    "sim.checkpoint.source_run",
-    "sim.checkpoint.source_step",
-    "sim.checkpoint.auto_resume",
-    "sim.checkpoint.branch",
-    "sim.engine.control",
+# Config keys the branch launcher sets on every child (Studio strips them from the
+# parent's argv before appending its own); a user override may not touch them.
+LAUNCHER_MANAGED_KEYS = frozenset(
+    {
+        "output_dir",
+        "hydra",
+        "hydra.run.dir",
+        "seed",
+        "sim.checkpoint.source_run",
+        "sim.checkpoint.source_step",
+        "sim.checkpoint.auto_resume",
+        "sim.engine.control.built_in",
+        "sim.engine.control.control_file",
+        "sim.engine.control.start_paused",
+        "sim.checkpoint.branch.id",
+        "sim.checkpoint.branch.group_id",
+        "sim.checkpoint.branch.parent_run_id",
+        "sim.checkpoint.branch.checkpoint_step",
+        "sim.checkpoint.branch.mode",
+        "sim.checkpoint.branch.continuation_seed",
+        "sim.checkpoint.branch.override_keys",
+    }
 )
 # Paths a child may differ from its parent in without a user override: run
 # identity, checkpoint cadence/ancestry, and run control are launcher concerns.
@@ -48,7 +63,7 @@ _LINEAGE_FIELDS = (
     "override_keys",
 )
 _OVERRIDE_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\]-]*$")
-_MISSING = object()
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -103,10 +118,6 @@ def override_key(override: str) -> str:
     return key
 
 
-def _under(path: str, root: str) -> bool:
-    return path == root or path.startswith(f"{root}.")
-
-
 def _validate_overrides(overrides: tuple[str, ...]) -> None:
     """Validate override syntax while leaving compatibility to runtime contracts."""
     seen: set[str] = set()
@@ -116,7 +127,7 @@ def _validate_overrides(overrides: tuple[str, ...]) -> None:
             raise ValueError(f"Branch override {key!r} is assigned more than once")
         seen.add(key)
         # An ancestor (``sim.checkpoint={...}``) would reassign owned paths too.
-        if any(_under(key, path) or _under(path, key) for path in _LAUNCHER_OWNED_PATHS):
+        if any(under(key, path) or under(path, key) for path in LAUNCHER_MANAGED_KEYS):
             raise ValueError(f"Branch override {key!r} is managed by the branch launcher")
 
 
@@ -421,38 +432,9 @@ def validate_runtime_branch_compatibility(
         )
 
 
-def _leaves(node: Any, path: str = "") -> dict[str, Any]:
-    if not isinstance(node, Mapping) or not node:
-        return {path: node}
-    leaves: dict[str, Any] = {}
-    for key, value in node.items():
-        leaves.update(_leaves(value, f"{path}.{key}" if path else str(key)))
-    return leaves
-
-
-def _config_drift(
-    cfg: DictConfig, parent: Mapping[str, Any], child: Mapping[str, Any], exempt: list[str]
-) -> list[str]:
-    """Return config paths that differ from the parent without a declared override.
-
-    Interpolated values are skipped: they derive from paths compared directly.
-    """
-    derived = {
-        path
-        for path, value in _leaves(OmegaConf.to_container(cfg, resolve=False)).items()
-        if isinstance(value, str) and "${" in value
-    }
-    parent_leaves, child_leaves = _leaves(parent), _leaves(child)
-    return sorted(
-        path
-        for path in parent_leaves.keys() | child_leaves.keys()
-        if parent_leaves.get(path, _MISSING) != child_leaves.get(path, _MISSING)
-        and path not in derived
-        and not any(_under(path, root) for root in exempt)
-    )
-
-
 def _fired_interventions(config: Mapping[str, Any], step: int) -> list[Any]:
+    # Kept alongside the drift check: a declared ``interventions`` override exempts
+    # the whole list from it, yet entries that already fired must still match.
     return [
         entry
         for entry in config.get("interventions") or []
@@ -485,7 +467,13 @@ def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str
         *(["seed"] if branch.mode == "resample" else []),
         *(str(key).split("[", 1)[0] for key in branch.override_keys or []),
     ]
-    drift = _config_drift(cfg, parent, child, exempt)
+    drift, added = config_drift(parent, child, exempt=exempt, derived=interpolated_paths(cfg))
+    if added:
+        _LOGGER.warning(
+            "Branch config has keys its parent's effective config lacks (likely new "
+            "defaults from a silisocs upgrade): %s",
+            ", ".join(added),
+        )
     if drift:
         raise ValueError(
             "Branch config differs from its parent's effective config without a declared "

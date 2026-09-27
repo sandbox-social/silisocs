@@ -18,6 +18,7 @@ from silisocs.environments.backends.base import (
     PlatformBackedSocialApp,
     VisualizerSpec,
     app_action,
+    is_action_rejection,
     record_invalid_action_target,
     record_unexpected_action_error,
 )
@@ -212,9 +213,10 @@ class RedditLikeApp(PlatformBackedSocialApp):
 
         # Subscribe agents to subreddits based on role.
         sub_count = 0
-        for sub_cfg in subreddit_configs:
-            if not isinstance(sub_cfg, dict):
-                sub_cfg = {"name": str(sub_cfg), "roles": "all"}
+        for raw_cfg in subreddit_configs:
+            sub_cfg = (
+                raw_cfg if isinstance(raw_cfg, dict) else {"name": str(raw_cfg), "roles": "all"}
+            )
             sub_name = _subreddit_name(sub_cfg)
             allowed_roles = sub_cfg.get("roles", "all")
             if isinstance(allowed_roles, str) and allowed_roles != "all":
@@ -369,12 +371,12 @@ class RedditLikeApp(PlatformBackedSocialApp):
                 # Treat reply as a comment on a post
                 return self.create_comment(user_name, numeric_target, content)
             return f"Unknown action type: {action_type}"
-        except ValueError as e:
-            # The platform's language for a legitimate rejection (unknown user,
-            # missing post/comment): the agent sees the message, nothing is counted.
-            self._print(f"Error resolving action {action_type}: {e}", color="red")
-            return f"Error performing {action_type}: {e}"
         except Exception as e:
+            if is_action_rejection(e):
+                # A legitimate rejection (unknown user, missing post/comment): the
+                # agent sees the message, nothing is counted.
+                self._print(f"Error resolving action {action_type}: {e}", color="red")
+                return f"Error performing {action_type}: {e}"
             # Anything else (a DB error, a refactor's AttributeError) is a real
             # failure: count it at the boundary, then let the engine's turn
             # isolation handle it instead of disguising it as an observation.
@@ -470,7 +472,9 @@ class RedditLikeApp(PlatformBackedSocialApp):
         """
         actor_display_name = str(agent_name)
         username = self._get_username(agent_name)
-        post_id = self._platform.create_post(username, subreddit, title, content)
+        post_id = self._platform.create_post(
+            username, subreddit, title, content, episode=self.current_episode()
+        )
         result_msg = f'{actor_display_name} posted in r/{subreddit} (ID: {post_id}): "{title}"'
         self._print(result_msg, emoji="📝")
         self._log_action_event(

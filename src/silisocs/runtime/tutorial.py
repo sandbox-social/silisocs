@@ -96,7 +96,6 @@ def _demo_overrides(output_dir: Path, hydra_dir: Path) -> list[str]:
         "env.gm.components.initialize.params.graph.base_followership_probability=1.0",
         f"output_dir={output_dir}",
         f"hydra.run.dir={hydra_dir}",
-        "hydra.output_subdir=configs",
     ]
 
 

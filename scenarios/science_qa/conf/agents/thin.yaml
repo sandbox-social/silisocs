@@ -27,7 +27,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     science_communicator:
@@ -47,7 +46,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     curious_learner:
@@ -71,7 +69,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     skeptic:
@@ -91,7 +88,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
 shared_memories:

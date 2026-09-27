@@ -1,4 +1,4 @@
-"""Regression tests for the engine-layer review fixes.
+"""Regression tests for the engine layer: executors, scheduling, turns, routers.
 
 Covers: the asyncio executor's helper-thread capacity, duplicate acting names,
 empty-output turn termination, peak ``requested_workers`` telemetry, branch
@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -116,6 +117,24 @@ def test_asyncio_turn_that_cancels_itself_is_isolated() -> None:
     assert SimMetricsCollector.get().counter("agent_turn_failures") == 2
 
 
+def test_threads_turn_raising_cancelled_error_is_isolated() -> None:
+    # A thread-pool future re-raises asyncio.CancelledError (a BaseException)
+    # verbatim; it must be a counted turn failure there too, not abort the step.
+    class _CancellingPolicy:
+        name = "cancelling"
+
+        def run(self, **kwargs: Any) -> str:
+            if kwargs["agent"].name == "a":
+                raise asyncio.CancelledError
+            return "ok"
+
+    SimMetricsCollector.reset()
+    engine = RuntimeEngine(turn_policy=_CancellingPolicy())  # type: ignore[arg-type]
+    result = _step(engine, [_GM("gm")], [_Agent("a"), _Agent("b")])
+    assert result.failed_turns == ("gm::a",)
+    assert SimMetricsCollector.get().counter("agent_turn_failures") == 1
+
+
 def test_threads_executor_reuses_its_pool_across_steps() -> None:
     engine = RuntimeEngine()
     gm, agents = _GM("gm"), [_Agent("a"), _Agent("b")]
@@ -191,6 +210,46 @@ def test_broken_router_fails_the_step_after_other_flows_finish(
     assert g1.resolved == ["b"] and g2.resolved == ["b"]
 
 
+def test_routing_calls_share_one_bound_across_concurrent_flows() -> None:
+    from silisocs.simulation_engines.scheduling import _bounded_calls
+
+    run_calls = _bounded_calls(2)
+    lock, active, peak = threading.Lock(), [0], [0]
+
+    def call() -> int:
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.02)
+        with lock:
+            active[0] -= 1
+        return 1
+
+    # Two flows routing at once, four agents each: at most two calls in flight overall.
+    flows = [
+        threading.Thread(target=run_calls, args=({str(i): call for i in range(4)},))
+        for _ in range(2)
+    ]
+    for flow in flows:
+        flow.start()
+    for flow in flows:
+        flow.join()
+    assert peak[0] == 2
+
+
+def test_engine_hands_routers_the_phase_bounded_runner() -> None:
+    seen: list[Any] = []
+
+    def to_g1(agents: Any, gms: Any, ctx: Any) -> dict[str, str]:
+        seen.append(ctx.run_calls({agent.name: (lambda: "g1") for agent in agents}))
+        return {agent.name: "g1" for agent in agents}
+
+    tags = {"a": "fa", "b": "fb"}
+    gms = [_GM("g1", tags=tags), _GM("g2")]
+    _step(_branch_engine(MultiGMStepStrategy, to_g1), gms, [_Agent("a"), _Agent("b")])
+    assert seen == [{"a": "g1"}]
+
+
 # ------------------------------------------------------------------ turn policies
 
 
@@ -202,6 +261,17 @@ def test_empty_output_ends_the_turn(policy: Any) -> None:
     result = _step(RuntimeEngine(turn_policy=policy), [_GM("gm")], [agent])
     assert agent.acted == 2  # not re-prompted after the empty output
     assert not result.degraded
+
+
+def test_structured_output_counts_as_an_action() -> None:
+    class _Structured(_Agent):
+        def act(self, action_spec: ActionSpec) -> ActionOutput:
+            self.acted += 1
+            return ActionOutput.structured_response({"move": "cooperate"})
+
+    agent = _Structured("a")
+    _step(RuntimeEngine(turn_policy=FixedCountTurnPolicy(count=3)), [_GM("gm")], [agent])
+    assert agent.acted == 3
 
 
 # ------------------------------------------------------------------ interventions

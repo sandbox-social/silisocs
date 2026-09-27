@@ -112,7 +112,6 @@ persona_pipeline:
             I tried. I really tried. My image is blurry and there are so many stars I don't know which one is the comet. I think I can see a smudge? Is that it? Using a 6-inch Dob, phone camera, no tracking. What am I doing wrong?
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

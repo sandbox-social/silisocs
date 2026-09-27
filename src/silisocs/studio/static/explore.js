@@ -450,7 +450,7 @@ function initExplore(config) {
 
   /* ---- live convergence (same scenes for a running artifact) ---- */
   function setupLive() {
-    const terminal = (status) => ["success", "failed", "error"].includes(status);
+    const terminal = (status) => status !== "running";
     if (terminal(capabilities.artifact.status) || !liveBadge) { liveBadge?.remove(); return; }
     liveBadge.hidden = false;
     let fingerprint = capabilities.artifact.fingerprint;

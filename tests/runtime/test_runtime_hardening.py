@@ -74,6 +74,58 @@ def test_redaction_covers_overrides_headers_and_url_passwords() -> None:
     assert redacted["api_base"] == f"https://user:{REDACTED}@proxy.local/v1"
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "+sim.llm.extra_kwargs.default_headers.Authorization=Bearer sk-HDR999",
+            f"+sim.llm.extra_kwargs.default_headers.Authorization={REDACTED}",
+        ),
+        ('sim.llm.api_key="sk,11"', f"sim.llm.api_key={REDACTED}"),
+        (
+            'seed=1,sim.llm.api_key="sk,11",num_steps=2',
+            f"seed=1,sim.llm.api_key={REDACTED},num_steps=2",
+        ),
+        ("https://TOKEN123@host/v1", f"https://{REDACTED}@host/v1"),
+        (
+            "https://h/v1?api_key=sk1&model=m&key=sk2",
+            f"https://h/v1?api_key={REDACTED}&model=m&key={REDACTED}",
+        ),
+        ("sim.llm.name=gpt,seed=2", "sim.llm.name=gpt,seed=2"),
+    ],
+)
+def test_override_and_url_values_are_masked_whole(text: str, expected: str) -> None:
+    assert redact_secrets(text) == expected
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token",
+        "password",
+        "secret",
+        "access_token",
+        "client_secret",
+        "openai_api_key",
+        "OPENAI_API_KEY",
+        "apiKey",
+        "api-key",
+        "x-api-key",
+        "Authorization",
+        "key",
+    ],
+)
+def test_credential_named_keys_are_masked(key: str) -> None:
+    assert redact_secrets({"env": {key: "sk-live"}}) == {"env": {key: REDACTED}}
+
+
+@pytest.mark.parametrize(
+    "key", ["max_tokens", "token_budget", "keep_finished", "key_field", "tokens", "monkey"]
+)
+def test_ordinary_config_keys_are_not_masked(key: str) -> None:
+    assert redact_secrets({key: "value"}) == {key: "value"}
+
+
 def test_resaving_a_sharded_step_drops_the_old_manifest_first(tmp_path: Path) -> None:
     strategy = ShardedCheckpointSaveStrategy()
     payload = {"step": 1, "objects": {"a": {"state": {}}}}

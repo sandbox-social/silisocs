@@ -37,6 +37,7 @@ def validate_scenario(world_root: Path | str) -> ValidationResult:
         [sys.executable, "-m", "silisocs.runtime.config_dry_run", "--config-path", str(conf_path)],
         capture_output=True,
         text=True,
+        check=False,  # the return code is the result
     )
     return ValidationResult(
         ok=result.returncode == 0,
@@ -51,6 +52,7 @@ def validate_study(study_root: Path | str) -> ValidationResult:
         [sys.executable, "-m", "silisocs.studies.run_study", "--study", str(study_root), "plan"],
         capture_output=True,
         text=True,
+        check=False,  # the return code is the result
     )
     return ValidationResult(
         ok=result.returncode == 0,

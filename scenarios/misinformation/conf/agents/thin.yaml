@@ -47,7 +47,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
 shared_memories:

@@ -16,6 +16,7 @@ from silisocs.runtime.class_loading import (
 from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
+from silisocs.runtime.class_loading import slot_parts
 
 
 class GameMasterInitializer(InitializeComponent):
@@ -141,15 +142,12 @@ def build_game_master_initializer(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> GameMasterInitializer:
     """Build a GM-owned initializer from one GM spec's initializer slot."""
-    cfg = dict(slot_cfg or {})
-    if not cfg:
+    if not slot_cfg:
         raise ValueError("Native GameMaster requires an explicit initializer slot.")
-    class_path = str(cfg.get("class_path") or "").strip()
-    params = dict(cfg.get("params") or {})
+    built_in, class_path, params = slot_parts(slot_cfg)
     if class_path:
         initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
     else:
-        built_in = str(cfg.get("built_in") or "").strip()
         built_ins: dict[str, type[GameMasterInitializer]] = {
             "none": NoOpGameMasterInitializer,
             "disabled": NoOpGameMasterInitializer,
@@ -174,13 +172,11 @@ def build_game_master_initializer_strategy(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> GameMasterInitializerStrategy:
     """Build the engine-level GM initialization strategy."""
-    cfg = dict(slot_cfg or {})
-    class_path = str(cfg.get("class_path") or "").strip()
-    params = dict(cfg.get("params") or {})
+    built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
         strategy = _instantiate_with_supported_kwargs(_load_class(class_path), params)
     else:
-        built_in = str(cfg.get("built_in") or "default").strip()
+        built_in = built_in or "default"
         built_ins: dict[str, type[GameMasterInitializerStrategy]] = {
             "default": DefaultGameMasterInitializerStrategy,
             "none": NoOpGameMasterInitializerStrategy,

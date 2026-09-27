@@ -23,7 +23,7 @@ _MIN_PYTHON = (3, 11)
 # extra name -> (import names to probe, what the extra unlocks)
 _EXTRAS = {
     "studio": (("fastapi", "jinja2", "uvicorn"), "Studio visual workspace"),
-    "analysis": (("plotly",), "notebooks and extended statistical analysis"),
+    "analysis": (("matplotlib", "pandas"), "evaluation plots, reports, and pandas exports"),
     "mastodon": (("mastodon",), "live Mastodon backend"),
     "concordia": (("concordia",), "Concordia compatibility bridge"),
 }

@@ -708,7 +708,7 @@ def test_openai_runtime_context_isolated_per_task() -> None:
         model.set_runtime_context(agent_name=tag)
         await asyncio.sleep(0.01)
         try:
-            return str(model._local.agent_name)
+            return str(model.runtime_context()["agent_name"])
         finally:
             model.clear_runtime_context()
 

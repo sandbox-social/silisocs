@@ -30,6 +30,7 @@ import yaml
 # Environment
 from dotenv import find_dotenv, load_dotenv
 from hydra.core.hydra_config import HydraConfig
+from hydra.types import RunMode
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.agents.harness.runtime import (
@@ -40,6 +41,7 @@ from silisocs.agents.harness.runtime import (
 from silisocs.agents.memory import build_memory_policy
 from silisocs.evaluations.probes.deployment import DefaultProbeRunner
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
+from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.agents import build_agent_initializer
 from silisocs.initialization.game_masters import build_game_master_initializer_strategy
 from silisocs.initialization.simulation import build_simulation_initializer
@@ -76,10 +78,12 @@ from silisocs.runtime.construction.models import build_deduped_models, build_glo
 from silisocs.runtime.execution.branching import apply_branch_seed as _apply_branch_seed
 from silisocs.runtime.execution.branching import branch_lineage as _branch_lineage
 from silisocs.runtime.execution.branching import validate_branch_child
+from silisocs.runtime.execution.config_drift import interpolated_paths
 from silisocs.runtime.execution.manifest import backend_committed_nothing, write_run_manifest
 from silisocs.runtime.execution.resume import (
     EFFECTIVE_CONFIG_FILENAME,
     ResumePlan,
+    discard_abandoned_timeline,
     plan_checkpoint_resume,
 )
 from silisocs.runtime.execution.run_events import RunEventLog
@@ -97,7 +101,7 @@ CONF_DIR = PACKAGE_ROOT / "conf"
 RUNTIME_LAYER_NAME = "silisocs-native"
 
 
-class ConfigValidationError(ValueError):
+class ConfigValidationError(ConfigurationError):
     """A scenario config rejected by :func:`validate_scenario_config`.
 
     Distinct from a plain ``ValueError`` so the CLI can report bad user input as
@@ -217,21 +221,38 @@ def _restored_process_state() -> Iterator[None]:
     second SIGTERM falls through to the previous handler.
     """
     cwd, stdout = os.getcwd(), sys.stdout
-    previous_handler: Any = None
-    if threading.current_thread() is threading.main_thread():
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    # ``getsignal`` is None for a handler installed from C: restore the default then.
+    previous_handler = (
+        (signal.getsignal(signal.SIGTERM) or signal.SIG_DFL) if in_main_thread else None
+    )
+    if in_main_thread:
 
         def _interrupt(_signum: int, _frame: Any) -> None:
             signal.signal(signal.SIGTERM, previous_handler)
             raise RunInterrupted("SIGTERM")
 
-        previous_handler = signal.signal(signal.SIGTERM, _interrupt)
+        signal.signal(signal.SIGTERM, _interrupt)
     try:
         yield
     finally:
-        if previous_handler is not None:
+        if in_main_thread:
             signal.signal(signal.SIGTERM, previous_handler)
         sys.stdout = stdout
         os.chdir(cwd)
+
+
+@contextlib.contextmanager
+def _sigterm_deferred() -> Iterator[None]:
+    """Ignore SIGTERM while a run writes its final record (so it is never half-written)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, handler or signal.SIG_DFL)
 
 
 def _setup_run_environment(
@@ -277,24 +298,33 @@ def _hydra_run_dir() -> str | None:
         return None
 
 
-def _redact_hydra_snapshot() -> None:
-    """Mask credentials in the config snapshot Hydra wrote before the run began.
+def _absolutize(cfg: DictConfig, key: str, base: Path) -> None:
+    """Resolve a relative path-valued config key against ``base``."""
+    value = OmegaConf.select(cfg, key)
+    if value and not Path(str(value)).expanduser().is_absolute():
+        OmegaConf.update(cfg, key, os.path.abspath(base / str(value)), merge=False)
 
-    Hydra saves the composed config and the raw CLI overrides (where
-    ``sim.llm.api_key=...`` would appear verbatim) under ``hydra.output_subdir``.
+
+def _redact_multirun_snapshot() -> None:
+    """Mask credentials in the ``multirun.yaml`` Hydra's sweeper wrote before any job ran.
+
+    The sweeper saves the full config, CLI overrides included, whatever
+    ``hydra.output_subdir`` says (which the packaged config sets to null so no
+    per-job snapshot is written). Each job runs this first, before anything can fail.
     """
-    hydra_dir = _hydra_run_dir()
-    if hydra_dir is None or not HydraConfig.get().output_subdir:
+    try:
+        hydra_cfg = HydraConfig.get()
+    except ValueError:
         return
-    output_subdir = str(HydraConfig.get().output_subdir)
-    for name in ("config.yaml", "hydra.yaml", "overrides.yaml"):
-        path = Path(hydra_dir, output_subdir, name)
-        if not path.is_file():
-            continue
-        snapshot = yaml.safe_load(path.read_text(encoding="utf-8"))
-        redacted = redact_secrets(snapshot)
-        if redacted != snapshot:
-            path.write_text(yaml.safe_dump(redacted, sort_keys=False), encoding="utf-8")
+    path = Path(str(hydra_cfg.sweep.dir), "multirun.yaml")
+    if hydra_cfg.mode != RunMode.MULTIRUN or not path.is_file():
+        return
+    snapshot = yaml.safe_load(path.read_text(encoding="utf-8"))
+    redacted = redact_secrets(snapshot)
+    if redacted != snapshot:
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(yaml.safe_dump(redacted, sort_keys=False), encoding="utf-8")
+        os.replace(tmp_path, path)  # concurrent sweep jobs may race; each write is whole
 
 
 def _prepare_output_directory(
@@ -360,6 +390,7 @@ def _prepare_output_directory(
             current_config=yaml.safe_load(effective_yaml),
             metrics=metrics,
             logger=logger,
+            derived_paths=interpolated_paths(cfg),
         )
     except (ValueError, FileNotFoundError) as e:
         raise ConfigValidationError(str(e)) from e
@@ -369,11 +400,10 @@ def _prepare_output_directory(
     Path(effective_cfg_path).write_text(effective_yaml, encoding="utf-8")
     logger.info("Wrote runtime-effective config to: %s", effective_cfg_path)
 
-    # Mirror it next to Hydra's composed snapshot (configs/<run_root_name>/) —
-    # only meaningful under a Hydra invocation.
+    # Mirror it under the Hydra run dir (configs/<run_root_name>/) — only
+    # meaningful under a Hydra invocation.
     hydra_dir = _hydra_run_dir()
     if hydra_dir is not None:
-        _redact_hydra_snapshot()
         config_snapshot_dir = os.path.join(hydra_dir, "configs", os.path.basename(hydra_dir))
         os.makedirs(config_snapshot_dir, exist_ok=True)
         snapshot_path = os.path.join(config_snapshot_dir, EFFECTIVE_CONFIG_FILENAME)
@@ -464,6 +494,10 @@ class _RunRecord:
         self._finish("success")
 
     def _finish(self, status: str, error: str = "") -> None:
+        with _sigterm_deferred():
+            self._write_final_record(status, error)
+
+    def _write_final_record(self, status: str, error: str) -> None:
         self.metrics.mark_sim_end()
         _record_llm_usage_summary(self.cfg, models=self.models, metrics=self.metrics)
         self.metrics.write_json(self.output_dir)
@@ -505,15 +539,23 @@ def run_simulation(cfg: DictConfig, *, output_dir: str | os.PathLike[str] | None
     checkpoints, ...); load them with
     :func:`silisocs.evaluations.run_artifact.load_run`.
     """
-    # Resolved before the runtime chdirs to the project root.
-    explicit_output_dir = None if output_dir is None else os.path.abspath(os.fspath(output_dir))
+    # Relative paths the caller gives resolve against the caller's working
+    # directory, captured before the runtime chdirs to the project root.
+    caller_cwd = Path.cwd()
+    explicit_output_dir = (
+        None if output_dir is None else os.path.abspath(caller_cwd / os.fspath(output_dir))
+    )
     with contextlib.ExitStack() as teardown:
+        _redact_multirun_snapshot()
         teardown.enter_context(_restored_process_state())
         cfg, metrics, logger = _setup_run_environment(cfg)
+        _absolutize(cfg, "sim.checkpoint.source_run", caller_cwd)
         branch_seed = _apply_branch_seed(cfg)
         run_dir, resume = _prepare_output_directory(
             cfg, metrics, logger, explicit_output_dir=explicit_output_dir
         )
+        if resume.previous_metrics is not None:
+            metrics.continue_from(resume.previous_metrics, before_episode=resume.start_step)
         run = _RunRecord(cfg=cfg, output_dir=run_dir, metrics=metrics, logger=logger)
         # Unwound in reverse: resources registered below are released first, then
         # every event log is drained and closed, and only then is the outcome
@@ -708,6 +750,8 @@ def _build_and_run(
                 memory_factory=memory_factory,
                 flow_chains=flow_chains,
             )
+            if resume.in_place:
+                discard_abandoned_timeline(output_dir, step=start_step)
             if branch_seed is not None:
                 random.seed(branch_seed)
     run.log_startup_phase("engine_initialize", time.time() - t0)
@@ -761,7 +805,10 @@ def _restore_checkpoint(
     """Apply the resume plan's checkpoint: object state, replay, then RNG state."""
     checkpoint_data = cast(dict[str, Any], resume.checkpoint_data)
     if _branch_lineage(cfg) is not None:
-        validate_branch_child(cfg, runtime_objects, checkpoint_data)
+        try:
+            validate_branch_child(cfg, runtime_objects, checkpoint_data)
+        except ValueError as exc:
+            raise ConfigValidationError(str(exc)) from exc
     load_checkpoint_into_runtime(
         runtime_objects,
         checkpoint_data,
@@ -839,7 +886,7 @@ def main(cfg: DictConfig):
     """Hydra entrypoint for running an experiment (see :func:`run_simulation`)."""
     try:
         run_simulation(cfg)
-    except ConfigValidationError as exc:
+    except ConfigurationError as exc:  # incl. ConfigValidationError and strict-param errors
         if os.environ.get("HYDRA_FULL_ERROR") == "1":
             raise
         # Rejected user input, not a crash: Hydra would bury the (deliberately

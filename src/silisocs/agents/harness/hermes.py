@@ -40,9 +40,10 @@ from typing import Any
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent, compose_persona
-from silisocs.agents.harness.bridge import SurfaceRegistry
+from silisocs.agents.harness.bridge import HARNESS_TOOL_FAILURES_COUNTER, SurfaceRegistry
 from silisocs.agents.harness.types import HarnessTurnResult, extract_text, extract_usage
 from silisocs.runtime.language_models import LanguageModel
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 # The ToolSurface bound for each Hermes session's in-flight turn, keyed by session_id.
 _SURFACES = SurfaceRegistry()
@@ -94,20 +95,26 @@ def _silisocs_action(args: Mapping[str, Any], **kwargs: Any) -> str:
     """Hermes handler for ``silisocs_action``: run it on the calling session's surface.
 
     Hermes calls ``handler(args, **kwargs)`` with the agent's ``session_id`` in kwargs,
-    possibly from a tool worker thread.
+    possibly from a tool worker thread. A call refused before reaching the surface is
+    counted like any Tool Bridge refusal.
     """
+
+    def refused(message: str) -> str:
+        SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
+        return message
+
     surface = _SURFACES.get(str(kwargs.get("session_id") or ""))
     if surface is None:
-        return "No active tool surface; the harness may only act during its turn."
+        return refused("No active tool surface; the harness may only act during its turn.")
     action_name = str(args.get("action_name") or "")
     arguments = args.get("arguments") or {}
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments) if arguments.strip() else {}
         except json.JSONDecodeError:
-            return f"Could not parse arguments for '{action_name}': expected a JSON object."
+            return refused(f"Could not parse arguments for '{action_name}': expected JSON.")
     if not isinstance(arguments, dict):
-        return f"Arguments for '{action_name}' must be a JSON object."
+        return refused(f"Arguments for '{action_name}' must be a JSON object.")
     return surface.execute(action_name, arguments).result
 
 
@@ -263,9 +270,11 @@ class HermesAgent(HarnessAgent):
         aiagent_factory: AIAgentFactory | None = None,
         observation_history: int | None = 100,
         context: str = "",
+        world_context: str = "",
         bio: str = "",
         goal: str = "",
         style: str = "",
+        instructions: str = "",
         shared_memories: Sequence[str] = (),
         specific_memories: Sequence[str] = (),
     ) -> None:
@@ -273,9 +282,11 @@ class HermesAgent(HarnessAgent):
         composed_persona = compose_persona(
             persona,
             context=context,
+            world_context=world_context,
             bio=bio,
             goal=goal,
             style=style,
+            instructions=instructions,
             shared_memories=shared_memories,
             specific_memories=specific_memories,
         )

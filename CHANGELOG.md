@@ -36,6 +36,9 @@
 - **studies,evaluations**: unbiased cross-seed means (`n_missing`); filtered and parallel runs merge instead of overwriting; exact Hydra override round-trip and precedence; one shared answer normalizer; submitit keeps filters; process-group timeouts
 - **studio**: async SSE with keepalive; queue and monitors survive errors; atomic job claims; PID-reuse safe; bounded caches; one job→run lookup
 - **branching**: capability and database-isolation checks run in the child; config drift is refused; branch-from-final-step refused
+- **hardening**: adversarial review of the fix program — Studio capability map (no manifest-driven imports), sandboxed viewers accept `Origin: null`, Hydra snapshot no longer written (`hydra.output_subdir: null`), broader secret masking, in-place rewind discards the abandoned timeline, resumed runs keep their health, one config-drift checker, exact-`ValueError` rejection rule, proxy cannot hang, one shared answer matcher (`silisocs.runtime.text`), studies stop their runs on SIGTERM
+- **agents**: NativeAgent prompts no longer repeat recent observations in the memory section (-22% prompt tokens on a scripted campus_rumor run)
+- **tooling**: mypy `check_untyped_defs`; ruff tests exemptions and 27 drained rules (frozen debt 2719 -> 1074); trimmed `analysis` extra
 - **mastodon**: never log generated credentials
 - **scenario-gen,studies,runtime**: creation workflows work end-to-end and fail loudly
 - **backends,gm,evaluations**: every silent failure now raises or counts

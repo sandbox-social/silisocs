@@ -106,8 +106,14 @@ class _AsyncJsonlWriterRegistry:
                 if root is None or Path(name).resolve().is_relative_to(root)
             ]
             writers = [self._writers.pop(name) for name in names]
-        for writer in writers:
-            writer.close()
+        errors: list[BaseException] = []
+        for writer in writers:  # close every writer, even after one failed
+            try:
+                writer.close()
+            except RuntimeError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
 
     def flush_all(self, timeout_s: float | None = None) -> None:
         with self._lock:

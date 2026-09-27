@@ -160,7 +160,6 @@ def _build_command(
             "++num_steps=0",
             f"++output_dir={output_dir}",
             f"hydra.run.dir={hydra_dir}",
-            "hydra.output_subdir=configs",
         ]
     )
     return command

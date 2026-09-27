@@ -9,9 +9,9 @@ from typing import Any
 from silisocs.analysis.inputs import event_frame, probe_frame
 from silisocs.analysis.panel import Control, Figure, Panel, register_panel
 from silisocs.analysis.panels._shared import episode_of
-from silisocs.evaluations.normalize import normalize_binary, parse_number
 from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
+from silisocs.runtime.text import normalize_binary, parse_number
 
 
 def _exposure_size(row: Mapping[str, Any]) -> int:

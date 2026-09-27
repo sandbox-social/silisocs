@@ -46,7 +46,7 @@ def test_reddit_flow():
     # 4. Comments
     print("\nCreating comments...")
     c1 = rp.create_comment("bob", p1, "Great explanation Alice!")
-    c2 = rp.create_comment("alice", p1, "Thanks Bob!", parent_id=c1)
+    assert rp.create_comment("alice", p1, "Thanks Bob!", parent_id=c1)
 
     # 5. Votes
     print("\nVoting...")
@@ -57,7 +57,7 @@ def test_reddit_flow():
 
     rp.vote("alice", c1, "comment", 1)  # Alice upvotes Bob's comment
 
-    # All writes above use sync=True (the default), so each has already committed
+    # Every write above is synchronous, so each has already committed
     # via its resolved write future — no queue-drain wait needed before reading.
 
     # 6. Verify Feeds
@@ -88,6 +88,7 @@ def test_reddit_flow():
 
     # User Karma Check
     alice_profile = rp.view_profile("alice")
+    assert alice_profile is not None
     print(f"Alice Karma: {alice_profile['karma']}")
     assert alice_profile["karma"] > 0  # Two upvotes on her post
 

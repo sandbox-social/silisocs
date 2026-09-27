@@ -28,7 +28,10 @@ from silisocs.runtime.construction.agent_builders.common import (
     validate_unique_agent_names,
 )
 from silisocs.runtime.construction.agent_builders.fixed_actions import FixedActionBuilder
-from silisocs.runtime.construction.agent_builders.params import build_agent_params
+from silisocs.runtime.construction.agent_builders.params import (
+    build_agent_params,
+    mark_lenient_params,
+)
 from silisocs.runtime.construction.agent_builders.records import RecordLoader
 from silisocs.runtime.construction.specs import AgentConfig
 from silisocs.runtime.model_fields import MODEL_FIELDS
@@ -214,6 +217,9 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
         # gave agents a role that matches nothing in the follow graph.
         sim_role = class_cfg.get("sim_role_name") or class_name
         class_params = dict(class_cfg.get("params", {}) or {})
+        # What this class's own config names must be accepted by the class (strict);
+        # everything else the builder fills in is lenient (see mark_lenient_params).
+        own_keys = set(class_params) | set(class_cfg.get("field_map", {}) or {})
         class_flow_tag = str(class_cfg.get("flow_tag", "") or "").strip()
         if class_flow_tag:
             class_params.setdefault("flow_tag", class_flow_tag)
@@ -265,6 +271,7 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
                 sim_role=sim_role,
                 class_name=class_name,
             )
+            mark_lenient_params(params, own_keys)
             agents.append(
                 AgentConfig(class_path=class_path, params=params, compat=class_compat or None)
             )

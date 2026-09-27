@@ -14,11 +14,10 @@ Supported types
 
 from __future__ import annotations
 
-import re
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
-from silisocs.evaluations.normalize import match_choice, normalize_binary
+from silisocs.runtime.text import match_choice, normalize_binary, parse_numbers
 from silisocs.runtime.types import ActionSpec, OutputType
 
 
@@ -163,10 +162,10 @@ class NumericRatingProbe(ProbeBase):
         return " ".join(parts)
 
     def parse_answer(self, raw: str) -> str | None:
-        for m in re.finditer(r"\b(\d+)\b", raw):
-            val = int(m.group(1))
-            if self._lo <= val <= self._hi:
-                return str(val)
+        # The first number in range, read whole: "7.5" is 7.5 and "-3" is -3.
+        for value in parse_numbers(raw):
+            if self._lo <= value <= self._hi:
+                return format(value, "g")
         return None
 
 

@@ -251,8 +251,9 @@ class _StrictAgent(Agent):
 
 
 def test_agent_param_typo_names_the_agent() -> None:
-    # The shipped agents accept **extra_params by design; a custom agent with a
-    # closed signature is where a mistyped persona param must fail loudly.
+    # Agent constructors are closed (no **kwargs sink): the builder's standard persona
+    # fields reach a class only if declared, while any other key -- like this typo --
+    # must be accepted, so it fails loudly and names the agent.
     from silisocs.runtime.construction.assembly import RuntimeObjects, add_agent
     from silisocs.runtime.construction.specs import AgentConfig
     from silisocs.runtime.language_models.base import NoLanguageModel

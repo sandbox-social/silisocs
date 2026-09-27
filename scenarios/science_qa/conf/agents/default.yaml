@@ -42,7 +42,6 @@ persona_pipeline:
             n=47. Not pre-registered. Crossover. Effect d=0.34. This might be real — consolidation is a robust phenomenon — but in 2024 I need pre-reg and n>100 before I update. Three sleep-hype papers this year have already failed to replicate. Will share if/when I see the replication.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -76,7 +75,6 @@ persona_pipeline:
             So should you actually nap after studying? New preprint says yes — 20 minutes, significant memory boost. I'm making a video. Researchers: is this legit or should I wait for replication? Asking genuinely.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -120,7 +118,6 @@ persona_pipeline:
             Sorry if this is a basic question — what is a preprint? Is it like a study that hasn't been checked yet? And does 'memory consolidation' just mean remembering things better?
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -154,7 +151,6 @@ persona_pipeline:
             Before this napping study becomes everyone's morning routine: Is this peer reviewed? Who funded it? Was it pre-registered? These aren't gotcha questions — they're the baseline we should ask for anything that's going to change how people behave.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

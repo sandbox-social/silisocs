@@ -32,7 +32,6 @@ persona_pipeline:
             Reminder: the Mill Site EIR comment period closes this Friday at 5pm. Full 180-page document and summary available on the city planning portal. Council vote is Tuesday the 14th, 7pm, City Hall Room 3A. All are welcome to attend or submit written comment.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -66,7 +65,6 @@ persona_pipeline:
             Called the planning office today. Three-week wait for a callback. Tuesday is the vote. Who exactly is this process designed for?
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -100,7 +98,6 @@ persona_pipeline:
             I want to support this but I need someone to explain the affordable unit math to me. The EIR says 15% at 80% AMI. Is that enough to offset displacement pressure? Anyone who has studied this — please weigh in.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -134,7 +131,6 @@ persona_pipeline:
             31 years on this block. My father built this store. The developer's renderings show 8,000 sq ft of 'flexible retail' on the ground floor. Anyone know what that means in practice? Because I've seen this before.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -168,7 +164,6 @@ persona_pipeline:
             I've only been here two years so I'm still learning. Can someone help me understand why the mill site has been vacant so long? Was there a previous proposal that fell through?
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

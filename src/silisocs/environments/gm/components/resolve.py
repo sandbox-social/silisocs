@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from collections.abc import Mapping
@@ -314,11 +315,11 @@ class _BaseResolveComponent(ResolveComponent):
             )
         unknown: set[str] = set()
         filters: dict[str, tuple[frozenset[str] | None, frozenset[str]]] = {}
-        for flow, spec in raw.items():
+        for flow, raw_spec in raw.items():
             flow_name = str(flow).strip()
             if not flow_name:
                 raise ValueError("flow_action_filters contains an empty flow name.")
-            spec = _to_plain(spec) or {}
+            spec = _to_plain(raw_spec) or {}
             if not isinstance(spec, Mapping):
                 raise ValueError(
                     f"flow_action_filters['{flow_name}'] must be a mapping of "
@@ -446,7 +447,10 @@ class ParsedActionResolveComponent(_BaseResolveComponent):
         canonical = self.backend.canonical_action_name(action_type)
         if canonical and canonical != action_type:
             action_data = {**action_data, "action_type": canonical}
-        result = self.backend.parse_and_resolve_action(active_agent, action_data)
+        # Custom-mode dispatch calls the backend's actions directly, so it takes the
+        # backend state lock itself (invoke_action_detailed does for every other path).
+        with getattr(self.backend, "state_lock", None) or contextlib.nullcontext():
+            result = self.backend.parse_and_resolve_action(active_agent, action_data)
         # A failure/no-op branch returns a typed non-committed result; the agent
         # observes its message text either way.
         return result.message if isinstance(result, ActionResult) else result
@@ -496,11 +500,11 @@ class ToolCallingResolveComponent(_BaseResolveComponent):
         # allowed calls. This keeps a multi-tool batch atomic, so a forbidden call
         # later in the batch cannot leave earlier calls partially committed.
         plans: list[tuple[str, Any]] = []  # ("reject", message) | ("call", (name, payload))
-        for tool_name, payload in tool_calls:
+        for tool_name, arguments in tool_calls:
             if not self.action_allowed(active_agent, tool_name):
                 plans.append(("reject", self._reject_filtered_action(active_agent, tool_name)))
                 continue
-            payload = dict(payload)
+            payload = dict(arguments)
             provided_actor_args = sorted(set(payload) & RUNTIME_OWNED_ACTION_PARAMS)
             if provided_actor_args:
                 raise ValueError(

@@ -136,6 +136,28 @@ class SimMetricsCollector:
         with self._lock_data:
             return self._counters.get(name, 0)
 
+    def continue_from(self, previous: dict[str, Any], *, before_episode: int) -> None:
+        """Carry an earlier segment of this run (its ``sim_metrics.json``) into this one.
+
+        Its counters keep accumulating (a degraded segment keeps the run degraded),
+        its episodes before ``before_episode`` stay, and its token-usage summaries
+        are kept under ``meta.llm_usage_previous_segments``.
+        """
+        meta = previous.get("meta") or {}
+        with self._lock_data:
+            for name, count in (previous.get("counters") or {}).items():
+                self._counters[name] = self._counters.get(name, 0) + int(count)
+            self._episode_metrics[:0] = [
+                row
+                for row in previous.get("episode_metrics") or []
+                if int(row.get("episode", 0)) < before_episode
+            ]
+            segments = list(meta.get("llm_usage_previous_segments") or [])
+            if meta.get("llm_usage"):
+                segments.append(meta["llm_usage"])
+            if segments:
+                self._meta["llm_usage_previous_segments"] = segments
+
     def to_dict(self) -> dict[str, Any]:
         with self._lock_data:
             return self._to_dict_locked()

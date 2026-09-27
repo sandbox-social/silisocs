@@ -9,7 +9,9 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any
 
+from silisocs.adapters.concordia.action_spec_parser import action_spec_parser
 from silisocs.agents.base_agent import Agent
+from silisocs.runtime import language_models as language_model
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType, ToolCall
 
@@ -33,16 +35,15 @@ try:
     from concordia.typing import entity as concordia_entity
     from concordia.typing import entity_component
     from concordia.typing import prefab as concordia_prefab
+
+    # numpy/pandas ship with the same extra, so a partial install gets the same hint.
+    from silisocs.adapters.concordia.memory import (
+        ListMemoryBank,
+        create_memory_bank,
+        deterministic_sentence_embedder,
+    )
 except ImportError as exc:  # pragma: no cover - depends on optional extra
     raise ImportError(_INSTALL_HINT) from exc
-
-from silisocs.adapters.concordia.action_spec_parser import action_spec_parser
-from silisocs.adapters.concordia.memory import (
-    ListMemoryBank,
-    create_memory_bank,
-    deterministic_sentence_embedder,
-)
-from silisocs.runtime import language_models as language_model
 
 
 def make_concordia_memory_bank(memory_backend: str = "list") -> Any:
@@ -300,17 +301,9 @@ ComponentContextMapping = dict[str, entity_component.ContextComponent]
 ComponentEntity = entity_agent_with_logging.EntityAgentWithLogging
 ScriptedActComponent = scripted_act.ScriptedActComponent
 ActionSpecIgnored = action_spec_ignored.ActionSpecIgnored
-entity_component = entity_component
 prefab_lib = concordia_prefab
 memory_comp = memory_component
 EntityAgentWithLogging = entity_agent_with_logging.EntityAgentWithLogging
-entity_agent_with_logging = entity_agent_with_logging
-interactive_document = interactive_document
-constant = constant
-instructions = instructions
-observation = observation
-question_of_recent_memories = question_of_recent_memories
-make_observation_component = make_observation_component
 concordia_location = "gdm-concordia"
 
 __all__ = [
@@ -334,6 +327,7 @@ __all__ = [
     "entity_component",
     "entity_lib",
     "extract_structured_response",
+    "instructions",
     "interactive_document",
     "language_model",
     "make_concordia_memory_bank",

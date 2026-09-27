@@ -159,15 +159,7 @@ class TestOrchestrationScenarios:
         assert "bob" in components["resolve"].call_history
 
     def test_multi_gm_bot_detection_scenario(self):
-        """Test realistic bot detection scenario with multiple GMs."""
-        # Setup: 2 humans, 2 bots
-        entities = [
-            MockEntity("alice", "human"),
-            MockEntity("bob", "human"),
-            MockEntity("bot_c", ["bot", "suspicious"]),
-            MockEntity("bot_d", "bot"),
-        ]
-
+        """Test realistic bot detection scenario with multiple GMs (2 humans, 2 bots)."""
         # GM assignment
         agent_to_classes = {
             "alice": ["human"],
@@ -184,8 +176,6 @@ class TestOrchestrationScenarios:
         # Build routing
         agent_to_gm = {}
         for agent, classes in agent_to_classes.items():
-            if isinstance(classes, str):
-                classes = [classes]
             gms = []
             for cls in classes:
                 gms.extend(class_to_gms.get(cls, []))

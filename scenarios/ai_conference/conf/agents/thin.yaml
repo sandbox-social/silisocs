@@ -41,7 +41,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     protester:
@@ -73,7 +72,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     bridge:
@@ -98,7 +96,6 @@ persona_pipeline:
             to hold both things at once. Not sure I''m succeeding.'
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
 shared_memories:

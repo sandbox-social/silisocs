@@ -14,31 +14,18 @@ from silisocs.runtime.construction.agent_builders.common import (
     resolve_source,
 )
 
-# Persona-pipeline keys the builder OFFERS every agent class, whether or not that class
-# uses them (framework-injected fields plus the shared persona vocabulary of defaults and
-# field maps). Construction passes a class only the offered keys it declares; every other
-# key must be accepted, so a typo still fails at build — and a custom agent declares
-# just the params it actually uses.
-OFFERED_AGENT_PARAMS = frozenset(
-    {
-        "bio",
-        "context",
-        "election_info",
-        "fixed_action",
-        "flow_tag",
-        "goal",
-        "instructions",
-        "persona_context",
-        "posts",
-        "seed_post",
-        "shared_memories",
-        "sim_role",
-        "specific_memories",
-        "style",
-        "username",
-        "world_context",
-    }
-)
+# Spec-params directive naming the params a class receives only if its constructor
+# declares them: what the builder fills in for EVERY class (persona defaults, shared
+# field maps, framework fields). Keys a class's own ``params``/``field_map`` name are
+# not listed, so the class must accept them and a typo fails at build. Stripped before
+# construction, like ``model``.
+LENIENT_PARAMS_KEY = "lenient_params"
+
+
+def mark_lenient_params(params: dict[str, Any], own_keys: set[str]) -> None:
+    """Record every param except ``name`` and the class's ``own_keys`` as lenient."""
+    lenient = set(params) - own_keys - {"name", "model", LENIENT_PARAMS_KEY}
+    params[LENIENT_PARAMS_KEY] = sorted(lenient)
 
 
 def build_agent_params(

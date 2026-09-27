@@ -19,6 +19,7 @@ from silisocs.environments.backends.base import (
     ActionResult,
     SocialBackendApp,
     app_action,
+    is_action_rejection,
     record_invalid_action_target,
     record_unexpected_action_error,
 )
@@ -155,15 +156,19 @@ class SocialNetworkApp(SocialBackendApp):
     def _live(self, failure: str, op: str, *args: Any, **kwargs: Any) -> Any:
         """Run a live op, or return None in dry-run mode.
 
-        A failing op raises ``ValueError("<failure>: <reason>")``: nothing reached
-        the server, so the invocation layer reports an uncommitted rejection.
+        A request the server refused as invalid (unknown account or toot, bad
+        argument — the ops' ``REJECTED_ERRORS``) becomes a rejection,
+        ``ValueError("<failure>: <reason>")``, which the agent sees. Anything else
+        (network, auth, rate limit, 5xx, a bug) propagates and is counted as an
+        unexpected backend error.
         """
         if not self.perform_operations:
             self._print(_DRY_RUN_NOTICE, color="light_grey")
             return None
+        ops = self._require_mastodon_ops()
         try:
-            return getattr(self._require_mastodon_ops(), op)(*args, **kwargs)
-        except Exception as exc:
+            return getattr(ops, op)(*args, **kwargs)
+        except getattr(ops, "REJECTED_ERRORS", ()) as exc:
             raise ValueError(f"{failure}: {exc}") from exc
 
     # ------------------------------------------------------------------ #
@@ -483,12 +488,12 @@ class SocialNetworkApp(SocialBackendApp):
             if action_type in {"boost", "repost", "boost_toot"}:
                 return self.boost_toot(user_name, target_id)
             return f"Unknown action type: {action_type}"
-        except ValueError as e:
-            # A legitimate rejection (unknown user, failed live op): the agent sees
-            # the message, nothing is counted.
-            self._print(f"Error resolving action {action_type}: {e}", color="red")
-            return f"Error performing {action_type}: {e}"
         except Exception as e:
+            if is_action_rejection(e):
+                # A legitimate rejection (unknown user, refused request): the agent
+                # sees the message, nothing is counted.
+                self._print(f"Error resolving action {action_type}: {e}", color="red")
+                return f"Error performing {action_type}: {e}"
             record_unexpected_action_error(action_type, e)
             raise
 
@@ -873,12 +878,11 @@ class SocialNetworkApp(SocialBackendApp):
                 delete_all=delete_all,
             )
             failed: list[int] = []
-        except ValueError as exc:
-            partial = exc.__cause__
-            if not isinstance(partial, PartialDeletionError) or not partial.deleted:
-                raise
+        except PartialDeletionError as exc:
+            if not exc.deleted:
+                raise ValueError(f"Error deleting posts for @{username}: {exc}") from exc
             # Deletions are irreversible: commit the ones that really happened.
-            deleted, failed = partial.deleted, partial.failed
+            deleted, failed = exc.deleted, exc.failed
         if deleted is None:  # dry run: the request is recorded as if performed
             deleted = list(post_ids or [])
         elif not deleted:

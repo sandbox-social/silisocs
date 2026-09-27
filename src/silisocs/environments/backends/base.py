@@ -156,6 +156,12 @@ def _parse_scalar(kind: Any, text: str) -> Any:
     return _ARGUMENT_PARSERS.get(kind, kind)(text)
 
 
+def _parse_list(kind: Any, text: str) -> list[Any]:
+    """Parse comma-separated ``text`` as ``list[item_type]``."""
+    (item_kind,) = typing.get_args(kind) or (str,)
+    return [_parse_scalar(item_kind, item.strip()) for item in text.split(",")]
+
+
 # --------------------------------------------------------------------------- #
 # @app_action Decorator
 # --------------------------------------------------------------------------- #
@@ -237,6 +243,17 @@ class ActionArgumentError(ActionError):
     """An error that is raised when argument parsing fails."""
 
 
+def is_action_rejection(exc: BaseException) -> bool:
+    """Whether ``exc`` is a deliberate, agent-facing rejection of an action.
+
+    The rule: any ``ActionError``, or a plain ``ValueError`` (exactly that type —
+    ``raise ValueError("...")`` is the idiom a backend author reaches for).
+    ValueError *subclasses* (``JSONDecodeError``, ``UnicodeError``, ...) come from
+    library code and signal bugs, so they count as unexpected errors.
+    """
+    return isinstance(exc, ActionError) or type(exc) is ValueError
+
+
 def record_unexpected_action_error(action_name: str, exc: Exception) -> None:
     """Log and count a non-ActionError escaping a backend action.
 
@@ -315,8 +332,7 @@ class Parameter:
         if origin in (typing.Union, types.UnionType):
             return self.parse_union_type(text, typing.get_args(self.kind))
         if origin is list:
-            (item_kind,) = typing.get_args(self.kind) or (str,)
-            return [_parse_scalar(item_kind, item.strip()) for item in text.split(",")]
+            return _parse_list(self.kind, text)
         raise ValueError(
             f"Unsupported parameter type {self.kind!r} for {self.name!r} "
             "(supported: str, int, float, bool, Literal, list, and Optional/Union of these)"
@@ -328,6 +344,8 @@ class Parameter:
             if t is type(None):
                 continue
             try:
+                if typing.get_origin(t) is list:
+                    return _parse_list(t, value)
                 return _parse_scalar(t, value)
             except (TypeError, ValueError):
                 continue
@@ -1016,17 +1034,13 @@ class BackendApp(metaclass=abc.ABCMeta):
         return processed
 
     def _invoke(self, action: ActionDescriptor, processed: Mapping[str, Any]) -> tuple[bool, str]:
-        """Dispatch a validated call; a raised ``ValueError`` is an uncommitted rejection."""
+        """Dispatch a validated call; a rejection (see ``is_action_rejection``) is uncommitted."""
         try:
             committed, message = self._dispatch_action(action, processed)
             return committed, message or ""
-        except (ActionError, ValueError) as exc:
-            return False, self._handle_action_invocation_error(
-                action.name, exc, record_unexpected=False
-            )
         except Exception as exc:
             return False, self._handle_action_invocation_error(
-                action.name, exc, record_unexpected=True
+                action.name, exc, record_unexpected=not is_action_rejection(exc)
             )
 
     def _action_lookup(self) -> dict[str, ActionDescriptor]:
@@ -1103,34 +1117,36 @@ class BackendApp(metaclass=abc.ABCMeta):
         Runs under the backend state lock, so every action (native resolve, harness
         tool call, replay) and every framework ``observe()`` see consistent state.
         """
-        scope = [False]
-        token = _ACTION_LOG_SCOPES.set((*_ACTION_LOG_SCOPES.get(), scope))
-        try:
-            with self.state_lock:
+        # The auto-logged row is written under the same lock hold as the action, so
+        # the log's order is the order state actually changed.
+        with self.state_lock:
+            scope = [False]
+            token = _ACTION_LOG_SCOPES.set((*_ACTION_LOG_SCOPES.get(), scope))
+            try:
                 raw = getattr(self, descriptor.name)(**processed)
-        finally:
-            _ACTION_LOG_SCOPES.reset(token)
+            finally:
+                _ACTION_LOG_SCOPES.reset(token)
 
-        committed: bool
-        message: str | None
-        extra: Mapping[str, Any] | None
-        if isinstance(raw, ActionResult):
-            committed, message, extra = raw.committed, raw.message, raw.data
-        else:
-            committed, message, extra = True, None if raw is None else str(raw), None
+            committed: bool
+            message: str | None
+            extra: Mapping[str, Any] | None
+            if isinstance(raw, ActionResult):
+                committed, message, extra = raw.committed, raw.message, raw.data
+            else:
+                committed, message, extra = True, None if raw is None else str(raw), None
 
-        if committed and descriptor.log and not scope[0]:
-            data = {
-                key: value
-                for key, value in processed.items()
-                if key != RUNTIME_AGENT_PARAM and value is not None
-            }
-            data.update(dict(extra or {}))
-            if "message" not in data:
-                data["message"] = message
-            source_user = str(processed.get(RUNTIME_AGENT_PARAM) or "system")
-            self._log_action_event(source_user, descriptor.log_as, data)
-        return committed, message
+            if committed and descriptor.log and not scope[0]:
+                data = {
+                    key: value
+                    for key, value in processed.items()
+                    if key != RUNTIME_AGENT_PARAM and value is not None
+                }
+                data.update(dict(extra or {}))
+                if "message" not in data:
+                    data["message"] = message
+                source_user = str(processed.get(RUNTIME_AGENT_PARAM) or "system")
+                self._log_action_event(source_user, descriptor.log_as, data)
+            return committed, message
 
     def action_accepts_param(self, action_name: str, parameter_name: str) -> bool:
         """Return whether an action accepts the named parameter.
@@ -1239,9 +1255,9 @@ def _argument_problem(action: ActionDescriptor, supplied: Mapping[str, Any]) -> 
 
 
 def _parse_argument_text(args_text: str) -> dict[str, str]:
-    """Parse multiline argument text to a dict.
+    r"""Parse multiline argument text to a dict.
 
-    'param1: value1\\n param2: value2' -> {'param1': 'value1', 'param2': 'value2'}
+    'param1: value1\n param2: value2' -> {'param1': 'value1', 'param2': 'value2'}
     """
     matches = _ARGUMENT_REGEX.finditer(args_text)
     return {m.group("param"): m.group("value").strip() for m in matches if m.group("value").strip()}

@@ -18,6 +18,7 @@ from silisocs.environments.backends.base import (
     PlatformBackedSocialApp,
     VisualizerSpec,
     app_action,
+    is_action_rejection,
     record_invalid_action_target,
     record_unexpected_action_error,
 )
@@ -277,12 +278,12 @@ class TwitterLikeApp(PlatformBackedSocialApp):
             if action_type in ("repost", "retweet", "boost"):
                 return self.repost_tweet(user_name, int(post_id or 0))
             return f"Unknown action type: {action_type}"
-        except ValueError as e:
-            # The platform's language for a legitimate rejection (unknown user,
-            # missing post): the agent sees the message, nothing is counted.
-            self._print(f"Error resolving action {action_type}: {e}", color="red")
-            return f"Error performing {action_type}: {e}"
         except Exception as e:
+            if is_action_rejection(e):
+                # A legitimate rejection (unknown user, missing post): the agent
+                # sees the message, nothing is counted.
+                self._print(f"Error resolving action {action_type}: {e}", color="red")
+                return f"Error performing {action_type}: {e}"
             # Anything else (a DB error, a refactor's AttributeError) is a real
             # failure: count it at the boundary, then let the engine's turn
             # isolation handle it instead of disguising it as an observation.

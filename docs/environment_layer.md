@@ -78,8 +78,9 @@ forwarded observation-settings bag.
 - `all_agents`: all agents are active each step.
 - `fixed_order`: one active agent per step in cyclic order — step `s` belongs to
   `sequence[s % len(sequence)]`, which acts in whichever flow's batch (or chain
-  hop) it is a candidate of. Selection is a pure function of the step, so it is
-  stateless and replay-stable.
+  hop) it is a candidate of. Selection is a pure function of the step (announced
+  by the engine's per-step `gm.update(step=...)`; selecting before any step
+  raises), so it is stateless and replay-stable.
 
 This slot is the home of environment-derived selection. Config-derived activity
 models (`activity_probability`, `activity_markov`) are sim-level participation

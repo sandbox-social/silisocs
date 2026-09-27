@@ -6,10 +6,12 @@ __pycache__/
 # Git
 .git/
 
-# Secrets and local environment
-.env*
-store.env*
-*.secret
+# Secrets and local environment (Docker matches from the context root, so `**/`
+# is needed to catch nested copies too)
+**/.env*
+**/store.env*
+**/*.secret
+**/*_usercred.secret
 .venv
 .claude/
 .codex/

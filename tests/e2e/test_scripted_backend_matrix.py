@@ -79,8 +79,10 @@ class ResourceMarketBehavior:
         *,
         model: Any,
     ) -> list[ToolCall]:
+        del model
         tool_names = {_tool_name(spec) for spec in tools}
-        agent = str(model.meta_data.get("agent_name", "") or "")
+        actor = re.search(r"Actor:\s*([^\n]+)", prompt)
+        agent = actor.group(1).strip() if actor else ""
         if "Role: woodworker" in prompt and "TRANSFER_RESOURCE" in tool_names:
             return [
                 ToolCall("PRODUCE_RESOURCE", {"resource": "wood", "quantity": 1}),
@@ -91,8 +93,12 @@ class ResourceMarketBehavior:
             ]
         if "Role: farmer" in prompt and "LIST_RESOURCE" in tool_names:
             return [ToolCall("LIST_RESOURCE", {"resource": "food", "quantity": 1, "price": 1})]
+        # Buy only from step 1 on (its prompt carries step 1's upkeep events), so the
+        # listing Alex created in step 0 is always visible: under all_agents turns in
+        # step 0, whether a buyer observes before or after the listing is timing.
         if (
             agent != "Alex Farmer"
+            and "upkeep needs at step" in prompt
             and "Open listings: none" not in prompt
             and "BUY_LISTING" in tool_names
         ):
@@ -393,7 +399,7 @@ def test_public_goods_scripted_full_pipeline_and_eval(tmp_path: Path) -> None:
     from tests.evaluations.test_public_goods_eval import _EVAL
 
     result = _EVAL.evaluate_run_dir(output_dir)
-    assert result["summary"]["rounds"] == 2  # noqa: PLR2004
+    assert result["summary"]["rounds"] == 2
     assert result["aggregated"]["avg_contribution_rate"] == pytest.approx(35.0 / 80.0)
     assert result["aggregated"]["free_rider_share"] == pytest.approx(0.25)  # Devon
 
@@ -442,8 +448,8 @@ def test_messaging_scripted_private_and_broadcast_delivery(tmp_path: Path) -> No
 
     rows = _read_jsonl(output_dir / "action_events.jsonl")
     labels = [str(row.get("label", "")) for row in rows]
-    assert labels.count("send_message") == 6  # noqa: PLR2004 — 3 senders x 2 steps
-    assert labels.count("broadcast_message") == 2  # noqa: PLR2004 — Devon x 2 steps
+    assert labels.count("send_message") == 6
+    assert labels.count("broadcast_message") == 2
     sends = [row for row in rows if row.get("label") == "send_message"]
     assert {str((row.get("data") or {}).get("recipient")) for row in sends} == {
         "Alex",
@@ -512,8 +518,8 @@ def test_multi_gm_talk_then_contribute_chain(tmp_path: Path) -> None:
     # Per-GM isolation: each GM writes its own action log under <output>/<gm_name>/.
     talk_rows = _read_jsonl(output_dir / "talk_gm" / "action_events.jsonl")
     game_rows = _read_jsonl(output_dir / "game_gm" / "action_events.jsonl")
-    assert [r["label"] for r in talk_rows].count("send_message") == 8  # noqa: PLR2004 — 4 x 2 steps
-    assert [r["label"] for r in game_rows].count("contribute") == 8  # noqa: PLR2004
+    assert [r["label"] for r in talk_rows].count("send_message") == 8
+    assert [r["label"] for r in game_rows].count("contribute") == 8
     assert "round_resolved" in {r["label"] for r in game_rows}
 
     # Cross-GM loop closes: step-1 prompts carry step-0 talk AND game history.
@@ -527,5 +533,5 @@ def test_multi_gm_talk_then_contribute_chain(tmp_path: Path) -> None:
     from tests.evaluations.test_public_goods_eval import _EVAL
 
     scored = _EVAL.evaluate_run_dir(output_dir)
-    assert scored["summary"]["rounds"] == 2  # noqa: PLR2004
+    assert scored["summary"]["rounds"] == 2
     assert scored["aggregated"]["avg_contribution_rate"] == pytest.approx(35.0 / 80.0)

@@ -6,11 +6,7 @@ from typing import Any
 
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_attr
 from silisocs.runtime.io import write_jsonl_item
-from silisocs.runtime.language_models.base import (
-    ContextLocal,
-    InvalidResponseError,
-    LanguageModel,
-)
+from silisocs.runtime.language_models.base import InvalidResponseError, LanguageModel
 from silisocs.runtime.types import ToolCall
 
 
@@ -49,48 +45,23 @@ class ScriptedLanguageModel(LanguageModel):
         self.behavior = _load_behavior(behavior_class_path, behavior_params or {})
         self._log_file = log_file
         self.debug = debug
-        self.meta_data = {"episode_idx": -1, "agent_name": "scripted", "phase": "", "tag": ""}
         self.agent_names: list[str] = []
-        # Thread- AND task-scoped per-call context (see ContextLocal in base).
-        self._local = ContextLocal()
+
+    @property
+    def meta_data(self) -> dict[str, Any]:
+        """The calling turn's context (agent, episode, phase, tag) for behaviours.
+
+        Built from the per-thread/per-task runtime context, so concurrent turns each
+        see their own agent — never a shared dict another turn just overwrote.
+        """
+        return {"episode_idx": -1, "agent_name": "scripted", "phase": "", "tag": ""} | (
+            self.runtime_context()
+        )
 
     def _log(self, prompt: str, output: str) -> None:
         if not self.debug or not self._log_file:
             return
-        meta = dict(self.meta_data)
-        for key in ("agent_name", "episode_idx", "phase", "tag"):
-            if hasattr(self._local, key):
-                meta[key] = getattr(self._local, key)
-        entry = {"prompt": prompt, "output": output} | meta
-        write_jsonl_item(entry, self._log_file)
-
-    def set_runtime_context(
-        self,
-        *,
-        agent_name: str | None = None,
-        episode_idx: int | None = None,
-        phase: str | None = None,
-        action_tag: str | None = None,
-    ) -> None:
-        if agent_name is not None:
-            self.meta_data["agent_name"] = str(agent_name)
-            self._local.agent_name = str(agent_name)
-        if episode_idx is not None:
-            self.meta_data["episode_idx"] = int(episode_idx)
-            self._local.episode_idx = int(episode_idx)
-        if phase is not None:
-            self.meta_data["phase"] = str(phase)
-            self._local.phase = str(phase)
-        if action_tag is not None:
-            self.meta_data["tag"] = str(action_tag)
-            self._local.tag = str(action_tag)
-
-    def clear_runtime_context(self) -> None:
-        # Clear only the CURRENT thread/task's context; rebinding the local
-        # object would wipe other in-flight turns' context.
-        for attr in ("agent_name", "episode_idx", "phase", "tag"):
-            if hasattr(self._local, attr):
-                delattr(self._local, attr)
+        write_jsonl_item({"prompt": prompt, "output": output} | self.meta_data, self._log_file)
 
     def sample_text(self, prompt: str, **kwargs: Any) -> str:
         del kwargs

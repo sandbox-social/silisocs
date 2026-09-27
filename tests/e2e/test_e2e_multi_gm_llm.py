@@ -228,6 +228,7 @@ def _run_simulation(
         capture_output=True,
         text=True,
         timeout=420,
+        check=False,  # a failure is reported below with the run's output
     )
     if result.returncode != 0:
         pytest.fail(

@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.runtime.execution.branching import (
+    LAUNCHER_MANAGED_KEYS as _MANAGED_KEYS,
+)
+from silisocs.runtime.execution.branching import (
     BranchPlan,
     override_key,
     plan_branch,
@@ -24,26 +27,6 @@ from silisocs.runtime.execution.branching import (
 )
 from silisocs.studio.jobs import Job, JobManager
 from silisocs.studio.launch import apply_interactive
-
-_MANAGED_KEYS = frozenset(
-    {
-        "output_dir",
-        "seed",
-        "sim.checkpoint.source_run",
-        "sim.checkpoint.source_step",
-        "sim.checkpoint.auto_resume",
-        "sim.engine.control.built_in",
-        "sim.engine.control.control_file",
-        "sim.engine.control.start_paused",
-        "sim.checkpoint.branch.id",
-        "sim.checkpoint.branch.group_id",
-        "sim.checkpoint.branch.parent_run_id",
-        "sim.checkpoint.branch.checkpoint_step",
-        "sim.checkpoint.branch.mode",
-        "sim.checkpoint.branch.continuation_seed",
-        "sim.checkpoint.branch.override_keys",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -109,6 +92,7 @@ def _branch_command(
     command.extend(
         [
             f"++output_dir={_scalar(str(output_dir))}",
+            f"hydra.run.dir={_scalar(str(output_dir))}",
             f"sim.checkpoint.source_run={_scalar(str(plan.source_run))}",
             f"sim.checkpoint.source_step={plan.checkpoint_step}",
             "sim.checkpoint.auto_resume=false",

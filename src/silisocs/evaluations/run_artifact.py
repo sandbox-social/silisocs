@@ -316,8 +316,8 @@ class StudyArtifact:
             conditions = hypothesis.get("conditions") or {}
             if not isinstance(conditions, dict):
                 continue
-            for condition_id, condition in conditions.items():
-                condition = condition if isinstance(condition, dict) else {}
+            for condition_id, raw_condition in conditions.items():
+                condition = raw_condition if isinstance(raw_condition, dict) else {}
                 execution = condition.get("execution")
                 execution = execution if isinstance(execution, dict) else {}
                 mode = str(execution.get("mode", "run"))

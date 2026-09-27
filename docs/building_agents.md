@@ -166,15 +166,15 @@ class MyScenarioAgentBuilder(AgentBuilder):
                 params={
                     "name": f"Participant {i}",
                     "context": "A participant in the simulation.",
-                    "sim_role_name": "participant",
-                    "style": "",
-                    "seed_post": "",
-                    "bio": "",
-                    "goal": None,
+                    "sim_role": {"name": "participant"},
                 },
             ))
         return agents
 ```
+
+Every agent spec needs a `name` and a `sim_role` (`{"name": <role>}`, the role the
+activity rates and follow graph key on). A custom builder's params are all passed to
+the class and must be accepted by it.
 
 ### Mixing Both Methods
 
@@ -246,11 +246,11 @@ class JournalAgent(Agent):
         return self._call_model(context, action_spec)
 ```
 
-Declare only the constructor params your agent uses. The persona pipeline offers
-every class its standard persona fields (`context`, `bio`, `goal`, `style`,
-`sim_role`, memories, …) and passes a class only the ones it declares; any other
-configured key (such as `persona` above, set under the class's `params`) must be
-accepted, so a typo fails at build.
+Declare only the constructor params your agent uses. What the persona pipeline
+fills in for every class — `persona_pipeline.defaults` (`params`, `field_map`) and
+its own fields (`context`, `sim_role`, memories, …) — reaches a class only if its
+constructor declares it. What the class's own `params`/`field_map` name (such as
+`persona` above) must be accepted, so a typo there fails at build.
 
 `_call_model()` handles text, choices, floats, tool calls, structured outputs,
 and skip actions. It fails loudly when a spec is missing required typed data,
@@ -385,11 +385,19 @@ provider and the field, instead of quietly ignoring the configured endpoint,
 credential, or request body (see [Configuration](configuration.md#llm)).
 `model_name` always carries a default (`sim.llm.name`), so a fixed-model provider
 that does not declare it still builds. Declare the ones your provider honors;
-declare `**kwargs` to opt out of the check entirely.
+declare `**kwargs` to opt out of the check entirely. Inside a sampling method,
+`self.runtime_context()` gives the calling turn's `agent_name`/`episode_idx`/`phase`
+— per thread and asyncio task, so concurrent turns never see each other's.
 
 ---
 
 ## Runtime Memory (`sim.memory`)
+
+A NativeAgent's prompt has two history sections that never repeat an item:
+"Recent observations" shows the last `observation_history` (default 100)
+observations verbatim, and "Memory" renders the memory store — the seeded
+memories plus each observation recorded as it scrolls out of the recent window.
+(`observation_history: 0` clamps to 1.)
 
 How a NativeAgent renders its prompt's Memory section at runtime is a swappable
 policy: `window` (default, last-N), `retrieval` (a recent-window floor plus the

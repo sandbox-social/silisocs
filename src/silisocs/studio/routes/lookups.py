@@ -58,6 +58,15 @@ def discover_all_runs(state: StudioState) -> list[Any]:
     return records
 
 
+def installed_backend_classes(state: StudioState) -> frozenset[str]:
+    """Backend classes discovered in connected repositories.
+
+    These (and the built-ins) are the only classes a run manifest may name for
+    its platform viewer; any other manifest class path is never imported.
+    """
+    return frozenset(item["value"] for item in state.workspace.extension_options("backend.classes"))
+
+
 def record_or_404(state: StudioState, run_id: str) -> Any:
     """Resolve a run id to its catalog record, or raise 404."""
     # Output-root runs win the namespace; the studies/ prefix is only

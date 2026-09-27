@@ -51,7 +51,7 @@ def run_benchmark():
     for _ in range(100):
         u = random.choice(users)
         start = time.time()
-        feed = smp.get_feed("chronological_home", username=u, limit=50)
+        smp.get_feed("chronological_home", username=u, limit=50)
         latencies.append(time.time() - start)
 
     avg_latency = sum(latencies) / len(latencies) * 1000

@@ -40,8 +40,11 @@ what they mean everywhere else; the [Glossary](glossary.md) defines each once
    completion. In a multi-GM run the Watch ribbon's action counter breaks down
    per game master. The job stream (`GET /api/jobs/<id>/stream`) resumes the
    process log at `?log_offset=` — pages render the log's tail and stream from
-   its end, so no line appears twice — carries server-worded labels (episodes
-   are shown 1-based), and sends a keepalive comment while idle. Live panels
+   its end, so no line appears twice. Each event's `id` is the log offset it
+   follows, so a reconnecting browser (`Last-Event-ID`) resumes rather than
+   replays, and the log arrives in chunks of at most 256 KiB. The stream carries
+   server-worded labels (episodes are shown 1-based) and sends a keepalive
+   comment while idle. Live panels
    refresh at most every few seconds. A study job's stream counts every
    replicate's events below the study directory, which drives the live board.
    `GET /api/jobs/<id>` names the job's run (`run_id`) once its manifest exists.
@@ -116,7 +119,12 @@ connected project's root and `src/` on `PYTHONPATH`, and execute from the
 scenario's project root: `POST /api/launch` with `{"scenario": <name>, "source":
 <repository id>}` runs that repository's own `conf/`. A launch's `output_dir`
 (payload field or override) must lie inside Studio's output root — a relative
-path is relative to it — because Studio indexes only that root. Inside Studio's
+path is relative to it — because Studio indexes only that root. It must be a
+literal path (no `${...}` interpolation); Studio passes it quoted as both
+`output_dir` and `hydra.run.dir`, so each launch keeps Hydra's own files in its
+own directory. Credentials in a launch command are masked in the job API and in
+Studio's job snapshots; the state directory is owner-only, and only one Studio
+may use a state directory at a time. Inside Studio's
 own process a connected project is *appended* to `sys.path`, so it can never
 shadow an installed package, and disconnecting it removes it again. Study scenario selection also derives its config path
 and generic `working_directory` from that source, so project-relative data
@@ -142,8 +150,8 @@ class MyWorld(SocialBackendApp):
 ```
 
 `app_factory` names `module:function`, where the function takes a database path
-and returns an ASGI app. Studio mounts it inside its own process at
-`/viewers/<run id>/<backend>/`, so the Platform tab opens immediately: no
+and returns an ASGI app. Studio mounts it inside its own process under
+`/viewers/`, so the Platform tab opens immediately: no
 subprocess, no port to allocate, no waiting for a second copy of the web stack to
 import. Its pages must address their own assets **relatively** (`assets/x.css`,
 `fetch('api/...')`) so they resolve both standalone and under the mount prefix.
@@ -154,18 +162,31 @@ polls `/api/viewers/<run id>/<backend>/status`, which reports `starting` until
 the port actually accepts connections and `failed` (with the exit code) if the
 process dies.
 
-The visualizer is always read from the backend **class** installed in Studio's
-process — a built-in type, or the class a run's manifest names (it must import as
-a `BackendApp` subclass). A manifest only names the backend and its database
-(which must lie inside the run directory); it can never supply the factory or
-module itself, so a shared or downloaded run directory cannot make Studio import
-or execute anything of its choosing.
+The visualizer is always read from a backend **class** the operator installed —
+a built-in type, or a class discovered in a connected project repository (see
+[Trusted project repositories](#trusted-project-repositories)). A run's manifest
+only names the backend and its database (which must lie inside the run
+directory); a class path it names is imported only when it is one of those
+installed classes, and it can never supply the factory or module itself. A shared
+or downloaded run directory therefore cannot make Studio import or execute
+anything. Declaring `visualizer = VisualizerSpec(...)` on your backend class is
+still all a custom viewer needs; its class just has to live in a connected
+repository.
 
 The Platform tab shows an embedded viewer in a sandboxed (opaque-origin) iframe:
-viewer pages never share Studio's origin or session cookie. The mount URL carries
-a per-viewer capability segment (`/viewers/<capability>/<run id>/<backend>/`)
-that authorizes read-only `GET`s of that one viewer, and its responses allow
-cross-origin reads so the sandboxed page can fetch its own API.
+viewer pages never share Studio's origin or session cookie. Starting a viewer
+(`POST /api/viewers/<run id>/<backend>`, token-gated) mints a random capability
+and returns its mount URL, `/viewers/<capability>/`. That capability authorizes
+read-only `GET`/`HEAD` requests of that one viewer — they are exempt from the
+Origin check, since a sandboxed page sends `Origin: null` — and responses allow
+cross-origin reads so the page can fetch its own API. A request naming any other
+capability is refused before Studio touches the filesystem. Capabilities live in
+memory: a restarted Studio mints new ones when the tab is reopened.
+
+A subprocess viewer (no `app_factory`) is a separate, unauthenticated server
+bound to `127.0.0.1` on its own port: anyone who can reach that loopback port on
+the Studio host can read that run's database. Prefer `app_factory` viewers on a
+shared machine.
 
 A backend that has no database or visualizer remains fully usable; the Platform
 tab shows a capability-aware empty state.
@@ -189,10 +210,11 @@ The buttons `POST /api/jobs/<id>/control`, which writes the run's control file;
 the runner's `control_file` controller polls it and gates the loop. The client
 derives the absolute target episode from the `step_started` / `step_finished`
 events the existing SSE stream already emits, so no new stream is introduced.
-Interactive runs are driven by hand and take **no** `--max-concurrent-runs`
-slot: a run holding between episodes costs no compute, and counting it would let
-a paused parent starve the branches queued behind it. The limit governs
-unattended runs (a study job takes one slot per concurrent replicate). Pressing
+An interactive run takes one `--max-concurrent-runs` slot while it runs, and
+releases it while **paused** at an episode boundary (a Pause/Step hold, or a
+start-paused launch that has not been played): a held run costs no compute, and
+counting it would let a paused parent starve the start-paused branches queued
+behind it. A study job takes one slot per concurrent replicate. Pressing
 **End run** while an interactive run is still queued simply never starts it.
 Controls exist only while a job is live: they are not rendered for a job that has
 already finished, they disappear when the stream's `done` event arrives, and a
@@ -516,13 +538,16 @@ from — on a shared machine every other user is "localhost" too.
 - **A token on every request.** `silisocs-studio` uses `STUDIO_AUTH_TOKEN` when
   set, otherwise generates a random token at startup, and prints the tokenized
   URL (`http://127.0.0.1:8765/?token=…`). Opening it trades the token for an
-  httponly session cookie and redirects to the same URL without the token, so the
-  secret never lands in history or copied links. Scripts send
-  `Authorization: Bearer <token>` instead. Programmatic `create_app()` callers
+  httponly session cookie (named per port, `studio_token_<port>`, so two Studios
+  on one host never clobber each other) and redirects to the same URL without
+  the token, so the secret never lands in history or copied links. Scripts send
+  `Authorization: Bearer <token>` instead. Launched runs never inherit
+  `STUDIO_AUTH_TOKEN`. Programmatic `create_app()` callers
   pass `auth_token=` or read the generated one from `app.state.studio.auth_token`.
 - **A Host allowlist.** Studio answers only to `localhost`, `127.0.0.1`, `::1`,
   the `--host` it was bound to (plus the machine's own names when bound to
-  `0.0.0.0`/`::`), and any `--allow-host <name>`; other `Host` headers get `400`.
+  `0.0.0.0`/`::`), and any `--allow-host <name>`; other `Host` headers get `400`
+  (naming the `--allow-host` to add).
   This is what defeats DNS rebinding, where a hostile page re-points its own name
   at `127.0.0.1` to look same-origin.
 - **Same-origin only.** A request whose `Origin` is not Studio's own

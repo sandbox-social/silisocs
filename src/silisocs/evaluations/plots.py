@@ -6,6 +6,7 @@ scoring modules stay importable without the plotting stack.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.util
 import statistics
@@ -18,20 +19,16 @@ from silisocs.design.matplotlib import apply_matplotlib_theme
 from silisocs.evaluations.normalize import metric_slug
 from silisocs.evaluations.probe_scoring import PROBE_FILTER_BY_MODE, TOKEN_RE, extract_probe_records
 
-plt: Any = None
 
-
+@functools.cache
 def _ensure_plt() -> Any:
-    """Lazily import matplotlib (Agg backend) and cache pyplot on the module."""
-    global plt
-    if plt is None:
-        import matplotlib
+    """Lazily import matplotlib (Agg backend) once and return pyplot."""
+    import matplotlib
 
-        matplotlib.use("Agg")
-        apply_matplotlib_theme(matplotlib)
-        import matplotlib.pyplot as _plt
+    matplotlib.use("Agg")
+    apply_matplotlib_theme(matplotlib)
+    import matplotlib.pyplot as plt
 
-        plt = _plt
     return plt
 
 

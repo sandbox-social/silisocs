@@ -440,6 +440,25 @@ def latest_checkpoint_step(output_dir: str | Path) -> int:
     return max(steps, default=-1)
 
 
+def discard_checkpoints_after(output_dir: str | Path, step: int) -> list[int]:
+    """Delete every checkpoint later than ``step`` (manifest, shards, sidecars).
+
+    A deliberate rewind to ``step`` abandons that timeline; left in place, its later
+    checkpoints would be picked by the next auto-resume. Returns the steps removed.
+    """
+    if not has_checkpoints(output_dir):
+        return []
+    checkpoints_dir = Path(output_dir) / "checkpoints"
+    removed = [saved for saved in list_checkpoint_steps(output_dir) if saved > step]
+    for later in removed:
+        # The manifest first: a crash mid-cleanup leaves no manifest pointing at
+        # missing shards.
+        (checkpoints_dir / f"step_{later}_checkpoint.json").unlink()
+        for leftover in checkpoints_dir.glob(f"step_{later}_*"):
+            leftover.unlink()
+    return removed
+
+
 def has_checkpoints(output_dir: str | Path) -> bool:
     """Return whether ``output_dir`` already holds at least one checkpoint file.
 

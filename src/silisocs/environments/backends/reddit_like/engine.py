@@ -1,3 +1,5 @@
+"""SQLite engine behind the Reddit-like backend: schema, queries, and recommendation."""
+
 from __future__ import annotations
 
 import logging
@@ -129,10 +131,14 @@ class RedditLikePlatform(SqliteSocialEngineBase):
                 upvotes INTEGER DEFAULT 0,
                 downvotes INTEGER DEFAULT 0,
                 comment_count INTEGER DEFAULT 0,
+                episode INTEGER DEFAULT 0,
                 FOREIGN KEY(user_id) REFERENCES users(id),
                 FOREIGN KEY(subreddit_id) REFERENCES subreddits(id)
             )
         """)
+        # Databases written before posts recorded their simulation episode.
+        if "episode" not in {row[1] for row in conn.execute("PRAGMA table_info(posts)")}:
+            conn.execute("ALTER TABLE posts ADD COLUMN episode INTEGER DEFAULT 0")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_sub_created ON posts(subreddit_id, created_at DESC)"
         )
@@ -290,19 +296,21 @@ class RedditLikePlatform(SqliteSocialEngineBase):
     # --- Write Actions: Content & Votes ---
 
     def create_post(
-        self, username: str, subreddit_name: str, title: str, content: str = "", sync: bool = True
+        self, username: str, subreddit_name: str, title: str, content: str = "", episode: int = 0
     ) -> Any:
+        """Create a post; ``episode`` (the simulation step) drives its hot-score recency."""
         user_id, sub_id = self._membership_ids(username, subreddit_name)
         if not str(title or "").strip():
             raise ValueError("A post needs a title")
-
-        queries = [
-            (
-                "INSERT INTO posts (user_id, subreddit_id, title, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                (user_id, sub_id, title, content, time.time()),
-            )
-        ]
-        return self._execute_write(queries, sync=sync)
+        return self._execute_write(
+            [
+                (
+                    "INSERT INTO posts (user_id, subreddit_id, title, content, created_at, episode) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (user_id, sub_id, title, content, time.time(), int(episode)),
+                )
+            ]
+        )
 
     def create_comment(
         self,
@@ -310,7 +318,6 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         post_id: int,
         content: str,
         parent_id: int | None = None,
-        sync: bool = True,
     ) -> Any:
         user_id = self.get_user_id(username)
         if not user_id:
@@ -353,7 +360,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
                 )
             return int(comment_id or 0)
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
     def vote(
         self,
@@ -461,7 +468,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         limit: int = 25,
         cursor: int | None = None,
     ) -> dict[str, Any]:
-        """Generic feed router. Supported types: 'home', 'popular'"""
+        """Generic feed router. Supported types: 'home', 'popular'."""
         limit = self._limit(limit)
         if feed_type == "home":
             assert username is not None, "username required for home feed"
@@ -707,16 +714,17 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         )
 
     @staticmethod
-    def reddit_hot_score(upvotes: int, downvotes: int, created_at: float) -> float:
+    def reddit_hot_score(upvotes: int, downvotes: int, episode: int) -> float:
         """Reddit hot score: log-scaled net votes plus a recency bonus.
 
-        Newer posts score higher (``created_at / 45000`` grows with time), and the
-        score depends only on the post, not on when it is computed.
+        Recency is the simulation episode the post was created in (one episode is
+        worth a tenfold vote difference), not wall-clock time: rankings are
+        reproducible across runs and a resume gap does not boost newer posts.
         """
         score = upvotes - downvotes
         order = math.log10(max(abs(score), 1))
         sign = 1 if score > 0 else -1 if score < 0 else 0
-        return sign * order + created_at / 45000
+        return sign * order + episode
 
     def update_recommendations(
         self, active_user_ids: list[int] | None = None, max_posts: int = 10
@@ -748,7 +756,8 @@ class RedditLikePlatform(SqliteSocialEngineBase):
 
             # Get recent posts
             cursor = conn.execute(
-                "SELECT id, user_id, content, created_at, upvotes, downvotes FROM posts ORDER BY created_at DESC LIMIT 1000"
+                "SELECT id, user_id, content, created_at, upvotes, downvotes, episode FROM posts "
+                "ORDER BY created_at DESC LIMIT 1000"
             )
             posts = [
                 {
@@ -758,6 +767,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
                     "created_at": r[3],
                     "upvotes": r[4],
                     "downvotes": r[5],
+                    "episode": r[6] or 0,
                 }
                 for r in cursor.fetchall()
             ]
@@ -786,7 +796,7 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         """
         ranked = sorted(
             posts,
-            key=lambda p: self.reddit_hot_score(p["upvotes"], p["downvotes"], p["created_at"]),
+            key=lambda p: self.reddit_hot_score(p["upvotes"], p["downvotes"], p["episode"]),
             reverse=True,
         )
         rec_matrix = {}

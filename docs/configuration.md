@@ -107,7 +107,7 @@ hydra:
     name: ${scenario_name}_${now:%Y-%m-%d_%H-%M-%S}
   run:
     dir: outputs/${scenario_name}/${jobname_format}
-  output_subdir: configs/${jobname_format}
+  output_subdir: null
 
 experiment_name: independent
 ```
@@ -172,7 +172,7 @@ inherited.
 | `sim.llm.provider` | `openai` | Model provider: `openai`, `openai_compatible`, `scripted`, `disabled`, a built-in preset (see below), a registered name, or a class path |
 | `sim.llm.name` | `gpt-4o-mini` | LLM model name (passed to the model factory) |
 | `sim.llm.api_base` | `null` | Required base URL when `provider: openai_compatible`; also overrides the base URL of `provider: openai` (e.g. a proxy) and of a built-in preset |
-| `sim.llm.api_key` | `null` | API key (or set via the provider's environment variable). `openai_compatible` and keyless presets (`ollama`) send a placeholder when unset — never `OPENAI_API_KEY`, which would hand your OpenAI key to a third-party endpoint. Masked (with `authorization`/`x-api-key` headers and URL passwords) in every run artifact: `effective_config.yaml`, Hydra's config snapshot, and checkpoints |
+| `sim.llm.api_key` | `null` | API key (or set via the provider's environment variable). `openai_compatible` and keyless presets (`ollama`) send a placeholder when unset — never `OPENAI_API_KEY`, which would hand your OpenAI key to a third-party endpoint. Masked in every run artifact (`effective_config.yaml`, a multirun's `multirun.yaml`, checkpoints), together with every other credential-named key (`token`, `secret`, `password`, `authorization`, `*_key`, `apiKey`, …), CLI overrides that set one, URL userinfo, and secret-named query parameters |
 | `sim.llm.temperature` | `0.5` | Sampling temperature |
 | `sim.llm.disabled` | `false` | Use a no-op model (no API calls). **Incompatible with tool-call parsing** — see the note below; for an offline smoke run use `sim.llm.provider=scripted` instead |
 | `sim.llm.extra_kwargs` | `{}` | Provider request kwargs such as OpenAI-compatible `extra_body` settings |
@@ -632,16 +632,16 @@ outputs/
         │   ├── probe_events.jsonl         # Probe outputs
         │   └── checkpoints/               # Step checkpoints (if enabled)
         ├── default_2026-05-01_12-30-00.log
-        └── configs/N10_T5_independent_run1/   # hydra.output_subdir
-            ├── config.yaml                # Hydra-composed config snapshot
-            ├── hydra.yaml
-            ├── overrides.yaml             # CLI overrides for this run
-            └── effective_config.yaml      # Runtime-resolved config
+        └── configs/N10_T5_independent_run1/
+            └── effective_config.yaml      # Runtime-resolved config (credentials masked)
 ```
 
 The timestamp is in the leaf, so repeated runs of the same parameters accumulate
-side by side instead of overwriting each other. `hydra.output_subdir` is
-redirected to `configs/{jobname_format}`, so there is no `.hydra/` directory.
+side by side instead of overwriting each other. `hydra.output_subdir` is `null`:
+Hydra's own snapshot (`config.yaml`, `hydra.yaml`, `overrides.yaml`) would carry
+CLI credentials verbatim, so it is not written (and there is no `.hydra/`
+directory); the runtime mirrors its redacted effective config into `configs/`.
+A multirun's `multirun.yaml` is redacted in place when each job starts.
 
 ### Preflight validation
 
@@ -782,11 +782,12 @@ accepts exactly the keys the builder reads:
 Anything else fails validation naming the class, the bad key, and the nearest
 valid key — so `flow_tags:` no longer silently leaves every agent in the default
 flow. Per-agent constructor arguments belong under `params` (which stays open:
-it is validated against the agent class's own constructor at build time). The
-standard persona fields the builder fills in for every class (`context`, `bio`,
-`goal`, `style`, `seed_post`, `sim_role`, `flow_tag`, `world_context`, memories, …)
-reach a class only if its constructor declares them; any other key must be
-accepted, so a typo fails at build. A class-level `shared_memories` block is shared
+it is validated against the agent class's own constructor at build time): keys a
+class's own `params`/`field_map` name must be accepted, so a typo fails at build,
+while what the builder fills in for every class — `defaults.params`,
+`defaults.field_map`, and its own fields (`context`, `sim_role`, `seed_post`,
+memories, …) — reaches a class only if its constructor declares it (the spec
+records these as `lenient_params`). A class-level `shared_memories` block is shared
 within that class only — it is added to the run-wide `shared_memories`, never to
 other classes' agents. A bare memory string that looks like a file name
 (`memories.txt`) must resolve to a file; it is never taken as literal memory text. A
@@ -1217,11 +1218,11 @@ serving their flow forbids.
 
 ### Harness agents (no GM config needed)
 
-**Harness agents** (embedded Hermes/OpenClaw agents — see
-[Harness Agents](harness_agents.md)) need no special game-master components. Point a
-persona class at a harness agent (`class_path: silisocs.agents.harness.fake.FakeHarnessAgent`
-/ `hermes.HermesAgent` / `openclaw.OpenClawAgent`, optional `params.probe_mode` = `model`
-default or `harness`) and run on the **default** GM. The default action-prompt binds the
+**Harness agents** (embedded harnesses such as Hermes — see
+[Harness Agents](harness_agents.md); OpenClaw is not runnable yet) need no special
+game-master components. Point a persona class at a harness agent
+(`class_path: silisocs.agents.harness.fake.FakeHarnessAgent` / `hermes.HermesAgent`,
+optional `params.probe_mode` = `model` default or `harness`) and run on the **default** GM. The default action-prompt binds the
 per-turn Tool Bridge for agents that want one, and the shared resolve base records the
 self-describing harness turn regardless of which resolve is configured — so harness and
 native agents mix freely in one GM.
@@ -1288,7 +1289,10 @@ env:
 
 `sim.memory` governs how a NativeAgent *records* observations and *renders* the
 "Memory" section of its prompt at runtime — distinct from
-`sim.initialization.agents`, which only SEEDS memories at step 0.
+`sim.initialization.agents`, which only SEEDS memories at step 0. An observation
+is recorded to memory when it scrolls out of the agent's "Recent observations"
+window (`observation_history`, default 100), so the two sections never show the
+same item; `memory_history` caps those older memories plus the seeded ones.
 
 ```yaml
 sim:
@@ -1942,25 +1946,38 @@ phantom episode-0 rows); game masters rebuilt by a restore strategy are.
 Runs write checkpoint schema v8 and restore v7 and v8. A v7 checkpoint stored the
 Python RNG state as a pickle, which is never unpickled: its RNG restore is skipped
 with a warning, so `random`-module draws after the resume differ from the original
-run (seed-derived policies are unaffected).
+run (seed-derived policies are unaffected). Checkpoints mask credential-named params
+(an agent's `model.api_key`, …): an object the checkpoint adds that the current
+config does not declare is rebuilt with the *current* run's model assignment, never
+from its saved params' credentials.
 
 ### Fresh start vs resume
 
 Every run makes one fresh-start-vs-resume decision before it writes anything:
 
 - **Fresh start** (no checkpoint to resume, `auto_resume: false`, or a branch
-  child): the output directory must not already hold a run (`effective_config.yaml`,
-  checkpoints, or action events). Otherwise the run fails with a clear error instead
-  of appending to the old run's event logs and database. Use a new `output_dir`,
-  or delete the old run.
+  child): the output directory must not already hold a run's *data* (checkpoints,
+  event logs, `prompts_and_responses.jsonl`, or a backend database). Otherwise the
+  run fails with a clear error instead of appending to the old run's event logs and
+  database; use a new `output_dir`, or delete the old run. A directory holding only
+  an earlier attempt's config/manifest (it failed before writing data) is reused,
+  so retrying a failed run in place works.
 - **Auto-resume** (the output directory has checkpoints): the config must match the
   one those checkpoints were written under (its `effective_config.yaml`), except for
-  `num_steps`, `output_dir`, and `sim.checkpoint.*` — so extending a run works, but
-  changing, say, the seed fails naming the changed keys. Continue deliberately under
-  a new config with `sim.checkpoint.source_run`.
-- **In-place resume from checkpoint N**: rows a crashed attempt logged for episodes
-  `>= N` are dropped from the event logs (`action`/`exposure`/`probe`/`harness`
-  events and `prompts_and_responses.jsonl`) before episode N re-runs.
+  `num_steps`, `output_dir`, `sim.checkpoint.*`, and `sim.engine.control.*`, and
+  interpolated values (compared through what they reference) — so extending a run or
+  continuing a Studio run from the CLI works, but changing, say, the seed fails
+  naming the changed keys. Keys the old config lacks (new defaults from an upgrade)
+  only warn. Continue deliberately under a new config with `sim.checkpoint.source_run`.
+  A resume whose checkpoint already covers `num_steps` fails: there is nothing to run.
+- **In-place resume from checkpoint N** (auto-resume, or `source_run` pointing at the
+  run itself — a deliberate rewind): once the checkpoint is restored, the abandoned
+  timeline is dropped — checkpoints later than N, and event-log rows for episodes
+  `>= N` (`action`/`exposure`/`probe`/`harness` events and
+  `prompts_and_responses.jsonl`, plus the old `run_end` probe rows; rows with no
+  episode, such as harness-proxy prompt rows, stay). The resumed segment continues
+  `sim_metrics.json`: health counters accumulate, earlier episodes stay, and earlier
+  segments' token usage is kept under `meta.llm_usage_previous_segments`.
 
 ### Independent branches
 
@@ -2169,7 +2186,7 @@ interventions:
   - at_step: 8
     actions:
       - kind: inject_post                # one-shot (sugar for inject_action)
-        author: NewsBot                  # an existing agent / backend user
+        author: NewsBot                  # an agent in this run (checked before step 0)
         text: "BREAKING: ..."
       - kind: inject_action              # one-shot (the generic form)
         agent: Moderator
@@ -2269,7 +2286,7 @@ hydra:
     name: ${scenario_name}_${now:%Y-%m-%d_%H-%M-%S}
   run:
     dir: outputs/${scenario_name}/${jobname_format}
-  output_subdir: configs/${jobname_format}
+  output_subdir: null
 ```
 
 The simulation writes artifacts into the directory resolved by `hydra.run.dir` +
@@ -2398,7 +2415,9 @@ chooses" seam. A router is just a callable
 registration. It receives the flow's agent objects (call `agent.act(...)` freely),
 `gms` (`{gm name: game master}`, one per choice, in config order — read `gm.backend`
 freely), and `ctx` (`RouteInfo(flow, step, seed)` for a replay-stable decision), and
-returns each agent's chosen GM. `class_path` may point at a plain function (config
+returns each agent's chosen GM. A router that asks many agents can pass
+`{name: thunk}` to `ctx.run_calls(...)`, which runs them concurrently within the
+step's worker limit (the built-in `agent_choice` router does). `class_path` may point at a plain function (config
 `params` are bound as keyword arguments) or a class (built with `params`, instances
 callable).
 

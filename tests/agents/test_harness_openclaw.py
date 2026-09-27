@@ -5,8 +5,7 @@
 Covers the silisocs-side implementation: the MCP tool server routing calls to per-agent
 ToolSurfaces, gateway config generation, workspace seeding, and the adapter's turn logic
 with a fake WS transport that simulates OpenClaw calling MCP tools. The live gateway
-process + real WebSocket client are the opt-in integration path (``SILISOCS_OPENCLAW_BIN``)
-and are not exercised here.
+process and WebSocket client are not implemented, so ``OpenClawAgent`` refuses to build.
 """
 
 from __future__ import annotations
@@ -188,6 +187,14 @@ def test_adapter_snapshot_restore_workspace(tmp_path: Any) -> None:
     restored = OpenClawAdapter(name="Alice", workspace_dir=other)
     restored.restore(snap)
     assert "learned something" in (other / "MEMORY.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", ["../escape.md", "/tmp/abs.md", "sub/dir.md", "notes.txt"])
+def test_restore_refuses_names_outside_the_workspace(tmp_path: Any, name: str) -> None:
+    adapter = OpenClawAdapter(name="Alice", workspace_dir=tmp_path / "ws")
+    with pytest.raises(ValueError, match="invalid file names"):
+        adapter.restore({"workspace": {name: "x"}})
+    assert not (tmp_path / "escape.md").exists()
 
 
 def test_openclaw_agent_refuses_to_build_until_the_gateway_exists(tmp_path: Any) -> None:

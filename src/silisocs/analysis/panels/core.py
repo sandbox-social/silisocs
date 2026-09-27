@@ -8,9 +8,9 @@ from typing import Any
 from silisocs.analysis.charts import line_figure, table
 from silisocs.analysis.inputs import event_frame, probe_frame
 from silisocs.analysis.panel import Figure, Grid, Markdown, Panel, Table, register_panel
-from silisocs.evaluations.normalize import parse_number
 from silisocs.evaluations.probe_scoring import load_probe_type_map, probe_kind
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
+from silisocs.runtime.text import parse_number
 
 
 @register_panel

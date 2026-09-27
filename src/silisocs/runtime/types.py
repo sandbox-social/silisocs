@@ -42,7 +42,7 @@ class ActionSpec:
     """Prompt and response contract for one runtime action request."""
 
     prompt: str
-    output_type: OutputType | str
+    output_type: OutputType  # a str is accepted by __init__ and normalized
     options: tuple[str, ...] = ()
     tag: str | None = None
     extra_args: Mapping[str, Any] = field(default_factory=dict)
@@ -67,12 +67,7 @@ class ActionSpec:
         object.__setattr__(self, "extra_args", dict(extra_args or {}))
 
     def __str__(self) -> str:
-        output_value = (
-            self.output_type.value
-            if isinstance(self.output_type, OutputType)
-            else str(self.output_type)
-        )
-        return f"prompt: {self.prompt} ;;type: {output_value}"
+        return f"prompt: {self.prompt} ;;type: {self.output_type.value}"
 
 
 @dataclass(frozen=True)
@@ -93,7 +88,7 @@ class ToolCall:
 class ActionOutput:
     """Typed action response returned by agents."""
 
-    output_type: OutputType | str
+    output_type: OutputType  # a str is accepted by __init__ and normalized
     _text: str = ""
     _tool_calls: tuple[ToolCall, ...] = ()
     structured: Mapping[str, Any] | None = None
@@ -183,13 +178,8 @@ class ActionOutput:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this action output to a JSON-friendly mapping."""
-        output_type = (
-            self.output_type.value
-            if isinstance(self.output_type, OutputType)
-            else str(self.output_type)
-        )
         return {
-            "output_type": output_type,
+            "output_type": self.output_type.value,
             "text": self._text,
             "tool_calls": [
                 {"name": call.name, "arguments": dict(call.arguments)} for call in self._tool_calls

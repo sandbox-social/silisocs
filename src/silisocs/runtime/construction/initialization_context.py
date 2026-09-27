@@ -117,7 +117,13 @@ def populate_agent_data(
 
     for agent in agent_configs:
         agent_name = agent.params["name"]
-        sim_roles[agent_name] = agent.params["sim_role"]["name"]
+        sim_role = agent.params.get("sim_role")
+        if not isinstance(sim_role, Mapping) or not sim_role.get("name"):
+            raise ValueError(
+                f"Agent spec {agent_name!r} ({agent.class_path}) has no sim_role; a custom "
+                "agents.builder must set params['sim_role'] = {'name': <role>}."
+            )
+        sim_roles[agent_name] = sim_role["name"]
 
     configured_gms = list(game_masters)
     if not configured_gms:

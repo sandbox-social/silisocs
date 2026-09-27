@@ -148,22 +148,32 @@ def _normalize_override_value(value: Any) -> str:
 
 
 def _override_path(key: str) -> str:
-    """The config path an override key targets, without its ``+``/``++`` prefix."""
-    return key.lstrip("+")
+    """The config path an override key targets, without its ``+``/``++``/``~`` prefix."""
+    return key.lstrip("+~")
+
+
+def _plus_prefix(key: str) -> str:
+    return key[: len(key) - len(key.lstrip("+"))]
 
 
 def _merge_overrides(*parts: dict[str, Any]) -> dict[str, Any]:
     """Merge override layers so the most specific wins AND is emitted last.
 
-    Keys are matched by config path, so a later ``++sim.x`` replaces an earlier
-    ``sim.x`` (and vice versa); insertion order is the emit order Hydra applies.
+    Keys are matched by config path: a later layer's value replaces an earlier
+    one's, keeping the longest ``+``/``++`` prefix any layer used for that path (a
+    key only a ``+`` can add must keep it when a later layer re-sets it bare). A
+    ``~`` deletion is emitted as written. Insertion order is the emit order Hydra
+    applies.
     """
     out: dict[str, Any] = {}
     for part in parts:
         for key, value in part.items():
-            for existing in [k for k in out if _override_path(k) == _override_path(key)]:
+            path = _override_path(key)
+            previous = [k for k in out if _override_path(k) == path]
+            for existing in previous:
                 del out[existing]
-            out[key] = value
+            plus = max((_plus_prefix(k) for k in [*previous, key]), key=len)
+            out[key if key.startswith("~") else plus + path] = value
     return out
 
 
@@ -362,12 +372,13 @@ def _resolve_condition_eval_specs(
 
 
 def expand_runs(  # noqa: C901, PLR0912, PLR0915
-    study_path: Path, study_data: dict[str, Any]
+    study_path: Path, study_data: dict[str, Any], repo_root: Path | None = None
 ) -> tuple[list[RunSpec], tuple[EvalSpec, ...], dict[str, Any]]:
     """Validate a study document and expand it into the concrete run matrix.
 
     Returns the expanded ``RunSpec`` list, the study-global evaluator specs, and
-    the validated ``study`` mapping.
+    the validated ``study`` mapping. With ``repo_root`` (every executing verb
+    passes it), run output directories are absolute, anchored there.
     """
     validate_schema(study_data)
 
@@ -472,55 +483,33 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
                     f"hypotheses.{hyp_id}.conditions.{cond_id}.output_root_override must be a string"
                 )
 
+            # Fields every run of this condition shares, reused or launched.
+            common: dict[str, Any] = {
+                "study_name": study_name,
+                "study_id": study_id,
+                "hypothesis_id": hyp_id,
+                "condition_id": cond_id,
+                "sub_experiment": sub_experiment,
+                "execution_mode": mode,
+                "runner_module": runner_module,
+                "re_evaluate": re_evaluate,
+                "eval_specs": merged_eval_specs,
+            }
             if mode == "reuse_existing":
-                reuse = ensure_mapping(
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse",
-                    cond_node.get("reuse"),
-                )
-                reuse_runs = reuse.get("runs", [])
-                for idx, ref in enumerate(reuse_runs):
-                    if not isinstance(ref, dict):
-                        raise StudyConfigError(
-                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse.runs[{idx}] must be mapping"
-                        )
-                    source = ref.get("source")
-                    if not isinstance(source, str) or not source:
-                        raise StudyConfigError(
-                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse.runs[{idx}].source is required"
-                        )
-                    scenario = ref.get("scenario", scenarios[0])
-                    seed = ref.get("seed", run_defaults.get("seed", 1))
-                    if not isinstance(scenario, str) or not scenario:
-                        raise StudyConfigError(
-                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse.runs[{idx}].scenario must be non-empty string"
-                        )
-                    if not isinstance(seed, int):
-                        raise StudyConfigError(
-                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse.runs[{idx}].seed must be int"
-                        )
-                    run_specs.append(
-                        RunSpec(
-                            run_id=f"{hyp_id}__{cond_id}__reuse_{idx}",
-                            study_name=study_name,
-                            study_id=study_id,
-                            hypothesis_id=hyp_id,
-                            condition_id=cond_id,
-                            sub_experiment=sub_experiment,
-                            scenario=scenario,
-                            seed=seed,
-                            run_name=f"{hyp_id}__{cond_id}__reuse_{idx}",
-                            execution_mode=mode,
-                            overrides={},
-                            config_path=cond_config_path,
-                            runner_module=runner_module,
-                            re_evaluate=re_evaluate,
-                            working_directory=working_directory,
-                            command_override=None,
-                            eval_specs=merged_eval_specs,
-                            reused_source=source,
-                            reused_eval=ref.get("eval"),
-                        )
+                run_specs.extend(
+                    _reuse_run_specs(
+                        f"hypotheses.{hyp_id}.conditions.{cond_id}",
+                        ensure_mapping(
+                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse",
+                            cond_node.get("reuse"),
+                        ),
+                        default_scenario=scenarios[0],
+                        default_seed=run_defaults.get("seed", 1),
+                        config_path=cond_config_path,
+                        working_directory=working_directory,
+                        common=common,
                     )
+                )
                 continue
 
             seeds = resolve_seeds(
@@ -559,6 +548,10 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
                             study_workspace(study_id)
                             / default_run_dir(hyp_id, cond_id, scenario, seed)
                         )
+                    if repo_root is not None:
+                        # Anchored at the repo root, not the run's working_directory:
+                        # one study keeps one tree whatever cwd a condition runs in.
+                        output_dir = str((repo_root / output_dir).resolve())
                     command_override = None
                     if command_template is not None:
                         command_override = format_command_template(
@@ -579,29 +572,65 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
 
                     run_specs.append(
                         RunSpec(
+                            **common,
                             run_id=run_id,
-                            study_name=study_name,
-                            study_id=study_id,
-                            hypothesis_id=hyp_id,
-                            condition_id=cond_id,
-                            sub_experiment=sub_experiment,
                             scenario=scenario,
                             seed=seed,
                             run_name=run_name,
-                            execution_mode=mode,
                             overrides=copy.deepcopy(merged),
                             config_path=resolved_config_path,
-                            runner_module=runner_module,
-                            re_evaluate=re_evaluate,
                             working_directory=resolved_working_directory,
                             output_dir=output_dir,
                             command_override=command_override,
-                            eval_specs=merged_eval_specs,
                         )
                     )
 
     _reject_colliding_runs(run_specs)
     return run_specs, global_eval_specs, study
+
+
+def _reuse_run_specs(
+    where: str,
+    reuse: dict[str, Any],
+    *,
+    default_scenario: str,
+    default_seed: Any,
+    config_path: str | None,
+    working_directory: str | None,
+    common: dict[str, Any],
+) -> list[RunSpec]:
+    """One spec per ``reuse.runs`` reference of a ``reuse_existing`` condition."""
+    specs: list[RunSpec] = []
+    for idx, ref in enumerate(reuse.get("runs", [])):
+        at = f"{where}.reuse.runs[{idx}]"
+        if not isinstance(ref, dict):
+            raise StudyConfigError(f"{at} must be mapping")
+        source = ref.get("source")
+        if not isinstance(source, str) or not source:
+            raise StudyConfigError(f"{at}.source is required")
+        scenario = ref.get("scenario", default_scenario)
+        seed = ref.get("seed", default_seed)
+        if not isinstance(scenario, str) or not scenario:
+            raise StudyConfigError(f"{at}.scenario must be non-empty string")
+        if not isinstance(seed, int):
+            raise StudyConfigError(f"{at}.seed must be int")
+        run_id = f"{common['hypothesis_id']}__{common['condition_id']}__reuse_{idx}"
+        specs.append(
+            RunSpec(
+                **common,
+                run_id=run_id,
+                scenario=scenario,
+                seed=seed,
+                run_name=run_id,
+                overrides={},
+                config_path=config_path,
+                working_directory=working_directory,
+                command_override=None,
+                reused_source=source,
+                reused_eval=ref.get("eval"),
+            )
+        )
+    return specs
 
 
 def _reject_colliding_runs(run_specs: list[RunSpec]) -> None:

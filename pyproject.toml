@@ -47,7 +47,6 @@ concordia = [
   "pandas>=2.2",
 ]
 analysis = [
-  "ipympl>=0.9.4,<0.10.0",
   # `silisocs-report` (analysis/report.py) imports jinja2 lazily to render the
   # export through Studio's `_output.html` macro (missing -> a one-line
   # install hint); it must not need the whole `studio` extra to run.
@@ -55,12 +54,6 @@ analysis = [
   "matplotlib>=3.9.1,<4.0.0",
   # `EventFrame.to_pandas()` imports pandas lazily; this extra is what supplies it.
   "pandas>=2.2",
-  "plotly>=5.22.0,<6.0.0",
-  "powerlaw>=1.5,<2.0.0",
-  "python-louvain>=0.16,<0.17",
-  "scipy>=1.14.1,<2.0.0",
-  "seaborn>=0.13.2,<0.14.0",
-  "tiktoken>=0.7.0,<0.8.0",
 ]
 studio = [
   "fastapi>=0.110.1,<1.0.0",
@@ -203,6 +196,7 @@ source_modules = [
   "silisocs.runtime.plugins",
   "silisocs.runtime.provenance",
   "silisocs.runtime.prompts",
+  "silisocs.runtime.text",
 ]
 forbidden_modules = [
   "silisocs.adapters",
@@ -242,7 +236,7 @@ layers = [
   "silisocs.environments",
   "silisocs.agents",
   "silisocs.adapters",
-  "silisocs.runtime.types : silisocs.runtime.io : silisocs.runtime.telemetry : silisocs.runtime.class_loading : silisocs.runtime.language_models : silisocs.runtime.concurrency : silisocs.runtime.model_fields : silisocs.runtime.plugins : silisocs.runtime.provenance : silisocs.runtime.prompts",
+  "silisocs.runtime.types : silisocs.runtime.io : silisocs.runtime.telemetry : silisocs.runtime.class_loading : silisocs.runtime.language_models : silisocs.runtime.concurrency : silisocs.runtime.model_fields : silisocs.runtime.plugins : silisocs.runtime.provenance : silisocs.runtime.prompts : silisocs.runtime.text",
   "silisocs.design | silisocs.exceptions",
 ]
 ignore_imports = [
@@ -286,6 +280,7 @@ ignore_imports = [
 [tool.mypy]  # https://mypy.readthedocs.io/en/latest/config_file.html
 junit_xml = "reports/mypy.xml"
 plugins = "pydantic.mypy"
+check_untyped_defs = true
 ignore_missing_imports = true
 disable_error_code = ["import-untyped"]
 pretty = true
@@ -314,8 +309,31 @@ exclude = ["./concordia"]
 
 [tool.ruff.lint]
 select = ["A", "ASYNC", "B", "C4", "C90", "D", "DTZ", "E", "F", "FLY", "FURB", "I", "ISC", "LOG", "N", "NPY", "PERF", "PGH", "PIE", "PL", "PT", "Q", "RET", "RUF", "RSE", "SIM", "TID", "UP", "W", "YTT"]
-ignore = ["D203", "D213", "E501", "PGH003", "RET504"]
+ignore = [
+  "D203", "D213", "E501", "PGH003", "RET504",
+  # Extension ABCs (BackendApp, InterventionHandler, ...) deliberately ship optional
+  # hooks as empty no-op defaults; forcing @abstractmethod would make them mandatory.
+  "B027",
+]
 unfixable = ["F401", "F841"]
+# Console emoji the backends print on follow/unfollow, not typos for +/-.
+allowed-confusables = ["➕", "➖"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests are behavior specs, not API surface:
+# - D1xx/D205/D401: a test's name is its documentation; docstrings, when present,
+#   are free-form prose about behavior, not numpy-style API docs.
+# - PLR2004: literal expected values ARE the assertion.
+# - PLC0415: function-local imports keep optional extras (importorskip) and
+#   import-time side effects scoped to the test that needs them.
+# - PLR0913: pytest injects fixtures as parameters; the count is the fixture set.
+"tests/**" = ["D1", "D205", "D401", "PLR2004", "PLC0415", "PLR0913"]
+# The async model twins mirror the sync signatures, which take `timeout`.
+"src/silisocs/runtime/language_models/**" = ["ASYNC109"]
+# Standalone reproduction scripts cap BLAS thread env vars before importing numpy.
+"replications/**/tools/*.py" = ["E402"]
+# Exact reproduction of the original code, which seeds NumPy's global RNG.
+"replications/echo_chambers/tools/run_original_graph_experiment.py" = ["NPY002"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

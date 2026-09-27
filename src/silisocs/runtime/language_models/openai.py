@@ -18,7 +18,6 @@ from silisocs.runtime.language_models.base import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TERMINATORS,
     DEFAULT_TIMEOUT_SECONDS,
-    ContextLocal,
     InvalidResponseError,
     LanguageModel,
     extract_choice_response,
@@ -41,9 +40,17 @@ def _is_retryable(exc: Exception, *, catch_all: bool) -> bool:
     """Whether a failed request attempt is worth retrying."""
     if isinstance(exc, openai.APIStatusError):
         return exc.status_code in _RETRYABLE_STATUSES or exc.status_code >= 500
+    if isinstance(exc, openai.APIResponseValidationError):  # same reply on every attempt
+        return False
     if isinstance(exc, openai.APIError):  # connection/timeout, or an error body without status
         return True
     return catch_all
+
+
+def _rejects_schema(exc: openai.BadRequestError) -> bool:
+    """Whether a 400 is the provider refusing ``response_format``/``json_schema``."""
+    text = str(exc).lower()
+    return any(marker in text for marker in ("response_format", "json_schema", "schema"))
 
 
 def dynamically_adjust_temperature(attempt: int, max_attempts: int) -> float:
@@ -111,12 +118,8 @@ class OpenAILanguageModel(LanguageModel):
         # becomes GBs per episode and the async writer back-pressures the turn
         # workers. <= 0 disables truncation.
         self.debug_log_max_chars = int(debug_log_max_chars)
-        self.meta_data = {"episode_idx": -1, "agent_name": "", "phase": "", "tag": ""}
         self.agent_names: list[str] = []
         self._agent_name_index: dict[str, str] = {}
-        # Per-call runtime context, isolated per thread AND per asyncio task so
-        # interleaved async turns on one loop thread cannot clobber each other.
-        self._local = ContextLocal()
         self._max_retries = int(os.getenv("SIM_LLM_MAX_RETRIES", _DEFAULT_MAX_RETRIES))
         self._backoff_base_seconds = float(
             os.getenv("SIM_LLM_BACKOFF_BASE_SECONDS", _DEFAULT_BACKOFF_BASE_SECONDS)
@@ -193,7 +196,8 @@ class OpenAILanguageModel(LanguageModel):
             return
         prompt = self._truncate_for_log(prompt)
         output = self._truncate_for_log(output)
-        agent_name = getattr(self._local, "agent_name", None) if hasattr(self, "_local") else None
+        turn = self.runtime_context()
+        agent_name = turn.get("agent_name")
         if not agent_name:
             prefix = prompt[:110]
             index = getattr(self, "_agent_name_index", {})
@@ -203,45 +207,17 @@ class OpenAILanguageModel(LanguageModel):
                     break
             if not agent_name:
                 agent_name = "not found"
-        # A local row, never the shared ``meta_data``: concurrent turns log at once.
         row: dict[str, Any] = {
             "prompt": prompt,
             "output": output,
-            "episode_idx": _coerce_int(
-                getattr(self._local, "episode_idx", self.meta_data.get("episode_idx", -1))
-            ),
+            "episode_idx": _coerce_int(turn.get("episode_idx", -1)),
             "agent_name": str(agent_name),
-            "phase": str(getattr(self._local, "phase", self.meta_data.get("phase", "")) or ""),
-            "tag": str(getattr(self._local, "tag", self.meta_data.get("tag", "")) or ""),
+            "phase": str(turn.get("phase") or ""),
+            "tag": str(turn.get("tag") or ""),
         }
         if usage is not None:
             row["prompt_tokens"], row["completion_tokens"] = usage
         write_jsonl_item(row, self._log_file)
-
-    def set_runtime_context(
-        self,
-        *,
-        agent_name: str | None = None,
-        episode_idx: int | None = None,
-        phase: str | None = None,
-        action_tag: str | None = None,
-    ) -> None:
-        if agent_name is not None:
-            self._local.agent_name = str(agent_name)
-        if episode_idx is not None:
-            self._local.episode_idx = int(episode_idx)
-            self.meta_data["episode_idx"] = int(episode_idx)
-        if phase is not None:
-            self._local.phase = str(phase)
-        if action_tag is not None:
-            self._local.tag = str(action_tag)
-
-    def clear_runtime_context(self) -> None:
-        # Clear only THIS thread's context: rebinding self._local would replace the
-        # shared object and wipe other in-flight threads' per-thread context.
-        for attr in ("agent_name", "episode_idx", "phase", "tag"):
-            if hasattr(self._local, attr):
-                delattr(self._local, attr)
 
     def _rebuild_agent_name_index(self) -> None:
         index: dict[str, str] = {}
@@ -259,7 +235,7 @@ class OpenAILanguageModel(LanguageModel):
         model-wide phase the engine brackets around a probe or action sweep.
         An unbucketed phase such as ``routing`` counts as ``other``.
         """
-        phase = getattr(self._local, "phase", None) or self._retry_phase
+        phase = self.runtime_context().get("phase") or self._retry_phase
         return phase if phase in self._phase_counters else "other"
 
     def _record_retry_outcome(self, retries: int, success: bool) -> None:
@@ -640,8 +616,10 @@ class OpenAILanguageModel(LanguageModel):
             nonlocal response_format
             try:
                 response = _create()
-            except openai.BadRequestError:
-                if response_format["type"] == "json_object":
+            except openai.BadRequestError as exc:
+                # Only a rejected response_format falls back; any other 400 (e.g. a
+                # context-length overflow) fails the same way in json_object mode.
+                if response_format["type"] == "json_object" or not _rejects_schema(exc):
                     raise
                 # The provider rejects json_schema: use plain json_object mode from now on.
                 response_format = {"type": "json_object"}
@@ -657,31 +635,28 @@ class OpenAILanguageModel(LanguageModel):
             self._retry_request(_attempt, label="Structured output", catch_all=True),
         )
 
-    def _backoff_delay_or_fail(self, attempt: int, label: str) -> float:
-        """Return the next backoff delay, or raise once retries are exhausted
-        (shared by the sync and async retry loops).
+    def _backoff_or_fail(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> float:
+        """Return the delay before retrying ``exc``; raise it (or exhaustion) instead.
+
+        A permanent failure re-raises at once; once retries are exhausted a
+        ``RuntimeError`` chained to the last failure is raised. Both count as a failed
+        call. Shared by the sync and async retry loops.
         """
+        if not _is_retryable(exc, catch_all=catch_all):
+            self._record_retry_outcome(attempt, success=False)
+            raise exc
+        print(f"{label} error (attempt {attempt + 1}): {exc}")
         if attempt >= self._max_retries:
             self._record_retry_outcome(attempt, success=False)
             raise RuntimeError(
                 f"{label} failed after bounded retries. "
                 f"max_retries={self._max_retries}, model={self._model_name}"
-            )
+            ) from exc
         sleep_seconds = min(
             self._backoff_base_seconds * (2**attempt),
             self._backoff_max_seconds,
         )
         return sleep_seconds + random.uniform(0, self._backoff_base_seconds)
-
-    def _sleep_or_fail(self, attempt: int, label: str) -> None:
-        time.sleep(self._backoff_delay_or_fail(attempt, label))
-
-    def _check_retryable(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> None:
-        """Re-raise a permanent failure (counted as failed); report a retryable one."""
-        if not _is_retryable(exc, catch_all=catch_all):
-            self._record_retry_outcome(attempt, success=False)
-            raise exc
-        print(f"{label} error (attempt {attempt + 1}): {exc}")
 
     def _retry_request(
         self, attempt_fn: Callable[[int], Any], *, label: str, catch_all: bool = False
@@ -693,15 +668,15 @@ class OpenAILanguageModel(LanguageModel):
         Transient API failures (connection, timeout, 408/409/429, 5xx) — and, when
         ``catch_all`` is set, any non-API exception such as an unparsable reply —
         trigger a backoff and retry; a permanent API error (other 4xx) raises at
-        once. When retries are exhausted, ``_sleep_or_fail`` raises; the trailing
+        once. When retries are exhausted, ``_backoff_or_fail`` raises; the trailing
         ``RuntimeError`` is a defensive backstop the loop never reaches in practice.
         """
         for attempt in range(self._max_retries + 1):
             try:
                 return attempt_fn(attempt)
             except Exception as exc:
-                self._check_retryable(exc, attempt, label, catch_all)
-            self._sleep_or_fail(attempt, label)
+                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
+            time.sleep(delay)
         raise RuntimeError(f"{label} did not produce a response.")
 
     async def _retry_request_async(
@@ -718,8 +693,8 @@ class OpenAILanguageModel(LanguageModel):
             try:
                 return await attempt_fn(attempt)
             except Exception as exc:
-                self._check_retryable(exc, attempt, label, catch_all)
-            await asyncio.sleep(self._backoff_delay_or_fail(attempt, label))
+                delay = self._backoff_or_fail(exc, attempt, label, catch_all)
+            await asyncio.sleep(delay)
         raise RuntimeError(f"{label} did not produce a response.")
 
 

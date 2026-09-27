@@ -97,6 +97,82 @@ def test_auto_resume_continues_without_duplicating_events(tmp_path: Path) -> Non
     assert labels[(0, "post")] == labels[(1, "post")] == 2
 
 
+def test_resume_continues_the_earlier_segments_telemetry(tmp_path: Path) -> None:
+    run_dir = _run(tmp_path / "run", "num_steps=1", "sim.checkpoint.every_n_steps=1")
+    metrics_path = run_dir / "sim_metrics.json"
+    first = json.loads(metrics_path.read_text(encoding="utf-8"))
+    first["counters"]["agent_turn_failures"] = 3  # a degraded first segment
+    metrics_path.write_text(json.dumps(first), encoding="utf-8")
+
+    _run(tmp_path / "run", "num_steps=2", "sim.checkpoint.every_n_steps=1")
+
+    resumed = json.loads(metrics_path.read_text(encoding="utf-8"))
+    assert resumed["counters"]["agent_turn_failures"] >= 3
+    assert [row["episode"] for row in resumed["episode_metrics"]] == [0, 1]
+    assert resumed["meta"]["llm_usage_previous_segments"]
+
+
+def test_in_place_rewind_discards_the_abandoned_timeline(tmp_path: Path) -> None:
+    run_dir = _run(tmp_path / "run", "num_steps=3", "sim.checkpoint.every_n_steps=1")
+
+    _run(
+        tmp_path / "run",
+        "num_steps=2",
+        "sim.checkpoint.every_n_steps=1",
+        f"sim.checkpoint.source_run={run_dir}",
+        "sim.checkpoint.source_step=1",
+    )
+
+    checkpoints = sorted(path.name for path in (run_dir / "checkpoints").iterdir())
+    assert checkpoints == ["step_1_checkpoint.json", "step_2_checkpoint.json"]
+    rows = (run_dir / "action_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert {json.loads(row)["episode"] for row in rows} == {0, 1}
+
+
+def test_a_run_that_failed_before_writing_data_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _broken_build(_cfg) -> None:
+        raise RuntimeError("boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "build_game_masters", _broken_build)
+        with pytest.raises(RuntimeError, match="boom"):
+            _run(tmp_path / "run", "num_steps=1")
+    assert _manifest(tmp_path / "run")["status"] == "failed"
+
+    assert load_run(_run(tmp_path / "run", "num_steps=1")).status == "success"
+
+
+def test_relative_source_run_resolves_against_the_callers_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _run(Path("parent"), "num_steps=2", "sim.checkpoint.every_n_steps=1")
+
+    child = _run(
+        Path("child"),
+        "num_steps=2",
+        "sim.checkpoint.source_run=parent",
+        "sim.checkpoint.source_step=1",
+    )
+
+    assert load_run(child).status == "success"
+
+
+def test_sigterm_handler_installed_from_c_is_restored_as_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(signal, "getsignal", lambda _signum: None)  # as for a C handler
+    try:
+        with session._restored_process_state():
+            pass  # restoring must not call signal.signal(SIGTERM, None)
+        assert signal.signal(signal.SIGTERM, original) == signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
 def test_auto_resume_refuses_a_changed_config(tmp_path: Path) -> None:
     _run(tmp_path / "run", "num_steps=1", "sim.checkpoint.every_n_steps=1")
 

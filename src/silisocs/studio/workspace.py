@@ -44,7 +44,18 @@ _EXTENSION_KEYS = frozenset(
     }
 )
 _SKIPPED_MODULE_PARTS = frozenset(
-    {".git", ".venv", "__pycache__", "build", "dist", "node_modules", "scenarios", "tests"}
+    # Run outputs are data (possibly downloaded): never catalogued as code.
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "node_modules",
+        "outputs",
+        "scenarios",
+        "tests",
+    }
 )
 _BASE_CATALOGS = {
     "ActionPromptComponent": "component.action_prompt",

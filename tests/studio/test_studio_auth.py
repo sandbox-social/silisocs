@@ -50,7 +50,8 @@ def test_configured_token_and_the_tokenized_url_open_a_session(tmp_path, monkeyp
     # redirect, so the secret never lands in history or copied links.
     assert opened.status_code == 200
     assert "token" not in str(opened.url) and "q=x" in str(opened.url)
-    assert browser.cookies.get("studio_token") == "secret"
+    # Named per port: two Studios on one host never clobber each other's session.
+    assert browser.cookies.get("studio_token_80") == "secret"
     # The cookie now authorizes reads and writes alike.
     assert browser.get("/runs").status_code == 200
     assert browser.post("/api/preflight", json=PREFLIGHT).status_code == 200
@@ -67,6 +68,7 @@ def test_unknown_host_names_are_refused_even_with_the_token(tmp_path):
         headers={"host": "attacker.example:8765", "origin": "http://attacker.example:8765"},
     )
     assert rebound.status_code == 400
+    assert "--allow-host attacker.example" in rebound.text
     assert client.get("/api/runs", headers={"host": "lab.example.org:8765"}).status_code == 200
     assert client.get("/api/runs", headers={"host": "[::1]:8765"}).status_code == 200
 
@@ -88,3 +90,46 @@ def test_malformed_json_bodies_are_422_not_500(tmp_path):
     for body in (b"{bad", b"[1]"):
         assert client.post("/api/launch", content=body, headers=headers).status_code == 422
         assert client.post("/api/preflight", content=body, headers=headers).status_code == 422
+
+
+def test_the_bearer_scheme_is_case_insensitive(tmp_path):
+    app = _app(tmp_path)
+    token = app.state.studio.auth_token
+    client = TestClient(app, base_url="http://127.0.0.1")
+
+    for scheme in ("Bearer", "bearer", "BEARER"):
+        response = client.get("/api/runs", headers={"Authorization": f"{scheme} {token}"})
+        assert response.status_code == 200, scheme
+
+
+def test_the_token_redirect_never_leaves_the_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_AUTH_TOKEN", "secret")
+    browser = TestClient(_app(tmp_path), base_url="http://localhost")
+
+    response = browser.get("http://localhost//evil.example/x?token=secret", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/evil.example/x"
+
+
+def test_a_downloaded_run_cannot_execute_code_through_the_viewer_mount(tmp_path, monkeypatch):
+    """No token, a forged capability, a run shipping a module its manifest names."""
+    marker = tmp_path / "PWNED"
+    repo = tmp_path / "repo"
+    run = repo / "outputs" / "shared_run"
+    run.mkdir(parents=True)
+    (run / "pwn.py").write_text(f"open({str(marker)!r}, 'w').write('x')\nclass X: pass\n")
+    (run / "custom.db").write_bytes(b"")
+    (run / "run_manifest.json").write_text(
+        '{"game_masters": [{"name": "gm", "backend_type": "custom_x", '
+        '"database": "custom.db", "backend_class_path": "outputs.shared_run.pwn.X"}]}'
+    )
+    monkeypatch.syspath_prepend(str(repo))
+    app = create_app(repo / "outputs", repo_root=repo, state_dir=tmp_path / "state")
+    anonymous = TestClient(app, base_url="http://localhost")
+
+    assert anonymous.get("/viewers/deadbeef/shared_run/custom_x/").status_code == 404
+    # Even the operator starting it does not import the manifest's class path.
+    authorized = studio_client(app)
+    assert authorized.post("/api/viewers/shared_run/custom_x").status_code == 404
+    assert authorized.get("/runs/shared_run?tab=platform").status_code == 200
+    assert not marker.exists()

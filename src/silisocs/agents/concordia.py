@@ -54,9 +54,7 @@ class ConcordiaAgent(prefab_lib.Prefab):
         memory_bank: Any,
     ) -> EntityAgentWithLogging:
         agent_name = str(self.params.get("name", "Alice"))
-        world_context = str(
-            self.params.get("world_context", "") or self.params.get("election_info", "")
-        )
+        world_context = str(self.params.get("world_context", "") or "")
         persona_context = str(self.params.get("context", ""))
         roleplaying = str(
             self.params.get("roleplaying_instructions", DEFAULT_ROLEPLAYING_INSTRUCTIONS)

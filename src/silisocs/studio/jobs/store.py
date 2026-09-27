@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from silisocs.runtime.io.redaction import redact_secrets
+
 TERMINAL_STATUSES = frozenset({"finished", "failed", "killed", "orphaned"})
 
 
@@ -42,9 +44,10 @@ class Job:
         return self.command.get("control_path")
 
     def to_dict(self) -> dict[str, Any]:
+        """The API projection: credentials in the launch command are masked."""
         data = asdict(self)
         del data["command_json"]
-        data["command"] = self.command
+        data["command"] = redact_secrets(self.command)
         data["control_path"] = self.control_path
         data["interactive"] = bool(self.control_path)
         return data

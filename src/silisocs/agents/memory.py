@@ -1,15 +1,16 @@
 """Agent memory policies (``sim.memory``).
 
-A ``MemoryPolicy`` owns an agent's accumulated memory: how observations are
+A ``MemoryPolicy`` owns an agent's accumulated memory: how memories are
 RECORDED and how the "Memory" section of the agent's prompt is RENDERED. It is
 held inside the agent, so its state rides in the agent's ``get_state`` /
-``set_state`` and is checkpointed for free.
+``set_state`` and is checkpointed for free. NativeAgent records its seeded
+memories and each observation as it scrolls out of the "Recent observations"
+window, so the two prompt sections never repeat an item.
 
 Built-ins:
 
-* ``window`` (default) — the long-standing behavior: keep the last
-  ``memory_history`` memories, render the last ``render_count`` (10). Byte
-  identical to the pre-slot NativeAgent.
+* ``window`` (default) — keep the last ``memory_history`` memories, render the
+  last ``render_count`` (10).
 * ``retrieval`` — a recency window PLUS relevance recall: always render the last
   ``window_count`` memories verbatim, and prepend the ``retrieved_count``
   memories from the OLDER remainder most relevant to the current query (last
@@ -39,6 +40,7 @@ from silisocs.runtime.class_loading import (
     instantiate_with_supported_kwargs,
     load_class,
     reject_unsupported_kwargs,
+    slot_parts,
 )
 
 logger = logging.getLogger(__name__)
@@ -316,12 +318,9 @@ def build_memory_policy(slot_cfg: Mapping[str, Any] | None = None) -> MemoryPoli
     so each agent gets its own policy instance. ``memory_history`` (a per-agent
     param) is the default store cap; ``model`` is used only by ``summarizing``.
     """
-    cfg = dict(slot_cfg or {})
-    class_path = str(cfg.get("class_path") or "").strip()
-    built_in = str(cfg.get("built_in") or "window").strip()
-    params = {
-        key: value for key, value in dict(cfg.get("params") or {}).items() if value is not None
-    }
+    built_in, class_path, raw_params = slot_parts(slot_cfg or {})
+    built_in = built_in or "window"
+    params = {key: value for key, value in raw_params.items() if value is not None}
     if class_path:
         cls = load_class(class_path)
         if not (isinstance(cls, type) and issubclass(cls, MemoryPolicy)):

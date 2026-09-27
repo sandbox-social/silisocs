@@ -21,7 +21,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -76,10 +76,18 @@ class SqliteSocialEngineBase:
         # thousands of fds over a long run.
         self._connections: dict[sqlite3.Connection, threading.Thread] = {}
         self._connections_lock = threading.Lock()
+        # Recommendation order: the stored rank; a read-only view of a database
+        # written before ranks were stored (it cannot migrate) falls back to
+        # insertion order, which is how rows were ranked then.
+        self._recommendation_order = "r.rank, r.recsys_type"
         if read_only:
             if not os.path.isfile(self.db_path):
                 raise FileNotFoundError(f"Platform database not found: {self.db_path}")
             use_queue = False
+            with self.get_connection() as conn:
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(recommendations)")}
+            if "rank" not in columns:
+                self._recommendation_order = "r.rowid"
         else:
             # Schema is created synchronously (DDL only) before the writer thread
             # starts: a concurrent writer connection would contend with _init_db's
@@ -234,10 +242,8 @@ class SqliteSocialEngineBase:
         except sqlite3.Error:
             # On a database error, discard the connection so next call gets a fresh one.
             # Ordinary rejections (ValueError) raised inside the block keep it.
-            try:
+            with suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
             with self._connections_lock:
                 self._connections.pop(conn, None)
             self._local.conn = None
@@ -254,10 +260,8 @@ class SqliteSocialEngineBase:
         dead = [c for c, t in self._connections.items() if not t.is_alive()]
         for conn in dead:
             del self._connections[conn]
-            try:
+            with suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
 
     def _writer_loop(self):
         """Background thread that consumes from the queue and batches writes."""
@@ -294,7 +298,7 @@ class SqliteSocialEngineBase:
                 # One SAVEPOINT per item so a per-item failure rolls back only that
                 # item's partial writes (e.g. an INSERT that succeeded before a later
                 # FK violation), not the whole batch.
-                results = []
+                results: list[tuple[Any, Any, Exception | None]] = []
                 try:
                     conn.execute("BEGIN TRANSACTION")
                     for idx, (work, future) in enumerate(batch):
@@ -329,7 +333,7 @@ class SqliteSocialEngineBase:
         finally:
             conn.close()
 
-    def _execute_write(self, queries: list[tuple[str, tuple[Any, ...]]], sync: bool = True) -> Any:
+    def _execute_write(self, queries: list[tuple[str, tuple[Any, ...]]]) -> Any:
         """Run a list of ``(sql, params)`` statements as one write transaction.
 
         Returns the first statement's new row id (INSERT) or row count (otherwise).
@@ -342,19 +346,20 @@ class SqliteSocialEngineBase:
                 conn.execute(sql, params)
             return res
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
-    def _run_write(self, work: Callable[[sqlite3.Connection], Any], sync: bool = True) -> Any:
+    def _run_write(self, work: Callable[[sqlite3.Connection], Any]) -> Any:
         """Run ``work(conn)`` atomically on the single write path; return its result.
 
         Every write goes through here: queued to the writer thread when
         ``use_queue`` (one SAVEPOINT per item), else run on this thread's
-        connection. ``work`` may read before it writes — the check and the write
-        commit together, so check-then-write operations cannot race.
+        connection inside ``BEGIN IMMEDIATE``. Either way ``work``'s reads and
+        writes form one transaction, so check-then-write operations cannot race.
         """
         if not self.use_queue:
             with self.get_connection() as conn:
                 try:
+                    conn.execute("BEGIN IMMEDIATE")
                     res = work(conn)
                     conn.commit()
                     return res
@@ -365,7 +370,7 @@ class SqliteSocialEngineBase:
             raise RuntimeError(f"{type(self).__name__} is shut down; cannot write.")
         future: concurrent.futures.Future[Any] = concurrent.futures.Future()
         self._write_queue.put((work, future))
-        return future.result() if sync else future
+        return future.result()
 
     def shutdown(self):
         """Clean shutdown of the writer thread and all read/direct connections."""
@@ -382,10 +387,8 @@ class SqliteSocialEngineBase:
             connections = list(self._connections)
             self._connections.clear()
         for conn in connections:
-            try:
+            with suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
         # Drop the cached connection on the calling thread so a post-shutdown
         # get_connection() opens a fresh one rather than reusing a closed handle.
         self._local.conn = None
@@ -435,7 +438,7 @@ class SqliteSocialEngineBase:
         """
         self._user_id_cache.clear()
 
-    def create_users(self, users: Sequence[tuple[str, str]], sync: bool = True) -> Any:
+    def create_users(self, users: Sequence[tuple[str, str]]) -> Any:
         """Bulk-register users in ONE queued transaction (init fast path).
 
         ``users`` is ``(username, bio)`` pairs; existing usernames are skipped
@@ -452,36 +455,23 @@ class SqliteSocialEngineBase:
         ]
         if not queries:
             return None
-        return self._execute_write(queries, sync=sync)
+        return self._execute_write(queries)
 
-    def create_user(self, username: str, bio: str = "", sync: bool = True) -> Any:
-        """Register a new user, returning the (existing or new) user id.
+    def create_user(self, username: str, bio: str = "") -> int:
+        """Register a user and return its id (an existing username returns its id)."""
 
-        Idempotent for serialized callers (the normal single-threaded init path):
-        an up-front existence check returns the existing id, which matters under
-        the async queue with ``sync=False`` where the ``UNIQUE`` ``IntegrityError``
-        would otherwise be set on the returned future and escape. Note: two truly
-        concurrent ``sync=False`` creations of the same brand-new username can still
-        surface ``IntegrityError`` on the future (residual TOCTOU); shipped callers
-        create users serially, so this does not arise in practice.
-        """
-        existing_id = self.get_user_id(username)
-        if existing_id is not None:
-            return existing_id
-        try:
-            queries = [
-                (
-                    "INSERT INTO users (username, bio, created_at) VALUES (?, ?, ?)",
-                    (username, bio, time.time()),
-                )
-            ]
-            result = self._execute_write(queries, sync=sync)
-            if sync and isinstance(result, int):
-                self._user_id_cache[username] = result
-            return result
-        except sqlite3.IntegrityError:
-            # Lost an insert race (synchronous path): the row now exists.
-            return self.get_user_id(username)
+        def work(conn: sqlite3.Connection) -> int:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (username, bio, created_at) VALUES (?, ?, ?)",
+                (username, bio, time.time()),
+            )
+            return int(
+                conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()[0]
+            )
+
+        user_id = int(self._run_write(work))
+        self._user_id_cache[username] = user_id
+        return user_id
 
     def view_profile(self, username: str) -> dict[str, Any] | None:
         """View a user's full profile including basic stats."""
@@ -498,7 +488,7 @@ class SqliteSocialEngineBase:
             raise ValueError(f"User {username} not found")
         return self._execute_write([("UPDATE users SET bio = ? WHERE id = ?", (bio, user_id))])
 
-    def send_dm(self, username: str, target_username: str, content: str, sync: bool = True) -> Any:
+    def send_dm(self, username: str, target_username: str, content: str) -> Any:
         # Prevent blocked DMs
         sender_id = self.get_user_id(username)
         receiver_id = self.get_user_id(target_username)
@@ -519,7 +509,7 @@ class SqliteSocialEngineBase:
                 (sender_id, receiver_id, content, time.time()),
             )
         ]
-        return self._execute_write(queries, sync=sync)
+        return self._execute_write(queries)
 
     def view_dms_with(
         self, username: str, target_username: str, limit: int = 50
@@ -560,7 +550,7 @@ class SqliteSocialEngineBase:
             )
         return messages
 
-    def unblock(self, username: str, target_username: str, sync: bool = True):
+    def unblock(self, username: str, target_username: str) -> Any:
         blocker_id = self.get_user_id(username)
         blocked_id = self.get_user_id(target_username)
         if not blocker_id or not blocked_id:
@@ -570,7 +560,7 @@ class SqliteSocialEngineBase:
         queries = [
             ("DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?", (blocker_id, blocked_id))
         ]
-        return self._execute_write(queries, sync=sync)
+        return self._execute_write(queries)
 
     def mute_user(self, username: str, target_username: str) -> bool:
         """Mute another user; False when already muted or muting oneself."""
@@ -688,7 +678,7 @@ class SqliteSocialEngineBase:
             return []
         with self.get_connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT p.*, u.username
                 FROM recommendations r
                 JOIN posts p ON r.post_id = p.id
@@ -696,7 +686,7 @@ class SqliteSocialEngineBase:
                 WHERE r.user_id = ? AND (? IS NULL OR r.recsys_type = ?)
                 AND p.user_id NOT IN (SELECT blocked_id FROM blocks WHERE blocker_id = r.user_id)
                 AND p.user_id NOT IN (SELECT mutee_id FROM mutes WHERE muter_id = r.user_id)
-                ORDER BY r.rank, r.recsys_type
+                ORDER BY {self._recommendation_order}
                 LIMIT ?
                 """,
                 (user_id, recsys_type, recsys_type, self._limit(limit)),

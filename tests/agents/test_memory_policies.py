@@ -19,11 +19,17 @@ from silisocs.runtime.language_models.base import NoLanguageModel
 # --------------------------------------------------------------- window (default parity)
 
 
-def test_window_default_matches_legacy_render() -> None:
-    agent = NativeAgent(name="A", model=NoLanguageModel(), specific_memories=["seed1", "seed2"])
+def test_window_default_renders_the_last_ten_memories() -> None:
+    agent = NativeAgent(
+        name="A",
+        model=NoLanguageModel(),
+        specific_memories=["seed1", "seed2"],
+        observation_history=5,
+    )
     for i in range(15):
         agent.observe(f"obs {i}")
-    all_mem = ["seed1", "seed2"] + [f"obs {i}" for i in range(15)]
+    # Memory holds the seeds plus the observations that left the 5-item recent window.
+    all_mem = ["seed1", "seed2"] + [f"obs {i}" for i in range(10)]
     context = agent._context()
     memory_section = context.split("Memory:\n", 1)[1]
     assert memory_section == "\n".join(all_mem[-10:]), "default must render the last 10 memories"
@@ -278,14 +284,15 @@ def test_native_agent_legacy_memory_text_state_restores() -> None:
 
 
 def test_native_agent_new_state_round_trip() -> None:
-    agent = NativeAgent(name="A", model=NoLanguageModel())
-    agent.observe("x")
-    agent.observe("y")
+    agent = NativeAgent(name="A", model=NoLanguageModel(), observation_history=1)
+    for text in ("x", "y", "z"):
+        agent.observe(text)
     state = agent.get_state()
     assert "memory" in state
-    restored = NativeAgent(name="A", model=NoLanguageModel())
+    restored = NativeAgent(name="A", model=NoLanguageModel(), observation_history=1)
     restored.set_state(state)
     assert restored.get_all_memories_as_text() == ["x", "y"]
+    assert restored.get_state()["observations"] == ["z"]
 
 
 class _FailingModel:

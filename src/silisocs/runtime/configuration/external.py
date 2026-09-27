@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
 from collections.abc import Sequence
@@ -96,17 +97,17 @@ def merge_external_group_overrides(
             deletions.append(text[1:].split("=", 1)[0].strip())
             continue
         # `+key=value` additions merge exactly like plain assignments here.
-        text = text.lstrip("+")
-        if "=" not in text:
+        assignment = text.lstrip("+")
+        if "=" not in assignment:
             raise ValueError(
-                f"Malformed override {text!r}: expected 'key=value'. It cannot be "
+                f"Malformed override {assignment!r}: expected 'key=value'. It cannot be "
                 "re-applied on top of the scenario's flat sim.yaml/env.yaml group "
                 "files, so dropping it would silently run with the scenario's value."
             )
-        key = text.split("=", 1)[0].strip()
+        key = assignment.split("=", 1)[0].strip()
         if key in external_group_overrides:
             continue
-        value_overrides.append(text)
+        value_overrides.append(assignment)
     if value_overrides:
         override_cfg = OmegaConf.from_dotlist(value_overrides)
         merged_cfg = cast(DictConfig, OmegaConf.merge(merged_cfg, override_cfg))
@@ -212,16 +213,11 @@ def inject_external_config_path() -> None:
     os.environ["SILISOCS_EXTERNAL_CONFIG_DIRS"] = os.pathsep.join(str(path) for path in merge_dirs)
 
 
-_SEARCH_PATH_PLUGIN_REGISTERED = False
-
-
+@functools.cache
 def register_search_path_plugin() -> None:
-    # Idempotent: Hydra dedups plugin classes by identity, and this function
-    # defines a fresh class per call — without the guard, every compose_config
+    # Runs once per process (cached): Hydra dedups plugin classes by identity, and
+    # this function defines a fresh class per call — run twice, every compose_config
     # call would stack another copy onto Hydra's plugin list.
-    global _SEARCH_PATH_PLUGIN_REGISTERED
-    if _SEARCH_PATH_PLUGIN_REGISTERED:
-        return
     import os as _os
 
     from hydra.core.plugins import Plugins
@@ -236,4 +232,3 @@ def register_search_path_plugin() -> None:
                 search_path.prepend("file", raw_dir)
 
     Plugins.instance().register(_ScenarioSearchPathPlugin)
-    _SEARCH_PATH_PLUGIN_REGISTERED = True

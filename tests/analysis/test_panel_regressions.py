@@ -1,4 +1,4 @@
-"""Regression tests for the analysis-panel review fixes.
+"""Regression tests for analysis panels.
 
 Cyclic reply ids, probe panels scoring answers exactly like the study
 evaluators, the study comparison panel's error bars, and the exploration cache

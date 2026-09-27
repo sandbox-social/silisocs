@@ -105,7 +105,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

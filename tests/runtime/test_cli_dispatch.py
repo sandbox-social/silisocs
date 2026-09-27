@@ -183,6 +183,33 @@ def test_config_validation_error_full_traceback_escape_hatch(
         session.main.__wrapped__(None)
 
 
+def test_strict_param_errors_from_construction_exit_cleanly(
+    capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from silisocs.runtime.class_loading import instantiate_with_supported_kwargs
+
+    class _Strict:
+        def __init__(self, goal: str = "") -> None:
+            del goal
+
+    monkeypatch.delenv("HYDRA_FULL_ERROR", raising=False)
+    monkeypatch.setattr(
+        session,
+        "run_simulation",
+        lambda *_a, **_k: instantiate_with_supported_kwargs(
+            _Strict, {"golas": 1}, config_path="agents.x.params"
+        ),
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        session.main.__wrapped__(None)
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "Unsupported config param(s)" in captured.err and "golas" in captured.err
+    assert "Traceback" not in captured.err + captured.out
+
+
 def test_internal_errors_are_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
     def _raise(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError("a genuine bug")

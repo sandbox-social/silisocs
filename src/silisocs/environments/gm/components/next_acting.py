@@ -37,13 +37,27 @@ class FixedOrderNextActing(AllAgentsNextActing):
 
     def __init__(self, *, sequence: Sequence[str] | None = None, agent_names: Sequence[str] = ()):
         super().__init__(agent_names=sequence or agent_names)
+        self._step: int | None = None  # the last step the GM selected for
 
     def select_acting(self, candidates: Sequence[str], *, step: int) -> list[str]:
+        self._step = step
+        return [name for name in self.acting_agent_names() if name in candidates]
+
+    def acting_agent_names(self) -> list[str]:
+        """The current step's agent (the legacy surface, consistent with select_acting)."""
         if not self._agent_names:
             return []
-        name = self._agent_names[step % len(self._agent_names)]
-        return [name] if name in candidates else []
+        if self._step is None:
+            raise RuntimeError(
+                "fixed_order selects by step, but no step was announced: the engine must "
+                "call the game master's update(step=...) before selecting turns."
+            )
+        return [self._agent_names[self._step % len(self._agent_names)]]
 
     def set_state(self, state: ComponentState) -> None:
-        """Accept (and ignore) a pre-stateless checkpoint's ``idx`` cursor."""
+        """Accept (and ignore) a pre-stateless checkpoint's ``idx`` cursor.
+
+        Under the built-in engine that cursor always equalled the step count, which
+        the step now supplies directly on every selection.
+        """
         del state

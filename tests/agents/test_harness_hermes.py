@@ -140,10 +140,16 @@ def test_probe_sees_history_but_never_keeps_the_exchange(twitter: Any) -> None:
     assert adapter.snapshot()["history"] == history  # probe not written into memory
 
 
-def test_tool_handler_without_active_surface_is_safe() -> None:
+def test_tool_handler_without_active_surface_is_refused_and_counted() -> None:
+    from silisocs.agents.harness.bridge import HARNESS_TOOL_FAILURES_COUNTER
+    from silisocs.runtime.telemetry.collector import SimMetricsCollector
+
+    SimMetricsCollector.reset()
     # Called outside a turn (no surface bound for the session) -> guarded message.
     args = {"action_name": "create_tweet", "arguments": {}}
     assert "No active tool surface" in _silisocs_action(args, session_id="silisocs-Nobody")
+    assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 1
+    SimMetricsCollector.reset()
 
 
 def test_hermes_agent_is_harness_agent_and_composes_persona() -> None:
@@ -153,7 +159,7 @@ def test_hermes_agent_is_harness_agent_and_composes_persona() -> None:
     agent = HermesAgent(
         _Model(),
         name="Alice",
-        aiagent_factory=lambda **k: _FakeAIAgent(**k),
+        aiagent_factory=_FakeAIAgent,
         context="Alice is a teacher.",
         bio="Loves civics.",
     )

@@ -29,7 +29,7 @@ def _reddit(tmp_path) -> RedditLikePlatform:
 
 
 @pytest.mark.parametrize(
-    "default,cls",
+    ("default", "cls"),
     [("twitter_like.db", TwitterLikePlatform), ("reddit_like.db", RedditLikePlatform)],
 )
 def test_engines_subclass_shared_base_with_expected_default(default, cls) -> None:

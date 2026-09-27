@@ -14,7 +14,7 @@ from silisocs.runtime.class_loading import (
     load_attr,
     supported_kwargs,
 )
-from silisocs.runtime.construction.agent_builders.params import OFFERED_AGENT_PARAMS
+from silisocs.runtime.construction.agent_builders.params import LENIENT_PARAMS_KEY
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.telemetry import SimMetricsCollector
@@ -53,15 +53,17 @@ class RuntimeObjects:
 
 
 def _constructor_params(spec: RuntimeSpec) -> dict[str, Any]:
-    """Spec params minus the per-class ``model`` block.
+    """Spec params minus the framework directives ``model`` and ``lenient_params``.
 
-    The ``model`` entry in spec params is a framework directive — consumed by
-    ``build_deduped_models`` to select the built ``LanguageModel`` — never a
-    constructor kwarg. Splatting it through would clobber the built model with
-    the raw config mapping. It stays on the spec itself (checkpoint restore
-    re-reads it); it just never reaches a constructor.
+    The ``model`` entry is consumed by ``build_deduped_models`` to select the built
+    ``LanguageModel``; splatting it through would clobber the built model with the raw
+    config mapping. ``lenient_params`` names the params a class receives only if it
+    declares them (see ``agent_builders.params``). Both stay on the spec itself
+    (checkpoint restore re-reads it); they just never reach a constructor.
     """
-    return {key: value for key, value in spec.params.items() if key != "model"}
+    return {
+        key: value for key, value in spec.params.items() if key not in {"model", LENIENT_PARAMS_KEY}
+    }
 
 
 def build_runtime_objects(
@@ -145,12 +147,13 @@ def add_agent(
         accepted = supported_kwargs(cls)
         if memory_factory is not None and (accepted is None or "memory_policy" in accepted):
             agent_kwargs["memory_policy"] = memory_factory
-        # Persona fields the builder offers every class are passed only when the
-        # class declares them; any other key must be accepted, so typos still fail.
+        # Params the builder filled in for every class (lenient) are passed only when
+        # the class declares them; any other key must be accepted, so typos still fail.
+        lenient = set(spec.params.get(LENIENT_PARAMS_KEY) or ())
         built = instantiate_with_supported_kwargs(
             cls,
             agent_kwargs,
-            strict_keys=set(agent_kwargs) - OFFERED_AGENT_PARAMS,
+            strict_keys=set(agent_kwargs) - lenient,
             config_path=f"agents.persona_pipeline params for agent '{name}'",
         )
         if not isinstance(built, Agent):

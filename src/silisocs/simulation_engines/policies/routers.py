@@ -39,13 +39,16 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from silisocs.agents.base_agent import Agent
-from silisocs.runtime.concurrency import run_tasks
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+
+# Re-exported: custom routers that ask agents their own questions use the same
+# whole-word matching as AgentChoiceRouter, probes, and harness agents.
+from silisocs.runtime.text import match_choice
 from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
 from silisocs.simulation_engines.policies._rng import stable_rng
 
@@ -62,12 +65,20 @@ class RouteInfo:
 
     Everything live (agents, GMs) is passed to the router directly; this carries only
     the identifying scalars a router needs to make a decision that reproduces across
-    runs: the flow being routed, the step index, and the run seed.
+    runs: the flow being routed, the step index, and the run seed — plus
+    ``run_calls``, for a router that asks agents: it runs ``{name: thunk}`` and
+    returns ``{name: result}``, concurrently within the engine's concurrency limit
+    (sequentially when a router is called outside the engine).
     """
 
     flow: str
     step: int
     seed: int
+    run_calls: Callable[[Mapping[str, Callable[[], Any]]], dict[str, Any]] = field(
+        default=lambda calls: {name: call() for name, call in calls.items()},
+        repr=False,
+        compare=False,
+    )
 
 
 class Router(Protocol):
@@ -92,27 +103,6 @@ class Router(Protocol):
         ``{agent name -> chosen gm name}``, covering every agent.
         """
         ...
-
-
-def match_choice(answer: str, choices: Sequence[str]) -> str | None:
-    """Match a free-text answer to one choice: exact, case-insensitive, then
-    contained-exactly-once. Returns ``None`` when the answer names no single choice.
-
-    Used by :class:`AgentChoiceRouter`; importable by custom routers that ask agents
-    their own questions and want the same lenient matching.
-    """
-    text = answer.strip()
-    if not text:
-        return None
-    for choice in choices:
-        if text == choice:
-            return choice
-    lowered = text.lower()
-    for choice in choices:
-        if lowered == choice.lower():
-            return choice
-    contained = [c for c in choices if c.lower() in lowered]
-    return contained[0] if len(contained) == 1 else None
 
 
 def _deterministic_choice(
@@ -185,10 +175,11 @@ class AgentChoiceRouter:
     def __call__(
         self, agents: Sequence[Agent], gms: Mapping[str, Any], ctx: RouteInfo
     ) -> dict[str, str]:
-        # Agents are asked concurrently (bounded); each answer depends only on its
-        # agent, so the assignment is identical to asking them one at a time.
+        # Agents are asked through ctx.run_calls (concurrent within the engine's
+        # limit); each answer depends only on its agent, so the assignment is
+        # identical to asking them one at a time.
         choices = tuple(gms)
-        return run_tasks(
+        return ctx.run_calls(
             {
                 agent.name: functools.partial(self._route_one, agent, choices, ctx)
                 for agent in agents

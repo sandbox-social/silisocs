@@ -126,6 +126,8 @@ def _count_structured_actions(raw_action: ActionOutput | str) -> int:
             return max(1, len(raw_action.tool_calls))
         if raw_action.output_type == OutputType.SKIP:
             return 0
+        if raw_action.output_type == OutputType.STRUCTURED:
+            return 1 if raw_action.structured else 0
         return 1 if raw_action.text.strip() else 0
     return 1 if str(raw_action or "").strip() else 0
 

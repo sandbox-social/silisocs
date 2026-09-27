@@ -22,6 +22,7 @@ from silisocs.environments.gm.components.base import NextActingComponent, Resolv
 from silisocs.environments.gm.components.factory import _build_from_slot
 from silisocs.runtime.checkpointing import register_replay_mapper
 from silisocs.runtime.checkpointing.restore import _map_event_for_gm
+from silisocs.runtime.checkpointing.save import CheckpointSaveStrategy as _SaveBase
 from silisocs.runtime.construction.engines import build_engine
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.base_engines import RuntimeEngine
@@ -190,7 +191,7 @@ def _marker_agent_class():
             from pathlib import Path
 
             Path(self._marker).write_text(f"acted:{self._name}:{len(self._seen)}")
-            return ActionOutput(action="FINISHED")
+            return ActionOutput.from_text("FINISHED")
 
     return _MarkerAgent
 
@@ -270,9 +271,6 @@ def test_probe_lib_module_resolves_custom_probe_class():
     assert _resolve_probe_class("FreeTextProbe", __name__) is FreeTextProbe
     with pytest.raises(ImportError, match="Unknown probe type"):
         _resolve_probe_class("NoSuchProbe", None)
-
-
-from silisocs.runtime.checkpointing.save import CheckpointSaveStrategy as _SaveBase
 
 
 class TinySaveStrategy(_SaveBase):

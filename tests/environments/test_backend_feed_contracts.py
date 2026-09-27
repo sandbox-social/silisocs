@@ -292,7 +292,7 @@ def test_reddit_twhin_update_computes_and_persists_recommendations(tmp_path, mon
     platform.create_user("carol", bio="carol-bio")
     platform.create_subreddit("general", "General discussion")
 
-    low_post_id = platform.create_post("bob", "general", "low", "low-embed-post")
+    platform.create_post("bob", "general", "low", "low-embed-post")
     top_post_id = platform.create_post("bob", "general", "top", "top-embed-post")
     mid_post_id = platform.create_post("carol", "general", "mid", "mid-embed-post")
     own_post_id = platform.create_post("alice", "general", "self", "self-embed-post")

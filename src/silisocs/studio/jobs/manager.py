@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -18,7 +19,9 @@ import psutil
 import yaml
 
 from silisocs.evaluations.run_artifact import load_run
+from silisocs.runtime.io.redaction import redact_secrets
 from silisocs.studio.jobs.store import Job, JobStore
+from silisocs.studio.jobs.tail import _checkpoint_finished_step
 
 _log = logging.getLogger("silisocs.studio")
 
@@ -27,17 +30,39 @@ _log = logging.getLogger("silisocs.studio")
 _PID_IDENTITY_TOLERANCE_SECONDS = 2.0
 
 
-def _slots(job: Job) -> int:
-    """Run slots a queued job occupies once running.
+def _held(job: Job) -> bool:
+    """Whether an interactive run is waiting at an episode boundary (paused).
 
-    An interactive run advances only on explicit Step/Play and holds between
-    episodes, so it takes none — otherwise a paused parent would starve the
-    branches queued behind it. A study job takes one slot per concurrent
-    replicate it runs.
+    Held means the control target (or the start-paused hold before episode 0)
+    is at or below the next episode the run's per-step checkpoints say it
+    reached; a running episode is never held.
     """
-    if job.control_path:
+    try:
+        target = json.loads(Path(str(job.control_path)).read_text(encoding="utf-8")).get("target")
+    except FileNotFoundError:
+        paused = "sim.engine.control.start_paused=true" in job.command.get("argv", [])
+        target = 0 if paused else None
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(target, int) or isinstance(target, bool) or not job.output_dir:
+        return False
+    return _checkpoint_finished_step(Path(job.output_dir)) + 1 >= target
+
+
+def _slots(job: Job) -> int:
+    """Run slots a job occupies: one, one per concurrent replicate for a study.
+
+    A PAUSED interactive run takes none — otherwise a paused parent would starve
+    the (start-paused) branches queued behind it.
+    """
+    if job.control_path and _held(job):
         return 0
     return max(1, int(job.command.get("slots", 1)))
+
+
+def _child_environment() -> dict[str, str]:
+    """Studio's environment minus its own control-plane secret."""
+    return {key: value for key, value in os.environ.items() if key != "STUDIO_AUTH_TOKEN"}
 
 
 def _process_alive(job: Job) -> bool:
@@ -65,8 +90,21 @@ class JobManager:
         self.output_root = Path(output_root).resolve()
         self.snapshots = self.state_dir / "snapshots"
         self.logs = self.state_dir / "logs"
+        # Job records hold launch commands (credentials included): owner-only.
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.snapshots.mkdir(parents=True, exist_ok=True)
         self.logs.mkdir(parents=True, exist_ok=True)
+        # One Studio per state directory: two would reconcile (and kill) each
+        # other's processes.
+        self._lock_file = (self.state_dir / "studio.lock").open("w")
+        try:
+            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lock_file.close()
+            raise RuntimeError(
+                f"Another Studio is already using the state directory {self.state_dir}; "
+                "give this one its own --state-dir."
+            ) from None
         self.store = JobStore(self.state_dir / "studio.db")
         self.max_concurrent_runs = max(1, int(max_concurrent_runs))
         self._processes: dict[str, subprocess.Popen[Any]] = {}
@@ -84,6 +122,7 @@ class JobManager:
         for job_id in list(self._processes):
             if self.store.get(job_id).kind == "viewer":
                 self.stop(job_id, grace_seconds=1.0)
+        self._lock_file.close()
 
     def submit(
         self,
@@ -103,7 +142,7 @@ class JobManager:
         job_id = uuid.uuid4().hex[:16]
         snapshot_path = self.snapshots / f"{job_id}.yaml"
         snapshot_path.write_text(
-            yaml.safe_dump(snapshot or {}, sort_keys=False, allow_unicode=True),
+            yaml.safe_dump(redact_secrets(snapshot or {}), sort_keys=False, allow_unicode=True),
             encoding="utf-8",
         )
         job = Job(
@@ -178,7 +217,7 @@ class JobManager:
                     stderr=subprocess.STDOUT,
                     text=True,
                     start_new_session=True,
-                    env={**os.environ, **payload.get("env", {})},
+                    env={**_child_environment(), **payload.get("env", {})},
                 )
             except Exception as exc:
                 log_handle.write(f"Studio failed to start job: {exc}\n")

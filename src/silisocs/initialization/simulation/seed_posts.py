@@ -80,21 +80,24 @@ class FileSeedPostProvider(SeedPostProvider):
         context: InitializationContext,
     ) -> dict[str, str]:
         del context
+        posts = self.load(agents)
+        if agents and not any(posts.values()):
+            raise ValueError(
+                f"Seed-post file {self.file_path} has no seed post for any of the run's "
+                f"agents (e.g. {agents[0].name!r}); check its name/username column or keys."
+            )
+        return posts
+
+    def load(self, agents: Sequence[Agent]) -> dict[str, str]:
+        """Seed text by agent name as the file gives it ('' for an agent it omits)."""
         path = Path(self.file_path)
         if not path.is_file():
             raise FileNotFoundError(f"Seed-post file not found: {path}")
         if self.file_type == "json":
-            posts = self._load_json(path, agents)
-        elif self.file_type == "csv":
-            posts = self._load_csv(path, agents)
-        else:
-            raise ValueError(f"Unsupported seed-post file_type: {self.file_type}")
-        if agents and not any(posts.values()):
-            raise ValueError(
-                f"Seed-post file {path} has no seed post for any of the run's agents "
-                f"(e.g. {agents[0].name!r}); check its name/username column or keys."
-            )
-        return posts
+            return self._load_json(path, agents)
+        if self.file_type == "csv":
+            return self._load_csv(path, agents)
+        raise ValueError(f"Unsupported seed-post file_type: {self.file_type}")
 
     def _load_json(self, path: Path, agents: Sequence[Agent]) -> dict[str, str]:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -145,7 +148,8 @@ class FallbackSeedPostProvider(SeedPostProvider):
         agents: Sequence[Agent],
         context: InitializationContext,
     ) -> dict[str, str]:
-        result = self.file_provider.get_seed_posts(agents=agents, context=context)
+        # The file may cover none of the agents: generating the rest is the point.
+        result = self.file_provider.load(agents)
         missing = [agent for agent in agents if not result.get(agent.name, "").strip()]
         if missing:
             result.update(self.agent_provider.get_seed_posts(agents=missing, context=context))

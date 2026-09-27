@@ -90,19 +90,22 @@ repos:
         # delete its code from this list; never add a code without draining
         # something else.
         #
-        # Frozen (2719 findings, 47 rules): D103 997, PLR2004 416, D102 381,
-        # PLC0415 315, PLR0913 84, D205 69, PT018 52, D401 41, C901 37, D100 35,
-        # PERF401 25, D105 23, RUF012 22, PT017 22, PT011 21, PLR0912 21,
-        # RUF043 20, D101 19, PLR0915 15, PLR0911 13, PLW2901 10, E402 9,
-        # PLW0127 8, PT006 7, SIM105 6, PLW1510 5, N806 5, SIM102 4, F841 4,
-        # D104 4, D400 3, RUF059 2, RUF001 2, PLW0603 2, PLW0108 2, D301 2,
-        # ASYNC109 2, and 10 rules with 1 each (UP042, RUF022, RUF007, RUF005,
-        # RUF003, PT012, NPY002, B027, B017, B007).
-        # B905, C401, C416, PERF102, RUF046, SIM118 were drained (their fixes
-        # are auto-applied by the --fix-only hook above; only their unsafe-fix
-        # residue was frozen debt, and that residue is fixed) — do not re-add.
+        # Rules that do not fit a file class are exempted in pyproject.toml
+        # (`[tool.ruff.lint] ignore` / `per-file-ignores`, each with its reason:
+        # e.g. docstring presence and magic values in tests), not frozen here.
         #
-        # RUF100 is the 48th and is an artifact of the freeze rather than debt:
+        # Frozen (1074 findings, 20 rules): D102 363, D103 86, PLR0913 84,
+        # PLC0415 83, PT018 72, D401 68, PLR2004 43, C901 36, D101 34, D205 29,
+        # D105 25, PT011 24, PT017 23, RUF043 23, PERF401 22, RUF012 21,
+        # PLR0912 14, PLR0915 12, PLR0911 10, UP042 2. The complexity rules
+        # (C901, PLR09xx) need real refactors; UP042 (StrEnum) changes
+        # str()/format() of enum members, so it needs a serialization audit.
+        # Drained — do not re-add: ASYNC109, B007, B017, B027, D100, D104, D301,
+        # D400, E402, F841, N806, NPY002, PLW0108, PLW0127, PLW0603, PLW1510,
+        # PLW2901, PT006, PT012, RUF001, RUF003, RUF005, RUF007, RUF022, RUF059,
+        # SIM102, SIM105, and earlier B905, C401, C416, PERF102, RUF046, SIM118.
+        #
+        # RUF100 is the 21st and is an artifact of the freeze rather than debt:
         # there were 0 unused-`noqa` findings before, but ignoring a rule makes
         # its in-repo `# noqa` directives "unused". It comes back for free
         # as the list above drains.
@@ -110,7 +113,7 @@ repos:
         args:
           - --force-exclude
           - --no-fix
-          - --extend-ignore=ASYNC109,B007,B017,B027,C901,D100,D101,D102,D103,D104,D105,D205,D301,D400,D401,E402,F841,N806,NPY002,PERF401,PLC0415,PLR0911,PLR0912,PLR0913,PLR0915,PLR2004,PLW0108,PLW0127,PLW0603,PLW1510,PLW2901,PT006,PT011,PT012,PT017,PT018,RUF001,RUF003,RUF005,RUF007,RUF012,RUF022,RUF043,RUF059,RUF100,SIM102,SIM105,UP042
+          - --extend-ignore=C901,D101,D102,D103,D105,D205,D401,PERF401,PLC0415,PLR0911,PLR0912,PLR0913,PLR0915,PLR2004,PT011,PT017,PT018,RUF012,RUF043,RUF100,UP042
         require_serial: true
         language: system
         types_or: [python, pyi]

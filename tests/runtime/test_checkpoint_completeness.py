@@ -56,6 +56,7 @@ from silisocs.runtime.checkpointing.state import (
 from silisocs.runtime.construction.assembly import RuntimeObjects
 from silisocs.runtime.construction.game_masters import _isolate_backend_paths, collapse_flow_chains
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
+from silisocs.runtime.language_models.base import NoLanguageModel
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.policies.routers import BranchSpec
 
@@ -68,7 +69,7 @@ class _StatefulNoSetState(Agent):
     """Agent with a real get_state but only the inherited no-op set_state."""
 
     def __init__(self, name: str = "ghost") -> None:
-        super().__init__(model=None)  # type: ignore[arg-type]  # test stub never calls the model
+        super().__init__(model=NoLanguageModel())
         self._name = name
 
     @property
@@ -251,16 +252,23 @@ def test_replay_strategy_rejects_non_replayable_backend(tmp_path):
         )
 
 
+def _call(output: ActionOutput | None) -> ToolCall:
+    """The single tool call a replay mapper produced (it must have produced one)."""
+    assert output is not None
+    (call,) = output.tool_calls
+    return call
+
+
 def test_microblog_replay_mapping_helper():
     """The shared microblog helper maps logged labels to the microblog vocabulary."""
-    post = microblog_event_to_replay_action("post", {"post_text": "hello"})
-    assert post.tool_calls[0].name == "create_tweet"
-    assert post.tool_calls[0].arguments == {"status": "hello"}
-    like = microblog_event_to_replay_action("like", {"post_id": "7"})
-    assert like.tool_calls[0].name == "like_tweet"
-    assert like.tool_calls[0].arguments == {"post_id": "7"}
-    follow = microblog_event_to_replay_action("follow", {"target_user": "bob"})
-    assert follow.tool_calls[0].name == "follow_user"
+    post = _call(microblog_event_to_replay_action("post", {"post_text": "hello"}))
+    assert post.name == "create_tweet"
+    assert post.arguments == {"status": "hello"}
+    like = _call(microblog_event_to_replay_action("like", {"post_id": "7"}))
+    assert like.name == "like_tweet"
+    assert like.arguments == {"post_id": "7"}
+    follow = _call(microblog_event_to_replay_action("follow", {"target_user": "bob"}))
+    assert follow.name == "follow_user"
 
 
 def test_backends_carry_no_replay_method():
@@ -300,31 +308,33 @@ def test_mastodon_replay_mapping_and_id_remap():
     app = SocialNetworkApp()
     app.begin_action_replay()
 
-    post = app._replay_event_to_action("post", {"toot_id": "OLD1", "post_text": "hello"})
-    assert post.tool_calls[0].name == "post_toot"
-    assert post.tool_calls[0].arguments == {"status": "hello"}
+    post = _call(app._replay_event_to_action("post", {"toot_id": "OLD1", "post_text": "hello"}))
+    assert post.name == "post_toot"
+    assert post.arguments == {"status": "hello"}
 
     # Simulate the server assigning a new id when the post is re-created.
     app._record_replayed_post_id("NEW1")
 
-    like = app._replay_event_to_action("like_toot", {"toot_id": "OLD1"})
-    assert like.tool_calls[0].name == "like_toot"
-    assert like.tool_calls[0].arguments == {"toot_id": "NEW1"}
+    like = _call(app._replay_event_to_action("like_toot", {"toot_id": "OLD1"}))
+    assert like.name == "like_toot"
+    assert like.arguments == {"toot_id": "NEW1"}
 
-    boost = app._replay_event_to_action("boost_toot", {"toot_id": "OLD1"})
-    assert boost.tool_calls[0].name == "boost_toot"
-    assert boost.tool_calls[0].arguments == {"toot_id": "NEW1"}
+    boost = _call(app._replay_event_to_action("boost_toot", {"toot_id": "OLD1"}))
+    assert boost.name == "boost_toot"
+    assert boost.arguments == {"toot_id": "NEW1"}
 
     # A reply answers its parent (reply_to.toot_id), uses the in_reply_to_id arg,
     # and is itself a new toot whose own id (data.toot_id) is captured for chains.
-    reply = app._replay_event_to_action(
-        "reply", {"reply_to": {"toot_id": "OLD1"}, "toot_id": "OLDR", "post_text": "hi"}
+    reply = _call(
+        app._replay_event_to_action(
+            "reply", {"reply_to": {"toot_id": "OLD1"}, "toot_id": "OLDR", "post_text": "hi"}
+        )
     )
-    assert reply.tool_calls[0].name == "reply_to_toot"
-    assert reply.tool_calls[0].arguments == {"in_reply_to_id": "NEW1", "status": "hi"}
+    assert reply.name == "reply_to_toot"
+    assert reply.arguments == {"in_reply_to_id": "NEW1", "status": "hi"}
 
-    follow = app._replay_event_to_action("follow", {"target_user": "bob"})
-    assert follow.tool_calls[0].name == "follow_user"
+    follow = _call(app._replay_event_to_action("follow", {"target_user": "bob"}))
+    assert follow.name == "follow_user"
 
     # A reference to a toot that was never re-created is skipped, not crashed.
     assert app._replay_event_to_action("like_toot", {"toot_id": "UNSEEN"}) is None
@@ -332,8 +342,8 @@ def test_mastodon_replay_mapping_and_id_remap():
     # Reply chain: the reply re-created above gets a new id, and a like on the
     # *reply* must remap the reply's own old id (OLDR -> NEWR) so it connects.
     app._record_replayed_post_id("NEWR")
-    like_on_reply = app._replay_event_to_action("like_toot", {"toot_id": "OLDR"})
-    assert like_on_reply.tool_calls[0].arguments == {"toot_id": "NEWR"}
+    like_on_reply = _call(app._replay_event_to_action("like_toot", {"toot_id": "OLDR"}))
+    assert like_on_reply.arguments == {"toot_id": "NEWR"}
 
     # begin_action_replay clears the id map for a fresh replay session.
     app.begin_action_replay()
@@ -350,11 +360,16 @@ def test_mastodon_get_state_embeds_committed_history():
     assert state["user_mapping"] == {"Alice": "user0001", "Bob": "user0002"}
 
 
-def test_mastodon_set_state_replays_as_original_user():
+def test_mastodon_set_state_replays_as_original_user(monkeypatch):
     """set_state maps each event and re-invokes it as its original user."""
     app = SocialNetworkApp(action_logger=None)
     calls: list[tuple[str, dict]] = []
-    app.invoke_action_detailed = lambda name, args: calls.append((name, dict(args))) or (True, "")
+
+    def record(action_name: str, args: dict) -> tuple[bool, str]:
+        calls.append((action_name, dict(args)))
+        return True, ""
+
+    monkeypatch.setattr(app, "invoke_action_detailed", record)
     app.set_state(
         {
             "committed_events": [
@@ -523,6 +538,7 @@ class _CapturingGM:
         self.backend_type = "twitter_like"
         self.backend = _CapturingBackend()
         self.resolved: list = []
+        self.agent_flow_tags: dict[str, str] = {}
 
     def resolve_action(self, agent_name, action):
         self.resolved.append((agent_name, action))
@@ -807,6 +823,7 @@ class _RecordingStrategy(CheckpointRestoreStrategy):
         action_events_files,
         checkpoint_step,
         authoritative_gm_names=frozenset(),
+        flow_chains=None,
     ):
         gm_names = frozenset(str(getattr(g, "name", "")) for g in game_masters)
         self.calls.append((gm_names, authoritative_gm_names))
@@ -882,7 +899,7 @@ def test_build_per_gm_checkpoint_restores_reads_gm_orchestration():
 def test_concordia_adapter_set_state_raises_without_target_set_state():
     """The Concordia adapter refuses to silently drop un-restorable state."""
     pytest.importorskip("concordia")
-    from silisocs.adapters.concordia import ConcordiaAgentAdapter  # noqa: PLC0415
+    from silisocs.adapters.concordia import ConcordiaAgentAdapter
 
     class _Target:
         name = "x"
@@ -892,7 +909,7 @@ def test_concordia_adapter_set_state_raises_without_target_set_state():
 
         # Intentionally no set_state.
 
-    adapter = ConcordiaAgentAdapter(_Target(), model=None)
+    adapter = ConcordiaAgentAdapter(_Target(), model=NoLanguageModel())
     # Empty state is a safe no-op.
     adapter.set_state({})
     # Non-empty state with no way to restore must fail loudly.

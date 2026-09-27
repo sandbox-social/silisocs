@@ -114,9 +114,10 @@ def _write_agents_yaml(spec: ScenarioSpec, conf: Path) -> None:
                     for a in ac.agents
                 ],
             },
+            # Only NativeAgent constructor params: `username` stays record data,
+            # as in the bundled scenarios (the agent class does not accept it).
             "field_map": {
                 "name": "name",
-                "username": "username",
                 "context": "context",
                 "style": "style",
                 "goal": "goal",

@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ from silisocs.runtime.checkpointing import resolve_checkpoint_source
 from silisocs.runtime.io import append_jsonl_line
 from silisocs.runtime.provenance import hash_file as _hash_file
 from silisocs.studies.plan import build_run_command, planned_run_dir, run_cwd
-from silisocs.studies.study_artifacts import write_json
+from silisocs.studies.study_artifacts import study_artifacts_lock, write_json
 from silisocs.studies.study_types import (
     SCHEMA_VERSION,
     EvalSpec,
@@ -63,9 +64,13 @@ __all__ = [
 ]
 
 # Every live study subprocess leads its own process group; an interrupted study
-# kills these groups so no run (or anything a run spawned) outlives it.
+# stops these groups so no run (or anything a run spawned) outlives it, and starts
+# no new subprocess once stopping.
 _LIVE_PROCESSES: set[subprocess.Popen[str]] = set()
 _LIVE_LOCK = threading.Lock()
+_STOPPING = threading.Event()
+#: Seconds a stopped process group gets between SIGTERM and SIGKILL.
+STOP_GRACE_SECONDS = 10.0
 
 
 def _extract_output_dir_from_line(line: str) -> str | None:
@@ -97,11 +102,28 @@ def _kill_process_group(proc: subprocess.Popen[str], sig: int = signal.SIGKILL) 
         os.killpg(proc.pid, sig)
 
 
+def _stop_process_groups(
+    procs: list[subprocess.Popen[str]], grace_seconds: float = STOP_GRACE_SECONDS
+) -> None:
+    """SIGTERM each process group, give them ``grace_seconds`` to exit, then SIGKILL.
+
+    The one stop path for a timed-out run, an interrupted study, and a server hook.
+    """
+    for proc in procs:
+        _kill_process_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    for proc in procs:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        _kill_process_group(proc)  # stragglers, even once the leader exited
+        proc.wait()
+
+
 def _terminate_live_processes() -> None:
+    _STOPPING.set()
     with _LIVE_LOCK:
         live = list(_LIVE_PROCESSES)
-    for proc in live:
-        _kill_process_group(proc)
+    _stop_process_groups(live)
 
 
 def _run_subprocess(
@@ -111,6 +133,8 @@ def _run_subprocess(
     timeout_seconds: int | None,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, list[str], str | None]:
+    if _STOPPING.is_set():
+        raise RuntimeError("study is stopping; not starting another subprocess")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     output_tail: deque[str] = deque(maxlen=40)
     parsed_output_dir: str | None = None
@@ -150,8 +174,7 @@ def _run_subprocess(
         try:
             return_code = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
-            proc.wait()
+            _stop_process_groups([proc])
             output_tail.append(f"TIMEOUT after {timeout_seconds}s")
             return_code = PROCESS_TIMEOUT_RC
         finally:
@@ -572,6 +595,29 @@ def _set_aside_stale_run_dir(spec: RunSpec, repo_root: Path, force: bool) -> Pat
     return stale
 
 
+@contextlib.contextmanager
+def _sigterm_raises() -> Iterator[None]:
+    """Turn SIGTERM into ``SystemExit(143)`` while runs execute.
+
+    Studio stops a study with ``killpg(SIGTERM)``, which never reaches the runs
+    (each leads its own session). Raising here lets the executor's cleanup stop
+    every live run's process group instead of the CLI dying and orphaning them.
+    Only the main thread may install signal handlers; elsewhere this is a no-op.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _raise(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, _raise)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def execute_pending_runs(
     pending_specs: list[RunSpec],
     complete_runs: list[tuple[RunSpec, Path]],
@@ -594,7 +640,6 @@ def execute_pending_runs(
     (:func:`_set_aside_stale_run_dir`); the record notes where it went.
     """
     records: list[dict[str, Any]] = []
-    write_lock = threading.Lock()
     set_aside: dict[str, str] = {}
     for spec in pending_specs:
         stale = _set_aside_stale_run_dir(spec, repo_root, force)
@@ -602,7 +647,7 @@ def execute_pending_runs(
             set_aside[spec.run_id] = str(stale)
             print(f"[  moved] {spec.run_id}: unresumable run dir set aside as {stale}")
 
-    with ThreadPoolExecutor(max_workers=max_concurrent) as pool:
+    with _sigterm_raises(), ThreadPoolExecutor(max_workers=max_concurrent) as pool:
         future_map = {
             pool.submit(
                 _resume_complete_spec, spec, run_dir, repo_root, generated_dir, timeout_seconds
@@ -632,7 +677,9 @@ def execute_pending_runs(
                 if spec.run_id in set_aside:
                     record["set_aside_dir"] = set_aside[spec.run_id]
                 records.append(record)
-                append_jsonl_line(lock_jsonl, record, lock=write_lock)
+                # The file lock, not a thread lock: parallel array tasks append too.
+                with study_artifacts_lock(lock_jsonl.parent):
+                    append_jsonl_line(lock_jsonl, record)
                 print(f"[{record.get('status', 'unknown'):>7}] {record.get('run_id')}")
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -714,9 +761,4 @@ def run_command_with_optional_hooks(
         return int(result.returncode)
     finally:
         if server_proc is not None:
-            _kill_process_group(server_proc, signal.SIGTERM)
-            try:
-                server_proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(server_proc)
-                server_proc.wait()
+            _stop_process_groups([server_proc], grace_seconds=20)

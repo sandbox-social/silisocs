@@ -7,7 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from silisocs.analysis.panel import Markdown, Panel, get_panel, output_to_dict, register_panel
+from silisocs.analysis.panel import (
+    Figure,
+    Markdown,
+    Panel,
+    PanelOutput,
+    get_panel,
+    output_to_dict,
+    register_panel,
+)
 from silisocs.analysis.report import render_report
 from silisocs.analysis.views import build_view, load_view, parse_view
 from silisocs.evaluations.run_artifact import load_run
@@ -49,6 +57,11 @@ def _run(tmp_path):
         )
     )
     return load_run(tmp_path)
+
+
+def _figure(output: PanelOutput) -> dict:
+    assert isinstance(output, Figure)
+    return output.figure
 
 
 def test_custom_panel_registration_and_output_shape():
@@ -165,7 +178,7 @@ def test_condition_comparison_reads_hypothesis_nested_schema(tmp_path):
     )
     from silisocs.evaluations.run_artifact import load_study
 
-    figure = get_panel("condition_comparison")().build(load_study(tmp_path), {}).figure
+    figure = _figure(get_panel("condition_comparison")().build(load_study(tmp_path), {}))
     (trace,) = figure["data"]
     assert trace["name"] == "self_bleu"
     assert trace["x"] == ["gpt4o-mini", "gpt4o"]
@@ -186,13 +199,13 @@ def test_condition_comparison_baseline_leads_and_is_labeled(tmp_path):
     from silisocs.evaluations.run_artifact import load_study
 
     panel = get_panel("condition_comparison")()
-    figure = panel.build(load_study(tmp_path), {"baseline": "gpt4o"}).figure
+    figure = _figure(panel.build(load_study(tmp_path), {"baseline": "gpt4o"}))
     (trace,) = figure["data"]
     assert trace["x"] == ["gpt4o (baseline)", "gpt4o-mini"]
     assert trace["y"] == [0.1, 0.4]
     assert figure["layout"]["xaxis"]["title"] == "Condition (baseline: gpt4o)"
     # A typo'd baseline must say so, not silently render the default figure.
-    missed = panel.build(load_study(tmp_path), {"baseline": "gtp4o"}).figure
+    missed = _figure(panel.build(load_study(tmp_path), {"baseline": "gtp4o"}))
     assert "matches no condition" in missed["layout"]["xaxis"]["title"]
 
 
@@ -212,10 +225,10 @@ def test_condition_comparison_seed_mode_shows_replicates(tmp_path):
     )
     from silisocs.evaluations.run_artifact import load_study
 
-    figure = (
-        get_panel("condition_comparison")()
-        .build(load_study(tmp_path), {"compare": "seed", "baseline": "gpt4o-mini"})
-        .figure
+    figure = _figure(
+        get_panel("condition_comparison")().build(
+            load_study(tmp_path), {"compare": "seed", "baseline": "gpt4o-mini"}
+        )
     )
     (trace,) = figure["data"]
     assert trace["name"] == "rate"
@@ -231,7 +244,7 @@ def test_condition_comparison_seed_mode_shows_replicates(tmp_path):
 
 def test_event_semantics_registry_is_open_and_namespaced():
     semantics = EventSemantics(
-        roles={"content.root": frozenset({"publish"}), "world.transition": {"move"}},
+        roles={"content.root": frozenset({"publish"}), "world.transition": frozenset({"move"})},
         fields={"content.id": ("object.id",), "world.location": ("destination",)},
         label_tags={"publish": ("content.created", "content.root")},
     )

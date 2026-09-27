@@ -224,7 +224,7 @@ def test_stdin_commands_map_to_gate_transitions() -> None:
     assert not _apply_stdin_command(gate, "n\n")
     assert gate.snapshot()["target"] == 1  # advance one from current (0)
     assert not _apply_stdin_command(gate, "next 3")
-    assert gate.snapshot()["target"] == 3  # current is still 0 until a turn runs  # noqa: PLR2004
+    assert gate.snapshot()["target"] == 3  # current is still 0 until a turn runs
     assert not _apply_stdin_command(gate, "c")
     assert gate.snapshot()["target"] is None  # run freely
     assert _apply_stdin_command(gate, "stop")  # returns True -> stop reading

@@ -107,7 +107,7 @@ def test_parse_none_is_empty() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad,match",
+    ("bad", "match"),
     [
         ({"interventions": [{"actions": []}]}, "at_step"),
         ({"interventions": [{"at_step": -1, "actions": [{"kind": "ban_agents"}]}]}, ">= 0"),
@@ -502,7 +502,7 @@ def test_set_turn_policy_replays_on_resume() -> None:
 
 
 @pytest.mark.parametrize(
-    "action,match",
+    ("action", "match"),
     [
         ({"kind": "set_turn_policy"}, "requires a 'slot'"),
         (
@@ -592,7 +592,7 @@ def test_set_router_no_branch_in_chain_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    "action,match",
+    ("action", "match"),
     [
         ({"kind": "set_router", "flow": "pick"}, "requires a 'slot'"),
         ({"kind": "set_router", "slot": {"built_in": "random"}}, "non-empty 'flow'"),
@@ -649,7 +649,7 @@ def test_swap_component_requires_rebuild_capable_gm() -> None:
 
 
 @pytest.mark.parametrize(
-    "action,match",
+    ("action", "match"),
     [
         (
             {"kind": "swap_component", "role": "resolve", "slot": {"built_in": "tool_calling"}},
@@ -757,7 +757,7 @@ def test_ctx_resolve_action_stamps_then_resolves() -> None:
 
 
 @pytest.mark.parametrize(
-    "action,match",
+    ("action", "match"),
     [
         ({"kind": "inject_action", "action": "follow_user"}, "non-empty 'agent'"),
         ({"kind": "inject_action", "agent": "Alice"}, "non-empty 'action'"),

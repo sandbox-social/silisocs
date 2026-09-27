@@ -24,6 +24,9 @@ EVENT_STREAMS = ("action", "exposure", "probe", "harness")
 # Re-discovering event-log files stats the filesystem far more than the
 # incremental byte reads do, so it runs on this cadence, not every poll.
 _EVENT_DISCOVERY_INTERVAL_SECONDS = 3.0
+# At most this much process log per poll, so a client resuming far behind (or
+# from the start of a huge log) catches up over several polls, never at once.
+_LOG_CHUNK_BYTES = 256 * 1024
 
 
 def episode_label(step: int, total: int | None, *, finished: bool) -> str:
@@ -158,6 +161,11 @@ class JobEventTail:
         self.done = False
 
     def poll(self) -> list[dict[str, Any]]:
+        """The events since the previous poll, each with an ``id``: the log offset it follows.
+
+        Resuming a stream at an event's id (``log_offset``) replays no log line
+        before it and skips none after it.
+        """
         job = self._job = self._store.get(self._job.id)
         terminal = job.status in TERMINAL_STATUSES
         events: list[dict[str, Any]] = []
@@ -167,36 +175,50 @@ class JobEventTail:
         if job.output_dir and job.output_dir != self._output:
             self._output = job.output_dir
             events.append({"event": "output_discovered", "data": {"output_dir": job.output_dir}})
-        events.extend(self._log_lines(flush=terminal))
+        for item in events:
+            item["id"] = self._log_offset
+        log_events, log_drained = self._log_lines(flush=terminal)
+        events.extend(log_events)
+        tail_start = len(events)
         if job.output_dir:
             root = Path(job.output_dir)
             events.extend(self._artifact_growth(root, force_discovery=terminal))
             if job.kind == "run":
                 events.extend(self._step_boundaries(root))
-        if terminal:
+        if terminal and log_drained:
             if self._started >= 0 and self._finished < self._started:
                 events.append(self._step("step_finished", self._started))
             events.append(
                 {"event": "done", "data": {"status": job.status, "exit_code": job.exit_code}}
             )
             self.done = True
+        for item in events[tail_start:]:
+            item["id"] = self._log_offset
         return events
 
-    def _log_lines(self, *, flush: bool) -> list[dict[str, Any]]:
-        """Complete log lines past the offset; a trailing partial line only on the final flush."""
+    def _log_lines(self, *, flush: bool) -> tuple[list[dict[str, Any]], bool]:
+        """Log lines past the offset, and whether the log has been read to its end.
+
+        A trailing partial line is held back until it completes, or the final flush.
+        """
         try:
             with Path(self._job.log_path).open("rb") as handle:
+                size = handle.seek(0, 2)
                 handle.seek(self._log_offset)
-                data = handle.read()
+                data = handle.read(_LOG_CHUNK_BYTES)
         except OSError:
-            return []
-        if not flush:
+            return [], True
+        final = flush and self._log_offset + len(data) >= size
+        if b"\n" in data and not final:
             data = data[: data.rfind(b"\n") + 1]
-        self._log_offset += len(data)
-        return [
-            {"event": "log_line", "data": {"line": line}}
-            for line in data.decode("utf-8", errors="replace").splitlines()
-        ]
+        elif not final and len(data) < _LOG_CHUNK_BYTES:
+            data = b""  # only a partial line so far
+        events = []
+        for raw in data.splitlines(keepends=True):
+            self._log_offset += len(raw)
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            events.append({"event": "log_line", "data": {"line": line}, "id": self._log_offset})
+        return events, self._log_offset >= size
 
     def _artifact_growth(self, root: Path, *, force_discovery: bool) -> list[dict[str, Any]]:
         now = time.monotonic()

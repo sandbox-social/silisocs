@@ -151,7 +151,12 @@ def test_branch_plan_rejects_legacy_checkpoints_without_branch_metadata(tmp_path
 
 def test_branch_lineage_requires_complete_metadata() -> None:
     def cfg(**branch):
-        base = {"id": None, "mode": None, "continuation_seed": None, "override_keys": []}
+        base: dict[str, object] = {
+            "id": None,
+            "mode": None,
+            "continuation_seed": None,
+            "override_keys": [],
+        }
         return OmegaConf.create(
             {"seed": 1, "sim": {"checkpoint": {"source_run": "/p", "branch": base | branch}}}
         )

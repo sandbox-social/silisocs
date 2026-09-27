@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -49,7 +50,7 @@ class LaunchSpec:
 
 def _config_directory(
     payload: Mapping[str, Any], scenario_root: Path, draft_root: Path
-) -> tuple[str, Path, Any]:
+) -> tuple[str, Path]:
     scenario = str(payload.get("scenario") or "").strip()
     config_payload = payload.get("config_yaml")
     if bool(scenario) == (config_payload is not None):
@@ -59,7 +60,7 @@ def _config_directory(
         config_dir = scenario_root / scenario / "conf"
         if not config_dir.is_dir():
             raise ScenarioNotFoundError(f"Scenario {scenario!r} not found")
-        return scenario, config_dir, None
+        return scenario, config_dir
 
     if isinstance(config_payload, str):
         parsed = yaml.safe_load(config_payload) or {}
@@ -78,7 +79,12 @@ def _config_directory(
     drafts = ScenarioRepository(draft_root)
     draft_name = f"launch_{uuid.uuid4().hex[:12]}"
     drafts.save(draft_name, files)
-    return scenario, drafts.root / draft_name / "conf", config_payload
+    return scenario, drafts.root / draft_name / "conf"
+
+
+def hydra_path(path: Path) -> str:
+    """A path as a quoted Hydra override value (commas, quotes, spaces are literal)."""
+    return json.dumps(str(path))
 
 
 def _output_directory(
@@ -88,7 +94,8 @@ def _output_directory(
 
     Studio only indexes the output root, so a run written elsewhere would be
     invisible to it. A relative path is relative to the output root, and the
-    runner always receives the resolved absolute path.
+    runner always receives the resolved absolute path — as both ``output_dir``
+    and Hydra's own ``hydra.run.dir``, so the run keeps everything in one place.
     """
     overrides = payload.get("overrides") or []
     if not isinstance(overrides, list) or not all(isinstance(item, str) for item in overrides):
@@ -99,6 +106,8 @@ def _output_directory(
     ]
     if len(output_overrides) > 1 or any(not value.strip() for value in output_overrides):
         raise ValueError("Provide one non-empty output_dir override")
+    if any(item.lstrip("+~").startswith("hydra.run.dir") for item in overrides):
+        raise ValueError("hydra.run.dir is managed by Studio; set output_dir instead")
 
     requested_output = payload.get("output_dir")
     if requested_output is not None and not isinstance(requested_output, str):
@@ -107,6 +116,9 @@ def _output_directory(
         raise ValueError("Use the output_dir payload field or an output_dir override, not both")
 
     selected = output_overrides[0] if output_overrides else requested_output
+    if selected and "$" in selected:
+        # An interpolation would be resolved by Hydra after the check below.
+        raise ValueError("output_dir must be a literal path (no ${...} interpolation)")
     output_dir = (
         (output_root / Path(selected).expanduser()).resolve()
         if selected
@@ -115,7 +127,8 @@ def _output_directory(
     if not output_dir.is_relative_to(output_root):
         raise ValueError(f"output_dir must be inside the Studio output root {output_root}")
     kept = [item for item, flag in zip(overrides, is_output, strict=True) if not flag]
-    return output_dir, [*kept, f"++output_dir={output_dir}"]
+    quoted = hydra_path(output_dir)
+    return output_dir, [*kept, f"++output_dir={quoted}", f"hydra.run.dir={quoted}"]
 
 
 def prepare_launch(
@@ -132,9 +145,7 @@ def prepare_launch(
     ``<repository_root>/scenarios``) — the connected repository it belongs to.
     """
     scenarios = Path(scenario_root or Path(repository_root) / "scenarios").resolve()
-    scenario, config_dir, config_payload = _config_directory(
-        payload, scenarios, Path(draft_root).resolve()
-    )
+    scenario, config_dir = _config_directory(payload, scenarios, Path(draft_root).resolve())
     output_dir, overrides = _output_directory(payload, Path(output_root).resolve(), scenario)
     control_path, overrides = apply_interactive(payload, output_dir, overrides)
     command = [
@@ -150,12 +161,7 @@ def prepare_launch(
         command=command,
         output_dir=output_dir,
         control_path=control_path,
-        snapshot={
-            "scenario": scenario,
-            "config_yaml": config_payload,
-            "overrides": overrides,
-            "command": command,
-        },
+        snapshot={"scenario": scenario, "config_path": str(config_dir), "command": command},
     )
 
 
@@ -176,7 +182,7 @@ def apply_interactive(
     control_path = (output_dir / "run.control").resolve()
     control_overrides = [
         "sim.engine.control.built_in=control_file",
-        f"sim.engine.control.control_file={control_path}",
+        f"sim.engine.control.control_file={hydra_path(control_path)}",
         f"sim.engine.control.start_paused={'true' if start_paused else 'false'}",
     ]
     # Interactive runs checkpoint per step (unless the payload says otherwise):

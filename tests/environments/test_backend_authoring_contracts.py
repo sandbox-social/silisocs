@@ -10,7 +10,7 @@ mid-run. Each of those now fails (or is repaired) where the cause is.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -243,7 +243,7 @@ def test_malformed_class_declaration_fails_loud():
     from silisocs.environments.backends.event_semantics import declared_event_semantics
 
     class _BrokenDeclaration(BackendApp):
-        event_semantics = {"roles": "not-a-mapping"}
+        event_semantics: ClassVar[Any] = {"roles": "not-a-mapping"}  # deliberately malformed
 
         def name(self) -> str:
             return "broken"
@@ -255,7 +255,7 @@ def test_malformed_class_declaration_fails_loud():
         declared_event_semantics(_BrokenDeclaration)
 
     class _NotEvenAMapping(BackendApp):
-        event_semantics = ["roles"]
+        event_semantics: ClassVar[Any] = ["roles"]  # deliberately the wrong type
 
         def name(self) -> str:
             return "broken"

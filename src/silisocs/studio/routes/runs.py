@@ -26,6 +26,7 @@ from silisocs.studio.catalog import arrange_runs, discover_runs
 from silisocs.studio.jobs.tail import episode_label, growth_label, tail_text
 from silisocs.studio.routes.lookups import (
     discover_all_runs,
+    installed_backend_classes,
     record_or_404,
     run_view_names,
     view_or_404,
@@ -386,7 +387,12 @@ def run_page(
             "lineage_graph": lineage_graph,
             "parent_study": parent_study,
             "viewer_backends": (
-                sorted({viewer.backend_type for viewer in run_viewers(record.path)})
+                sorted(
+                    {
+                        viewer.backend_type
+                        for viewer in run_viewers(record.path, installed_backend_classes(state))
+                    }
+                )
                 if active_tab == "platform"
                 else []
             ),

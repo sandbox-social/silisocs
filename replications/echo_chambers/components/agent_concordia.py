@@ -7,6 +7,7 @@ and update sequence while making memory processors swappable in a later pass.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import importlib
 import json
@@ -533,12 +534,10 @@ class EchoSocialMemoryStore(entity_component.ContextComponent):
 
     def set_state(self, state: entity_component.ComponentState) -> None:
         self.topic = str(state.get("topic", self.topic) or self.topic)
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             self.current_belief = int(
                 state.get("current_belief", state.get("initial_belief", self.current_belief))
             )
-        except (TypeError, ValueError):
-            pass
         self.current_opinion = str(
             state.get("current_opinion", state.get("initial_opinion", self.current_opinion))
             or self.current_opinion

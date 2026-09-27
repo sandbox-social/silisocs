@@ -1,3 +1,5 @@
+"""Read the configured Mastodon usernames from the environment."""
+
 import os
 import re
 

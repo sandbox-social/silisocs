@@ -1,4 +1,4 @@
-"""Regression tests for the game-master review fixes.
+"""Regression tests for game-master component routing, ordering, and state.
 
 Covers: candidate/step-aware next_acting (``fixed_order`` under per-flow selection,
 mixed-flow batches, the legacy zero-argument surface), a hash-seed-independent
@@ -74,6 +74,20 @@ def test_fixed_order_is_absent_when_filtered_and_state_free(tmp_path: Any) -> No
     assert gm.acting_agents(agents) == ["b"]
     assert gm.next_acting.get_state() == {}
     gm.set_state({"components": {"next_acting": {"idx": 7}}})  # legacy cursor accepted
+    assert gm.next_acting.acting_agent_names() == ["b"]  # legacy surface agrees
+
+
+def test_fixed_order_without_an_announced_step_fails_clearly(tmp_path: Any) -> None:
+    # A custom engine that never calls update(step=...) must not silently select
+    # sequence[0] forever.
+    agents = [_Agent(name) for name in "ab"]
+    with pytest.raises(RuntimeError, match=r"update\(step=\.\.\.\)"):
+        _gm(tmp_path, agents=agents).acting_agents(agents)
+    step_free = dict(_COMPONENTS, next_acting={"built_in": "all_agents"})
+    assert _gm(tmp_path, agents=agents, components=step_free).acting_agents(agents) == [
+        "a",
+        "b",
+    ]
 
 
 class _LegacyNext(NextActingComponent):

@@ -166,25 +166,27 @@ def test_election_conf_reference_sweep_is_not_vacuous() -> None:
 def test_no_dot_hydra_artifact_claims(name: str) -> None:
     """No page may list a `.hydra/<file>` as a run artifact.
 
-    `hydra.output_subdir` is redirected, so those files are written to
-    `configs/<jobname_format>/` instead. See `src/silisocs/conf/experiment.yaml`:
-    ``output_subdir: configs/${jobname_format}``. Prose *denying* a `.hydra/`
+    `hydra.output_subdir` is null (see `src/silisocs/conf/experiment.yaml`), so
+    Hydra writes no per-job snapshot; the runtime writes the redacted effective
+    config to `configs/<run dir name>/` instead. Prose *denying* a `.hydra/`
     directory is allowed; a path into one is not.
     """
     text = (DOCS / name).read_text(encoding="utf-8")
     claimed = re.findall(r"\.hydra/[A-Za-z0-9_.-]+", text)
     assert not claimed, (
         f"docs/{name} lists {claimed} as run artifacts, but hydra.output_subdir "
-        "is redirected to configs/<jobname_format>/ — no `.hydra/` directory is "
-        "written."
+        "is null — no `.hydra/` directory is written."
     )
 
 
-def test_experiment_yaml_still_redirects_the_hydra_output_subdir() -> None:
-    """Guard the premise of the test above."""
+def test_experiment_yaml_disables_the_hydra_output_subdir() -> None:
+    """Guard the premise of the test above.
+
+    It also keeps CLI credentials out of Hydra's unredacted config/overrides snapshot.
+    """
     experiment = REPO_ROOT / "src" / "silisocs" / "conf" / "experiment.yaml"
     hydra_cfg = _load(experiment)["hydra"]
-    assert hydra_cfg["output_subdir"] == "configs/${jobname_format}"
+    assert hydra_cfg["output_subdir"] is None
     assert "${now:" in hydra_cfg["job"]["name"], (
         "hydra.job.name lost its timestamp; the docs' claim that re-running never "
         "overwrites a previous run directory is no longer true."

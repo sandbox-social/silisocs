@@ -87,7 +87,7 @@ prints the exact path as `Output directory: ...` when it starts.
 
 Two more files land one level up, in Hydra's own run directory
 `outputs/<scenario_name>/<jobname_format>/` — the parent of the run directory:
-the composed-config snapshot in `configs/<jobname_format>/` (so the full path is
+a copy of the redacted effective config in `configs/<jobname_format>/` (so the full path is
 `outputs/default/N10_T5_independent_run1/configs/N10_T5_independent_run1/`), and
 Hydra's per-job log `<scenario_name>_<timestamp>.log`. Both stay put even when
 you override `output_dir`. See

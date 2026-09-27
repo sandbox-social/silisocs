@@ -716,7 +716,7 @@ def test_unregistered_class_path_panel_is_served_by_name(tmp_path):
         def build(self, artifact, params):
             return Markdown("one-off output")
 
-    module.OneOffPanel = OneOffPanel
+    module.__dict__.update(OneOffPanel=OneOffPanel)
     sys.modules["studio_oneoff_panels"] = module
     try:
         outputs = tmp_path / "artifacts"

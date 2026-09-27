@@ -86,7 +86,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -151,7 +150,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -202,7 +200,6 @@ persona_pipeline:
             to hold both things at once. Not sure I''m succeeding.'
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

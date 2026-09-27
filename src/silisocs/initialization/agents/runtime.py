@@ -15,6 +15,7 @@ from silisocs.runtime.class_loading import (
 from silisocs.runtime.class_loading import (
     load_class as _load_class,
 )
+from silisocs.runtime.class_loading import slot_parts
 from silisocs.runtime.language_models import LanguageModel
 
 
@@ -97,13 +98,11 @@ def _normalize_memories(memories: object) -> list[str]:
 
 def build_agent_initializer(slot_cfg: Mapping[str, Any] | None = None) -> AgentInitializer:
     """Build an agent initializer from ``sim.initialization.agents`` config."""
-    cfg = dict(slot_cfg or {})
-    class_path = str(cfg.get("class_path") or "").strip()
-    params = dict(cfg.get("params") or {})
+    built_in, class_path, params = slot_parts(slot_cfg or {})
     if class_path:
         initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
     else:
-        built_in = str(cfg.get("built_in") or "default").strip()
+        built_in = built_in or "default"
         from silisocs.initialization.agents.formative import FormativeAgentInitializer
 
         built_ins: dict[str, type[AgentInitializer]] = {

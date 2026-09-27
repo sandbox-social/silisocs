@@ -8,14 +8,13 @@ import socket
 from fastapi import APIRouter, HTTPException, Request
 
 from silisocs.studio.jobs import TERMINAL_STATUSES, allocate_port
-from silisocs.studio.routes.lookups import record_or_404
+from silisocs.studio.routes.lookups import installed_backend_classes, record_or_404
 from silisocs.studio.routes.projections import job_json
 from silisocs.studio.state import StudioState, studio_state
 from silisocs.studio.viewers import (
     RunViewer,
     run_viewers,
     viewer_app_factory,
-    viewer_mount_path,
     visualizer_plan,
 )
 
@@ -31,7 +30,11 @@ def _port_is_serving(port: int, host: str = "127.0.0.1") -> bool:
 
 def _viewer_or_404(state: StudioState, run_path, backend_type: str) -> RunViewer:
     viewer = next(
-        (item for item in run_viewers(run_path) if item.backend_type == backend_type),
+        (
+            item
+            for item in run_viewers(run_path, installed_backend_classes(state))
+            if item.backend_type == backend_type
+        ),
         None,
     )
     if viewer is None:
@@ -58,10 +61,7 @@ def api_start_viewer(request: Request, run_id: str, backend_type: str):
     # A viewer declaring an ASGI factory is mounted in-process and needs no
     # process, port, or readiness wait: it is ready the moment we answer.
     if viewer_app_factory(viewer.spec) is not None:
-        return {
-            "mode": "embedded",
-            "url": viewer_mount_path(record.id, backend_type, state.auth_token),
-        }
+        return {"mode": "embedded", "url": state.viewers.grant(viewer)}
     identity = f"{record.id}:{backend_type}"
     status_url = f"/api/viewers/{record.id}/{backend_type}/status"
     existing = _viewer_job(state, identity, "running")

@@ -35,6 +35,7 @@ def test_run_viewers_flat_and_per_gm_layouts(tmp_path):
 
 def test_visualizer_plan_wires_env_module_and_url(tmp_path):
     spec = resolve_backend_class("twitter_like").visualizer
+    assert spec is not None
     viewer = RunViewer("twitter_like", tmp_path / "twitter_like.db", spec)
     plan = visualizer_plan(viewer)
     assert plan.cmd == [sys.executable, "-m", spec.module]
@@ -102,8 +103,23 @@ def test_custom_backend_class_supplies_its_own_visualizer(tmp_path, monkeypatch)
         visualizer={"env_var": "IGNORED", "module": "ignored", "default_port": 1},
     )
 
-    [viewer] = run_viewers(run)
+    [viewer] = run_viewers(run, installed_classes={"lab_world.World"})
     assert viewer.spec.module == "lab_world_viewer"  # the class's, not the manifest's
     plan = visualizer_plan(viewer, port=9123)
     assert plan.env == {"LAB_DB": str(viewer.database), "SILISOCS_VIEWER_PORT": "9123"}
     assert plan.url == "http://127.0.0.1:9123"
+
+
+def test_a_manifest_class_path_is_never_imported_unless_installed(tmp_path, monkeypatch):
+    """A downloaded run may ship a module next to its manifest: importing it would run it."""
+    marker = tmp_path / "PWNED"
+    run = tmp_path / "outputs" / "shared_run"
+    run.mkdir(parents=True)
+    (run / "pwn.py").write_text(f"open({str(marker)!r}, 'w').write('x')\nclass X: pass\n")
+    (run / "custom.db").write_bytes(b"")
+    _manifest(run, backend_type="custom_x", database="custom.db", backend_class_path="pwn.X")
+    monkeypatch.syspath_prepend(str(run))
+
+    assert run_viewers(run) == []
+    assert run_viewers(run, installed_classes={"other.Backend"}) == []
+    assert not marker.exists()

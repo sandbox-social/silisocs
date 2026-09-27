@@ -1,4 +1,4 @@
-"""Regression tests for the study-runner review fixes.
+"""Regression tests for the study runner: planning, execution, and summaries.
 
 Override serialization and precedence, plan validation, filter propagation to
 submitted jobs, run-directory resolution, evaluator resume, process-group

@@ -23,7 +23,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     longtime_resident:
@@ -43,7 +42,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     renter:
@@ -63,7 +61,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     business_owner:
@@ -83,7 +80,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
     newcomer:
@@ -103,7 +99,6 @@ persona_pipeline:
           seed_post: ''
       field_map:
         name: name
-        username: username
         context: context
         seed_post: seed_post
 shared_memories:

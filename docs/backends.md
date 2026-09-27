@@ -427,11 +427,16 @@ where the mistake is, rather than showing up as missing output later).
    successes and are logged automatically. To reject a call, `raise ValueError(...)`
    (the agent sees the message; nothing is committed or counted as an error) or
    return `ActionResult(message, committed=False)` — also the way to report an
-   idempotent no-op. Any other exception is an unexpected failure, counted in
-   `backend_action_errors`. Add `data={...}` when the logged payload needs derived
-   or renamed values. Optional parameters you omit get your method's own default,
-   and the framework serializes every action and `observe()` call on a backend,
-   so you never need a lock of your own.
+   idempotent no-op. The rule is exact: a plain `ValueError` or any `ActionError`
+   is a rejection; every other exception — including `ValueError` *subclasses*
+   such as `json.JSONDecodeError`, which signal bugs — is an unexpected failure,
+   logged with a traceback and counted in `backend_action_errors`. Add
+   `data={...}` when the logged payload needs derived or renamed values. Optional
+   parameters you omit get your method's own default. The framework runs every
+   action, every framework observation (`app_observation`, the social timeline
+   observe), and custom-mode dispatch under the backend's state lock, so you
+   never need a lock of your own. Branch routers read backends without that lock,
+   so a router must only read, never mutate, backend state.
 5. **Accept the runtime's constructor kwargs, or `**kwargs`.** The factory passes
    `action_logger`, `app_description`, `db_path`, and `perform_operations` to
    constructors that name them (a dataclass field is the shipped pattern). You do
@@ -704,17 +709,30 @@ To implement a new generic environment:
     from silisocs.environments.backends.base import BackendApp, app_action
 
     class YourBackendApp(BackendApp):
+        def name(self) -> str:
+            return "your_backend"
+
+        def description(self) -> str:
+            return "What this environment is, shown to agents."
+
         def initialize(self, agent_names: list[str], **kwargs):
-            # Set up domain state
-            ...
+            self.scores = dict.fromkeys(agent_names, 0)
 
         @app_action
         def act(self, agent_name: str, value: int) -> str:
-            """Execute a domain action."""
-            ...
+            """Execute a domain action.
+
+            Args:
+                agent_name: The acting agent (injected by the runtime).
+                value: How much to add to your score.
+            """
+            if value <= 0:
+                raise ValueError("value must be positive")  # a rejection the agent sees
+            self.scores[agent_name] += value
+            return f"{agent_name} now has {self.scores[agent_name]}"
 
         def observe(self, actor_name: str, **kwargs) -> str:
-            ...
+            return f"Your score: {self.scores[actor_name]}"
     ```
 
     Use `agent_name` for the acting agent when an action needs actor identity.
@@ -743,26 +761,25 @@ To implement a new generic environment:
     ```
 
     The backend is a [slot](configuration.md#slots): `params` are strict
-    constructor arguments and unknown keys fail early.
+    constructor arguments and unknown keys fail early. No factory edit is
+    needed — `type: custom` plus `class_path` is the whole registration.
 
-4. **Optionally register as a built-in** in the factory if it should be
-   selectable by `env.gm.backend.type` alone:
-
-    ```python
-    _BUILTIN_BACKENDS["your_backend"] = "my_pkg.backends.YourBackendApp"
-    ```
-
-5. **Create a config** at `conf/env/your_backend.yaml`:
+4. **Pick the generic GM components** in the same env config (a non-social
+   backend must not inherit the social defaults; see
+   [GM components for a non-social backend](#gm-components-for-a-non-social-backend)):
 
     ```yaml
     gm:
       backend:
-        type: your_backend
-        class_path: null
-        params: {}
+        type: custom
+        class_path: my_pkg.backends.YourBackendApp
       components:
+        initialize:
+          built_in: app_initialize
         observe:
           built_in: app_observation
+        update:
+          built_in: app_update
     ```
 
 The `@app_action` decorator auto-registers methods as available actions. The

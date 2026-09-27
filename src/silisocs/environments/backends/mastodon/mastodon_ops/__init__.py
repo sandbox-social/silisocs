@@ -1,5 +1,7 @@
 """mastodon_ops package for performing Mastodon API operations."""
 
+from mastodon import MastodonIllegalArgumentError, MastodonNotFoundError
+
 from silisocs.environments.backends.mastodon.mastodon_ops.block import block_user
 from silisocs.environments.backends.mastodon.mastodon_ops.boost import boost_check, boost_toot
 from silisocs.environments.backends.mastodon.mastodon_ops.delete_posts import delete_posts
@@ -31,8 +33,19 @@ from silisocs.environments.backends.mastodon.mastodon_ops.unblock import unblock
 from silisocs.environments.backends.mastodon.mastodon_ops.unfollow import unfollow
 from silisocs.environments.backends.mastodon.mastodon_ops.unmute import unmute_account
 from silisocs.environments.backends.mastodon.mastodon_ops.update_bio import update_bio
+from silisocs.environments.backends.mastodon.mastodon_utils import AccountNotFoundError
+
+# Requests the server (or client-side validation) refused as invalid: the agent
+# asked for something that does not exist or is malformed. The app reports these
+# as rejections; every other failure is an unexpected backend error.
+REJECTED_ERRORS: tuple[type[Exception], ...] = (
+    AccountNotFoundError,
+    MastodonIllegalArgumentError,
+    MastodonNotFoundError,
+)
 
 __all__ = [
+    "REJECTED_ERRORS",
     "authed_client",
     "block_user",
     "boost_check",

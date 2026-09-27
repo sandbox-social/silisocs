@@ -113,10 +113,9 @@ def update_adaptive_worker_cap(
     if calls <= 0:
         return previous_cap
 
-    # Absolute floor – must not scale with agent count so that even
+    # Absolute floor - must not scale with agent count so that even
     # 1M-agent runs can throttle down to a safe level under heavy load.
-    _MIN_CAP_FLOOR = 8
-    min_cap = _MIN_CAP_FLOOR
+    min_cap = 8
     cap = min(previous_cap or requested_workers, requested_workers)
 
     # --- reduction: proportional to severity ---

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from omegaconf import OmegaConf
 
 from silisocs.agents.fixed import FixedAgent
 from silisocs.agents.memory import MemoryPolicy, SummarizingMemory
@@ -13,11 +14,14 @@ from silisocs.initialization.agents.runtime import build_agent_initialization_co
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation.seed_posts import (
     AgentSeedPostProvider,
+    FallbackSeedPostProvider,
     FileSeedPostProvider,
 )
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs
-from silisocs.runtime.construction.agent_builders.params import OFFERED_AGENT_PARAMS
-from silisocs.runtime.language_models import NoLanguageModel
+from silisocs.runtime.construction.agent_builders.persona_pipeline import (
+    PersonaPipelineAgentBuilder,
+)
+from silisocs.runtime.construction.assembly import RuntimeObjects, add_agent
+from silisocs.runtime.language_models import NoLanguageModel, ScriptedLanguageModel
 from silisocs.runtime.types import ActionSpec, OutputType
 
 _TEXT = ActionSpec(prompt="x", output_type=OutputType.TEXT)
@@ -78,16 +82,65 @@ def test_fixed_agent_restores_legacy_checkpoint_key() -> None:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("cls", [NativeAgent, FixedAgent])
-def test_shipped_agents_reject_typos_but_take_only_offered_persona_fields(cls: type) -> None:
-    offered = {"name": "A", "context": "ctx", "sim_role": {"name": "user"}, "username": "a1"}
-    kwargs = {"model": NoLanguageModel(), **offered}
-    strict = set(kwargs) - OFFERED_AGENT_PARAMS
-    assert instantiate_with_supported_kwargs(cls, kwargs, strict_keys=strict).name == "A"
-    with pytest.raises(ValueError, match="styl"):
-        instantiate_with_supported_kwargs(
-            cls, {**kwargs, "styl": "terse"}, strict_keys=strict | {"styl"}
+def _build_agents(class_path: str, class_params: dict[str, Any]) -> list[Any]:
+    """Build agents through the real persona pipeline and construction path."""
+    cfg = OmegaConf.create(
+        {
+            "persona_pipeline": {
+                "defaults": {
+                    "field_map": {"name": "name", "context": "context", "username": "handle"},
+                    "params": {"world_context": "town", "party": "green"},
+                },
+                "classes": {
+                    "voters": {
+                        "count": 1,
+                        "class_path": class_path,
+                        "data": {
+                            "source": "inline",
+                            "records": [{"name": "A", "context": "ctx", "handle": "a1"}],
+                        },
+                        "params": class_params,
+                    }
+                },
+            }
+        }
+    )
+    specs = PersonaPipelineAgentBuilder(cfg).build_agent_configs()
+    return [
+        add_agent(
+            runtime=RuntimeObjects(),
+            spec=spec,
+            models={"m": NoLanguageModel()},
+            object_to_model={spec.params["name"]: "m"},
         )
+        for spec in specs
+    ]
+
+
+@pytest.mark.parametrize(
+    "class_path",
+    [
+        "silisocs.agents.native.NativeAgent",
+        "silisocs.agents.fixed.FixedAgent",
+        "silisocs.agents.harness.fake.FakeHarnessAgent",
+    ],
+)
+def test_defaults_and_framework_fields_reach_only_classes_that_declare_them(
+    class_path: str,
+) -> None:
+    # `username`, `party` (defaults) and `context`/`sim_role` (framework) are lenient.
+    (agent,) = _build_agents(class_path, {})
+    assert agent.name == "A"
+
+
+def test_class_params_are_strict() -> None:
+    with pytest.raises(ValueError, match="styl"):
+        _build_agents("silisocs.agents.native.NativeAgent", {"styl": "terse"})
+
+
+def test_harness_agents_fold_world_context_into_their_persona() -> None:
+    (agent,) = _build_agents("silisocs.agents.harness.fake.FakeHarnessAgent", {})
+    assert "town" in agent._persona
 
 
 # --------------------------------------------------------------------------- #
@@ -160,6 +213,16 @@ def test_seed_post_file_matching_no_agent_raises(tmp_path: Any) -> None:
             agents=[_Named("Alice")],  # type: ignore[list-item]
             context=InitializationContext(),
         )
+
+
+def test_fallback_generates_when_the_file_covers_no_agent(tmp_path: Any) -> None:
+    path = tmp_path / "seeds.csv"
+    path.write_text("name,seed_post\nZed,hello\n", encoding="utf-8")
+    agent = NativeAgent(name="Alice", model=ScriptedLanguageModel(text_response="my seed"))
+    posts = FallbackSeedPostProvider(str(path)).get_seed_posts(
+        agents=[agent], context=InitializationContext()
+    )
+    assert posts == {"Alice": "my seed"}
 
 
 def test_malformed_previous_tweets_names_the_row(tmp_path: Any) -> None:

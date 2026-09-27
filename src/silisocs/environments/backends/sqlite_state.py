@@ -28,10 +28,7 @@ def snapshot_sqlite_database(db_path: str) -> str:
             source.backup(dest)
         return base64.b64encode(Path(tmp_name).read_bytes()).decode("ascii")
     finally:
-        try:
-            os.remove(tmp_name)
-        except FileNotFoundError:
-            pass
+        Path(tmp_name).unlink(missing_ok=True)
 
 
 def restore_sqlite_database(db_path: str, snapshot_b64: str) -> None:
@@ -51,7 +48,4 @@ def restore_sqlite_database(db_path: str, snapshot_b64: str) -> None:
 
 def _remove_sqlite_sidecars(path: Path) -> None:
     for suffix in ("", "-wal", "-shm"):
-        try:
-            Path(str(path) + suffix).unlink()
-        except FileNotFoundError:
-            pass
+        Path(str(path) + suffix).unlink(missing_ok=True)

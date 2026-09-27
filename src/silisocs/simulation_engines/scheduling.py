@@ -15,15 +15,18 @@ on the small, fixed slice of engine state annotated below.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import functools
 import logging
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from silisocs.agents.base_agent import Agent
+from silisocs.runtime.concurrency import run_tasks
 from silisocs.runtime.telemetry import (
     SimMetricsCollector,
     capture_retry_counters,
@@ -85,6 +88,9 @@ class _StepLog:
     models: dict[int, Any] = field(default_factory=dict)
     primary_gm_name: str = ""
     failed_tasks: list[str] = field(default_factory=list)
+    # Routers' ``RouteInfo.run_calls`` for this step, bounded by the phase's worker
+    # limit (set once the limit is known; None outside an action phase).
+    route_calls: Callable[[Mapping[str, Callable[[], Any]]], dict[str, Any]] | None = None
 
     def add_gm(self, game_master: Any, agents: Sequence[Any]) -> None:
         for model_obj in collect_unique_models(game_master, list(agents)):
@@ -118,6 +124,29 @@ def _record_isolated_failure(task_name: str, failed_tasks: list[str]) -> None:
     _LOGGER.exception("Agent turn failed (isolated): %s", task_name)
     SimMetricsCollector.get().increment_counter("agent_turn_failures")
     failed_tasks.append(task_name)
+
+
+def _bounded_calls(
+    worker_limit: int,
+) -> Callable[[Mapping[str, Callable[[], Any]]], dict[str, Any]]:
+    """A ``RouteInfo.run_calls`` running at most ``worker_limit`` calls at once.
+
+    One semaphore is shared by every flow routing in the phase, so concurrent
+    branch resolutions stay within the limit together, not each.
+    """
+    slots = threading.BoundedSemaphore(max(1, worker_limit))
+
+    def gated(call: Callable[[], Any]) -> Any:
+        with slots:
+            return call()
+
+    def run_calls(calls: Mapping[str, Callable[[], Any]]) -> dict[str, Any]:
+        return run_tasks(
+            {name: functools.partial(gated, call) for name, call in calls.items()},
+            max_workers=max(1, worker_limit),
+        )
+
+    return run_calls
 
 
 def _raise_first_chain_error(errors: Mapping[int, BaseException]) -> None:
@@ -241,17 +270,24 @@ class SchedulingMixin:
 
     # --- Branch routing (resolved when the flow's chain reaches the branch) ---
 
-    def _resolve_branch(self, hop: BranchHop) -> list[StepBatch]:
+    def _resolve_branch(
+        self,
+        hop: BranchHop,
+        run_calls: Callable[[Mapping[str, Callable[[], Any]]], dict[str, Any]] | None = None,
+    ) -> list[StepBatch]:
         """Run a branch's router, validate its assignment, and select turns per chosen GM.
 
         The router call runs unlocked — it may take real time (call agents, read live
-        backend state). The per-chosen-GM ``selected_turns`` that follows mutates GM
-        next_acting state, so it runs under that GM's lock — the same lock
+        backend state); ``run_calls`` (the phase-bounded runner) becomes its
+        ``RouteInfo.run_calls``. The per-chosen-GM ``selected_turns`` that follows
+        mutates GM next_acting state, so it runs under that GM's lock — the same lock
         ``run_agent_step`` takes — so mid-step selection cannot race a concurrent turn.
         Iterating ``hop.gms`` (config order) and candidate order keeps a deterministic
         router's resolution deterministic.
         """
         info = RouteInfo(flow=hop.flow_name, step=hop.step_index, seed=hop.seed)
+        if run_calls is not None:
+            info = replace(info, run_calls=run_calls)
         route = hop.router(hop.candidates, hop.gms, info)
         if not isinstance(route, Mapping):
             raise TypeError(
@@ -300,7 +336,7 @@ class SchedulingMixin:
         if not isinstance(stage, _BranchStage):
             return stage
         groups: _Stage = []
-        for batch in self._resolve_branch(stage.hop):
+        for batch in self._resolve_branch(stage.hop, log.route_calls):
             log.active_names.update(agent.name for agent, _ in batch.turns)
             groups.append((batch.game_master, self._batch_tasks(batch)))
         return groups
@@ -361,6 +397,12 @@ class SchedulingMixin:
         ``failed_tasks``; it never aborts siblings. Every executor hands back
         ``concurrent.futures`` futures, so this loop — and every barrier/ordering
         semantic above it — is identical across executors.
+
+        A turn that raises ``asyncio.CancelledError`` (a ``BaseException``) is a turn
+        failure too: the asyncio executor already hands it back as
+        ``concurrent.futures.CancelledError``, while a thread-pool future re-raises it
+        verbatim. Interrupting the step itself (``KeyboardInterrupt``/``SystemExit``
+        on the calling thread) is never caught here.
         """
         future_to_name = {
             self._executor.submit(task_fn): task_name for task_name, task_fn in tasks.items()
@@ -368,7 +410,7 @@ class SchedulingMixin:
         for future in concurrent.futures.as_completed(future_to_name):
             try:
                 future.result()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 _record_isolated_failure(future_to_name[future], failed_tasks)
 
     def _drain_stage(self, stage: _Stage, worker_limit: int, log: _StepLog) -> None:
@@ -401,8 +443,9 @@ class SchedulingMixin:
         before = capture_retry_counters(models)
         set_model_retry_phase(models, "action")
         action_start = time.time()
-        # Per-GM semaphores are sized against THIS phase's worker_limit.
+        # Per-GM semaphores and routing calls are bounded by THIS phase's worker_limit.
         self._gm_sems.clear()
+        log.route_calls = _bounded_calls(worker_limit)
         try:
             with self._executor.phase(worker_limit):
                 runner(worker_limit)

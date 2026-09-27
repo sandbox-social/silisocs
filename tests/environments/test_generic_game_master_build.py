@@ -114,6 +114,7 @@ def test_base_environment_gm_builds_without_social_config(tmp_path, monkeypatch)
         "update",
     }
 
+    built.update(step=0, agents=agents)  # fixed_order selects by the announced step
     turns = built.acting_agents(agents)
     assert turns == ["Alice"]
     action_spec = built.action_prompt("Alice")

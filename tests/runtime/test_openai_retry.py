@@ -75,7 +75,7 @@ def test_sample_text_recovers_after_transient_errors(monkeypatch) -> None:
 def test_sample_structured_falls_back_to_json_object_on_bad_request(monkeypatch) -> None:
     model = _model(max_retries=3)
     bad = openai.BadRequestError(
-        "schema unsupported",
+        "response_format of type json_schema is not supported",
         response=httpx.Response(400, request=httpx.Request("POST", "http://x")),
         body=None,
     )
@@ -117,6 +117,46 @@ def test_permanent_api_errors_raise_at_once_even_for_catch_all_calls(error) -> N
 
     assert create.call_count == 2  # one attempt each, no backoff loop
     assert model.get_retry_counters(phase="all")["failed_calls_total"] == 2
+
+
+def test_structured_output_does_not_fall_back_on_an_unrelated_bad_request() -> None:
+    model = _model(max_retries=3)
+    overflow = openai.BadRequestError(
+        "maximum context length exceeded",
+        response=httpx.Response(400, request=httpx.Request("POST", "http://x")),
+        body=None,
+    )
+    create = MagicMock(side_effect=overflow)
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    with pytest.raises(openai.BadRequestError):
+        model.sample_structured("prompt", {"title": "t", "type": "object"})
+    assert create.call_count == 1
+
+
+def test_response_validation_errors_are_not_retried() -> None:
+    model = _model(max_retries=3)
+    error = openai.APIResponseValidationError(
+        response=httpx.Response(200, request=httpx.Request("POST", "http://x")), body=None
+    )
+    create = MagicMock(side_effect=error)
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    with pytest.raises(openai.APIResponseValidationError):
+        model.sample_text("hi")
+    assert create.call_count == 1
+
+
+def test_exhausted_retries_chain_the_last_failure() -> None:
+    model = _model(max_retries=1)
+    model._client = MagicMock()
+    model._client.chat.completions.create = MagicMock(side_effect=_api_error())
+
+    with pytest.raises(RuntimeError, match="bounded retries") as raised:
+        model.sample_text("hi")
+    assert isinstance(raised.value.__cause__, openai.APIError)
 
 
 def test_rate_limits_and_server_errors_are_retried() -> None:

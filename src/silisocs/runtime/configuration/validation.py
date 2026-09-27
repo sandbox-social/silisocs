@@ -389,12 +389,17 @@ def validate_data_files(cfg: DictConfig, scenario_path: Path) -> None:
             missing_files.append(str(persona_file))
 
     # Validate news file if news agent is used
-    if hasattr(cfg, "data") and hasattr(cfg.data, "use_news_agent"):
-        if cfg.data.use_news_agent and cfg.data.use_news_agent != "none":
-            if hasattr(cfg.data, "news_file"):
-                news_file = scenario_path / "input" / "news_data" / f"{cfg.data.news_file}.json"
-                if not news_file.exists():
-                    missing_files.append(str(news_file))
+    data = getattr(cfg, "data", None)
+    use_news_agent = getattr(data, "use_news_agent", None)
+    if (
+        use_news_agent
+        and use_news_agent != "none"
+        and data is not None
+        and hasattr(data, "news_file")
+    ):
+        news_file = scenario_path / "input" / "news_data" / f"{data.news_file}.json"
+        if not news_file.exists():
+            missing_files.append(str(news_file))
 
     for class_name, class_cfg in class_pipeline.items():
         if not isinstance(class_cfg, (Mapping, DictConfig)):
@@ -405,11 +410,14 @@ def validate_data_files(cfg: DictConfig, scenario_path: Path) -> None:
             # ``path`` is still a file reference.
             data_source = str(data_cfg.get("source") or "local_json").strip()
             data_path = data_cfg.get("path") or data_cfg.get("dataset")
-            if data_source in _FILE_DATA_SOURCES and data_path:
-                if _resolve_local_path(str(data_path)) is None:
-                    missing_files.append(
-                        f"{classes_path}.{class_name}.data.path not found: {data_path}"
-                    )
+            if (
+                data_source in _FILE_DATA_SOURCES
+                and data_path
+                and _resolve_local_path(str(data_path)) is None
+            ):
+                missing_files.append(
+                    f"{classes_path}.{class_name}.data.path not found: {data_path}"
+                )
 
         shared_memories = class_cfg.get("shared_memories")
         if isinstance(shared_memories, (Mapping, DictConfig)):

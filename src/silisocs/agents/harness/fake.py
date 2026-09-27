@@ -149,14 +149,16 @@ class FakeHarnessAgent(HarnessAgent):
         final_text: str = "",
         observation_history: int | None = 100,
         context: str = "",
+        world_context: str = "",
         bio: str = "",
         goal: str = "",
         style: str = "",
+        instructions: str = "",
         shared_memories: Sequence[str] = (),
         specific_memories: Sequence[str] = (),
     ) -> None:
-        # The persona-pipeline fields (context/bio/goal/style/memories) fold into the
-        # harness persona, seeded from the same declarative data native agents use.
+        # The persona-pipeline fields fold into the harness persona, seeded from the
+        # same declarative data native agents use.
         adapter = FakeHarnessAdapter(
             script=script,
             post_content=post_content,
@@ -170,9 +172,11 @@ class FakeHarnessAgent(HarnessAgent):
             persona=compose_persona(
                 persona,
                 context=context,
+                world_context=world_context,
                 bio=bio,
                 goal=goal,
                 style=style,
+                instructions=instructions,
                 shared_memories=shared_memories,
                 specific_memories=specific_memories,
             ),

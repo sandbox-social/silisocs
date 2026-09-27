@@ -7,9 +7,9 @@ to the backend's ``enabled_actions``/``excluded_actions``), and :meth:`execute` 
 to ``backend.invoke_action_detailed`` (which validates the call, logs committed actions
 just like a native turn, and reports whether it committed). The surface adds only the
 harness concerns: the GM's per-flow action filter (``action_allowed``, the same check the
-native resolve applies), injecting the runtime-owned actor argument (via
-``backend.action_accepts_param``, shared with the native resolve components), counting
-every call that did not commit, and recording each call to ``harness_events.jsonl``.
+native resolve applies), refusing calls that do not match the tool schemas it offered,
+injecting the runtime-owned actor argument (via ``backend.action_accepts_param``, shared
+with the native resolve components), and recording each call to ``harness_events.jsonl``.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ EVENT_TURN_COMPLETED = "turn_completed"
 
 _RESERVED_ACTOR_ARGS = RUNTIME_OWNED_ACTION_PARAMS
 _RESULT_PREVIEW_CHARS = 500
+_NOT_COMMITTED = "not-committed"
 
 
 def _preview(text: str) -> str:
@@ -90,9 +91,15 @@ class ToolSurface:
     # ------------------------------------------------------------------ #
 
     def execute(self, name: str, arguments: Mapping[str, Any] | None = None) -> ExecutedToolCall:
-        """Validate and run one tool call, returning the result for the harness loop."""
+        """Validate and run one tool call, returning the result for the harness loop.
+
+        A call the Bridge refuses (it does not match the offered tool schemas) counts
+        toward ``harness_tool_failures``; a well-formed call the backend declines
+        (an idempotent re-like, a missing post) is recorded as not committed but is
+        not a failure — native turns are not counted for it either.
+        """
         call = self._execute(str(name or "").strip(), dict(arguments or {}))
-        if not call.ok:
+        if call.error and call.error != _NOT_COMMITTED:
             SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
         self._executed.append(call)
         self._log_event(call)
@@ -122,6 +129,22 @@ class ToolSurface:
                 f"Action '{name}' is not permitted for your role in this scenario. "
                 "Choose a different action from your available options.",
             )
+        offered = {_schema_name(schema): schema for schema in self.schemas()}
+        if name not in offered:
+            return refused(
+                "unknown-action",
+                f"Unknown action '{name}'. Available actions: {', '.join(sorted(offered))}",
+            )
+        parameters = (offered[name].get("function") or {}).get("parameters") or {}
+        missing = sorted(set(parameters.get("required") or ()) - set(arguments))
+        unexpected = sorted(set(arguments) - set(parameters.get("properties") or {}))
+        if missing or unexpected:
+            return refused(
+                "bad-arguments",
+                f"Arguments for '{name}' do not match its schema"
+                + (f"; missing: {', '.join(missing)}" if missing else "")
+                + (f"; unexpected: {', '.join(unexpected)}" if unexpected else ""),
+            )
 
         payload = dict(arguments)
         if self._backend.action_accepts_param(name, RUNTIME_AGENT_PARAM):
@@ -131,7 +154,7 @@ class ToolSurface:
             name=name,
             arguments=arguments,
             ok=bool(committed),
-            error="" if committed else "not-committed",
+            error="" if committed else _NOT_COMMITTED,
             result=str(result),
         )
 

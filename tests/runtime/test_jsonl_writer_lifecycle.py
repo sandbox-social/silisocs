@@ -54,6 +54,23 @@ def test_a_failed_writer_raises_instead_of_silently_dropping_rows(tmp_path: Path
         close_jsonl_writers(tmp_path)
 
 
+def test_closing_a_run_dir_closes_every_writer_even_after_one_failed(tmp_path: Path) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("", encoding="utf-8")
+    write_jsonl_item({"row": 1}, str(blocker / "broken.jsonl"))
+    healthy = tmp_path / "healthy.jsonl"
+    write_jsonl_item({"row": 2}, str(healthy))
+
+    with pytest.raises(RuntimeError, match="JSONL writer"):
+        close_jsonl_writers(tmp_path)
+
+    assert _lines(healthy) == [{"row": 2}]
+    healthy.unlink()
+    write_jsonl_item({"row": 3}, str(healthy))  # a fresh writer, not a leaked one
+    close_jsonl_writers(tmp_path)
+    assert _lines(healthy) == [{"row": 3}]
+
+
 def test_rewrite_jsonl_keeps_only_accepted_rows(tmp_path: Path) -> None:
     path = tmp_path / "events.jsonl"
     path.write_text('{"episode": 0}\n\n{"episode": 5}\n', encoding="utf-8")

@@ -93,13 +93,11 @@ def _selection_filters(args: argparse.Namespace) -> dict[str, str | None]:
 def _load_study(args: argparse.Namespace) -> _LoadedStudy:
     """Load, expand, and filter the study named by ``--study`` / ``--repo-root``."""
     path = resolve_study_definition_path(Path(args.study).resolve())
+    repo_root = Path(args.repo_root).resolve()
     data = load_yaml(path)
-    all_specs, eval_specs, study = expand_runs(path, data)
-    filters = _selection_filters(args)
-    specs = filter_run_specs(all_specs, **filters)
-    return _LoadedStudy(
-        path, Path(args.repo_root).resolve(), data, study, eval_specs, all_specs, specs
-    )
+    all_specs, eval_specs, study = expand_runs(path, data, repo_root)
+    specs = filter_run_specs(all_specs, **_selection_filters(args))
+    return _LoadedStudy(path, repo_root, data, study, eval_specs, all_specs, specs)
 
 
 def _confirm_run_count(run_count: int, assume_yes: bool) -> bool:
@@ -288,7 +286,7 @@ def _record_study(
     artifact lock serializes concurrent rebuilds.
     """
     with study_artifacts_lock(generated_dir):
-        records = load_lock_records(generated_dir)
+        records = load_lock_records(generated_dir, (spec.run_id for spec in loaded.all_specs))
         write_json(
             generated_dir / "repro_lock.json",
             {"schema_version": SCHEMA_VERSION, "environment": provenance, "records": records},
@@ -363,6 +361,10 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
         print("Dry-run only. Wrote plan and bash script.")
         return 0
 
+    # Fail before launching anything if the workspace cannot be locked (no flock).
+    with study_artifacts_lock(generated_dir):
+        pass
+
     if not _confirm_run_count(len(pending_specs), bool(args.yes)):
         return 2
 
@@ -409,18 +411,17 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
 
 def cmd_organize(args: argparse.Namespace) -> int:
     """Rebuild organized study artifacts from existing reproducibility records."""
-    study_path = resolve_study_definition_path(Path(args.study).resolve())
-    repo_root = Path(args.repo_root).resolve()
-
-    study_data = load_yaml(study_path)
-    generated_dir = study_generated_dir(repo_root, ensure_mapping("study", study_data.get("study")))
+    loaded = _load_study(args)
+    generated_dir = study_generated_dir(loaded.repo_root, loaded.study)
     with study_artifacts_lock(generated_dir):
-        records = load_lock_records(generated_dir)
+        # Only runs the current study.yaml still plans: an edited-out seed or
+        # condition must not be averaged into the summary.
+        records = load_lock_records(generated_dir, (spec.run_id for spec in loaded.all_specs))
         if not records:
             raise StudyConfigError(f"No run records (repro_lock.jsonl/.json) in {generated_dir}")
         organized_dir = organize_study_outputs(
-            repo_root,
-            study_data,
+            loaded.repo_root,
+            loaded.data,
             records,
             dry_run=args.dry_run,
             clean=not args.keep_existing,
@@ -519,9 +520,8 @@ def cmd_slurm_array(args: argparse.Namespace) -> int:
     )
     if result.stdout.strip():
         print(result.stdout.strip())
-    if result.returncode != 0:
-        if result.stderr.strip():
-            print(result.stderr.strip(), file=sys.stderr)
+    if result.returncode != 0 and result.stderr.strip():
+        print(result.stderr.strip(), file=sys.stderr)
     return int(result.returncode)
 
 

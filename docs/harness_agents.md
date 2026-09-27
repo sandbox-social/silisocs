@@ -52,10 +52,14 @@ Consequences:
   and `action_events.jsonl` logging behave exactly as for a native turn. The GM
   resolve component's per-flow `flow_action_filters` apply too: a filtered action is
   neither offered to the harness nor executable.
-- A tool call counts as successful only when the backend **committed** it. Unknown
-  actions, bad arguments, backend errors, rejected/idempotent calls, and Bridge refusals
-  are failures: `ok: false` in `harness_events.jsonl`, the `harness_tool_failures`
-  run-health counter, and the turn's `failures` count (its committed count excludes them).
+- A tool call is `ok` only when the backend **committed** it; the turn's committed
+  count excludes the rest. Calls the Bridge refuses — an action not in the offered
+  tools, arguments that do not match its schema, a reserved actor argument, a
+  flow-filtered action — also count toward the `harness_tool_failures` run-health
+  counter. A well-formed call the backend declines (an idempotent re-like, a missing
+  post) is recorded as `not-committed` in `harness_events.jsonl` but is not a failure,
+  exactly as for native turns; an unexpected backend exception counts once, as
+  `backend_action_errors`.
 - Every inner model call passes through the **Model Proxy**, so token usage and prompt
   logs land in the same `llm_usage` / `prompts_and_responses.jsonl` as native agents.
 
@@ -100,8 +104,9 @@ How it works without any GM config:
 | `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes-agent` install (see below). |
 | `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | **Not runnable yet** — construction raises (see below). |
 
-The persona-pipeline fields (`context`, `bio`, `goal`, `style`, memories, …) are folded
-into the harness's persona / `SOUL.md` — the same declarative data native agents use.
+The persona-pipeline fields (`context`, `world_context`, `bio`, `goal`, `style`,
+`instructions`, memories) are folded into the harness's persona — the same declarative
+data native agents use.
 
 ### Mixed native + harness populations
 
@@ -130,10 +135,11 @@ Harness agents answer evaluation probes two ways, selected by `params.probe_mode
   the requested choice / number / JSON object fails that probe (recorded like any probe
   error) instead of defaulting.
 
-Any one-shot question — a probe (any output type), a seed-post request, or an
-`agent_choice` routing question — takes this path, never a harness turn: a turn would
-consume the observations buffered for the agent's next real turn and book simulation
-spend. Only a spec carrying a Tool Bridge is a turn; a turn spec without one raises.
+A turn is exactly a spec carrying a Tool Bridge (the default action-prompt binds one).
+Every other spec — a probe, a seed-post request, an `agent_choice` routing question, or
+a custom component's question — is one-shot and takes this path, never a harness turn:
+a turn would consume the observations buffered for the agent's next real turn. With
+`probe_mode: harness`, its proxied tokens book to the `probe` phase.
 
 ## Checkpoints & determinism
 

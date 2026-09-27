@@ -5,9 +5,8 @@ Covers:
    (no thread-local read/direct connection leaks), and clears the thread-local.
 2. ``PRAGMA foreign_keys=ON`` is enforced on the direct ``get_connection()``
    path, so an FK-violating insert raises instead of silently succeeding.
-3. ``create_user`` is idempotent under the async write queue (``sync=False``):
-   a repeated username returns the SAME id without raising / leaking the
-   ``IntegrityError`` onto the returned future.
+3. ``create_user`` is idempotent under the write queue: a repeated username
+   returns the SAME id without raising an ``IntegrityError``.
 
 Plus a couple of guards for the lower-priority fixes (non-INSERT write result =
 rowcount; the writer connection is closed exactly once on shutdown).
@@ -114,46 +113,28 @@ def test_get_connection_enforces_foreign_keys(tmp_path) -> None:
         with p.get_connection() as conn:
             assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
             # posts.user_id has a FK to users(id); 999999 has no such user.
+            # The FK check fires on the INSERT itself (immediate constraint).
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(
                     "INSERT INTO posts (user_id, content, created_at) VALUES (?, ?, ?)",
                     (999999, "orphan", 0.0),
                 )
-                conn.commit()
     finally:
         p.shutdown()
 
 
 # ---------------------------------------------------------------------------
-# (3) create_user idempotency under the async queue (sync=False)
+# (3) create_user idempotency (one atomic insert-or-read)
 # ---------------------------------------------------------------------------
 
 
-def test_create_user_idempotent_under_queue_sync_false(tmp_path) -> None:
+def test_create_user_idempotent_under_queue(tmp_path) -> None:
     p = _twitter_queue(tmp_path)
     try:
-        first = p.create_user("alice", sync=False)
-        # First call may return a future (fresh insert) or an int; resolve it.
-        first_id = first.result() if isinstance(first, concurrent.futures.Future) else first
-        assert isinstance(first_id, int)
-
-        # Second call for the SAME username must not raise and must return the
-        # same id (the existence check short-circuits before enqueuing a
-        # duplicate INSERT whose IntegrityError would escape via the future).
-        second = p.create_user("alice", sync=False)
-        second_id = second.result() if isinstance(second, concurrent.futures.Future) else second
-        assert second_id == first_id
-    finally:
-        p.shutdown()
-
-
-def test_create_user_idempotent_sync_true(tmp_path) -> None:
-    p = _twitter_queue(tmp_path)
-    try:
-        a = p.create_user("bob", sync=True)
-        b = p.create_user("bob", sync=True)
-        assert a == b
-        assert p.get_user_id("bob") == a
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            ids = list(pool.map(lambda _: p.create_user("bob"), range(16)))
+        assert len(set(ids)) == 1
+        assert p.get_user_id("bob") == ids[0]
     finally:
         p.shutdown()
 
@@ -170,16 +151,10 @@ def test_non_insert_write_returns_rowcount_sync(tmp_path) -> None:
         assert isinstance(uid, int)
         # A bio UPDATE affects exactly one row; result should be the rowcount (1),
         # not the sticky lastrowid from the prior INSERT.
-        res = p._execute_write(
-            [("UPDATE users SET bio = ? WHERE id = ?", ("hello", uid))],
-            sync=True,
-        )
+        res = p._execute_write([("UPDATE users SET bio = ? WHERE id = ?", ("hello", uid))])
         assert res == 1
         # An UPDATE matching nothing affects zero rows.
-        res0 = p._execute_write(
-            [("UPDATE users SET bio = ? WHERE id = ?", ("x", 987654))],
-            sync=True,
-        )
+        res0 = p._execute_write([("UPDATE users SET bio = ? WHERE id = ?", ("x", 987654))])
         assert res0 == 0
     finally:
         p.shutdown()

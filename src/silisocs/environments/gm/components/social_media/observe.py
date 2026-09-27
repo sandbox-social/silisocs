@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -23,8 +24,8 @@ class TimelineMakeObservation(ObservationComponent):
     # build this component on a backend that has none.
     requires_social_backend = True
 
-    # Timeline reads + thread-safe event logging only; safe without the GM lock,
-    # so a step's timeline fetches run concurrently on thread-local connections.
+    # Safe without the GM lock: the timeline is read under the backend's own state
+    # lock, which also serializes every action on that backend.
     read_only = True
 
     # Mid-run tunable via the generic set_component_params intervention (and its
@@ -77,19 +78,20 @@ class TimelineMakeObservation(ObservationComponent):
             )
             return f"EPISODE: {current_episode}"
 
-        timeline = self._backend.get_timeline_mode(
-            self._timeline_mode,
-            active_agent_name,
-            self._timeline_posts,
-            recsys_type=self._default_recsys_type,
-            **self._timeline_config,
-        )
+        # Under the backend's state lock, like every action and generic observe(),
+        # so a custom in-memory social backend needs no locking of its own.
+        with getattr(self._backend, "state_lock", None) or contextlib.nullcontext():
+            timeline = self._backend.get_timeline_mode(
+                self._timeline_mode,
+                active_agent_name,
+                self._timeline_posts,
+                recsys_type=self._default_recsys_type,
+                **self._timeline_config,
+            )
+            formatted = self._backend.format_timeline_for_observation(timeline)
         if self._log_exposures:
             self._record_exposure(active_agent_name, timeline)
-        result = (
-            "STARTING SOCIAL MEDIA SESSION\n\n TIMELINE:\n\n"
-            + self._backend.format_timeline_for_observation(timeline)
-        )
+        result = "STARTING SOCIAL MEDIA SESSION\n\n TIMELINE:\n\n" + formatted
         return result if result.strip() else "## Timeline\n\nNo posts available in your feed yet."
 
     def _record_exposure(self, agent_name: str, timeline: Any) -> None:

@@ -122,7 +122,7 @@ def test_parse_branch_builds_spec() -> None:
 
 
 @pytest.mark.parametrize(
-    "branch, match",
+    ("branch", "match"),
     [
         ({"branch": {"choices": ["tw"]}}, "at least 2 choices"),
         ({"branch": {"choices": ["tw", "tw"]}}, "duplicate choices"),
@@ -341,7 +341,7 @@ def test_branch_concurrent_fans_per_agent_and_shares_tail() -> None:
 
 def test_branch_serial_flattens_into_one_chain() -> None:
     log: list[str] = []
-    engine, gms, by_name = _branch_engine("serial", log=log)
+    engine, gms, _ = _branch_engine("serial", log=log)
     engine.run_step(
         step_index=0, game_masters=gms, agents=[_Agent("Alice"), _Agent("Zed")], verbose=False
     )
@@ -356,7 +356,7 @@ def test_branch_staged_routes_at_its_stage_with_aligned_stages() -> None:
     # stage (after every seed turn), so seed precedes the branch turns, which precede
     # every wrap turn.
     log: list[str] = []
-    engine, gms, by_name = _branch_engine("staged", log=log)
+    engine, gms, _ = _branch_engine("staged", log=log)
     engine.run_step(
         step_index=0, game_masters=gms, agents=[_Agent("Alice"), _Agent("Zed")], verbose=False
     )

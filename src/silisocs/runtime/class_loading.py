@@ -8,8 +8,8 @@ module is the one home for it so the seam behaves the same everywhere: the same 
 "unsupported config param" error naming the offending keys, the target, and the config
 block they came from.
 
-It is a leaf: it imports only the standard library, so any layer can depend on it
-without an import cycle.
+It is a leaf: it imports only the standard library and the bottom-layer
+``silisocs.exceptions``, so any layer can depend on it without an import cycle.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import importlib
 import inspect
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, cast
+
+from silisocs.exceptions import ConfigurationError
 
 # Engine presets retired in the strategy-based refactor. The three RuntimeEngine
 # subclasses (once in ``simulation_engines.base_engines``) and the whole
@@ -168,7 +170,7 @@ def reject_unsupported_kwargs(
         return
     unsupported = sorted(set(keys) - supported)
     if unsupported:
-        raise ValueError(
+        raise ConfigurationError(
             f"Unsupported config param(s) for {describe_target(target)}"
             f"{_at(config_path)}: {unsupported}. Supported params: {sorted(supported)}"
         )
@@ -184,7 +186,8 @@ def instantiate_with_supported_kwargs(
 ) -> Any:
     """Call ``target`` (a class or factory callable) with only the kwargs it accepts.
 
-    Any key the target does not declare raises ``ValueError`` naming the offending
+    Any key the target does not declare raises ``ConfigurationError`` (a
+    ``ValueError``) naming the offending
     keys, the target, its supported params, and — when the caller supplies
     ``config_path`` — the config block the keys came from, so a mistyped config key
     fails loudly instead of being silently dropped. A ``**kwargs`` target receives
@@ -218,7 +221,7 @@ def instantiate_with_supported_kwargs(
         traceback = exc.__traceback__
         if traceback is not None and traceback.tb_next is not None:
             raise  # raised inside the target's body, not by argument binding
-        raise ValueError(
+        raise ConfigurationError(
             f"Could not construct {describe_target(target)}{_at(config_path)} with params "
             f"{sorted(kwargs)}: {exc}"
         ) from exc

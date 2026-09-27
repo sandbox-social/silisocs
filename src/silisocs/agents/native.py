@@ -24,7 +24,6 @@ class NativeAgent(Agent):
         context: str = "",
         persona_context: str = "",
         world_context: str = "",
-        election_info: str = "",
         goal: str = "",
         style: str = "",
         bio: str = "",
@@ -41,7 +40,7 @@ class NativeAgent(Agent):
         self._name = str(name)
         self._instructions = str(instructions or "")
         self._persona_context = str(persona_context or context or "")
-        self._world_context = str(world_context or election_info or "")
+        self._world_context = str(world_context or "")
         self._goal = str(goal or "")
         self._style = str(style or "")
         self.bio = str(bio or "")
@@ -54,10 +53,9 @@ class NativeAgent(Agent):
         self._observation_history = history_size(observation_history, 100)
         self._memory_history = history_size(memory_history, 1000)
         self._observations: list[str] = []
-        # Memory is delegated to a MemoryPolicy (sim.memory). None = the default
-        # window policy, byte-identical to the pre-slot behavior. Seeded memories
-        # go into memory only (not the recent-observation feed), matching the
-        # original construction.
+        # Memory is delegated to a MemoryPolicy (sim.memory); None = the default
+        # window policy. It holds the seeded memories plus the observations that have
+        # scrolled out of the recent-observation window.
         self._memory: MemoryPolicy = (
             memory_policy(model=model, memory_history=self._memory_history)
             if memory_policy is not None
@@ -74,12 +72,14 @@ class NativeAgent(Agent):
         return self._name
 
     def observe(self, observation: str) -> None:
+        # An observation lives in "Recent observations" until it scrolls out of that
+        # window; only then is it recorded to memory, so the prompt never shows it twice.
         text = str(observation or "").strip()
         if not text:
             return
         self._observations.append(text)
-        self._observations = self._observations[-self._observation_history :]
-        self._memory.record(text)
+        while len(self._observations) > self._observation_history:
+            self._memory.record(self._observations.pop(0))
 
     def initialize(self, context: Any | None = None) -> None:
         memories: list[str] = []
@@ -104,7 +104,7 @@ class NativeAgent(Agent):
 
     def _context(self) -> str:
         # The current observation is the retrieval query for the Memory section
-        # (window/summarizing ignore it; retrieval ranks memories against it).
+        # (window/summarizing ignore it; retrieval ranks older memories against it).
         query = self._observations[-1] if self._observations else None
         sections: list[tuple[str, str]] = [
             ("Instructions", self._instructions),
@@ -112,7 +112,7 @@ class NativeAgent(Agent):
             ("World", self._world_context),
             ("Goal", self._goal),
             ("Style", self._style),
-            ("Recent observations", "\n".join(self._observations[-self._observation_history :])),
+            ("Recent observations", "\n".join(self._observations)),
             ("Memory", self._memory.render(query=query)),
         ]
         return "\n\n".join(f"{label}:\n{text.strip()}" for label, text in sections if text.strip())

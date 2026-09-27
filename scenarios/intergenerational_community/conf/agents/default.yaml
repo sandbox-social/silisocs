@@ -42,7 +42,6 @@ persona_pipeline:
             I've checked out 14 DVDs in the last six months. Most of them are Korean War documentaries. Are these on Hoopla or Kanopy? I looked and couldn't find them. If not, where am I supposed to get them? This affects me directly.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -76,7 +75,6 @@ persona_pipeline:
             22 years at this branch. DVD circulation has dropped 67% since 2018 — that's typical nationally. The decision makes sense on the numbers. The harder question is the tail: the 15-20 patrons who use those DVDs heavily, often elderly, often without streaming alternatives. The question is whether the transition plan accounts for them specifically.
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -120,7 +118,6 @@ persona_pipeline:
             okay wait Kanopy has the whole Criterion collection AND a ton of Latin American cinema that the DVD shelf definitely didn't have? this is actually huge for me. I've been wanting to watch Como agua para chocolate for my lit class and it's RIGHT THERE. super excited about this
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal
@@ -154,7 +151,6 @@ persona_pipeline:
             ngl I kind of get the nostalgia thing. I went through a vinyl phase. but also... it's movies. they're literally on every streaming service. hope the teen section is staying tho
       field_map:
         name: name
-        username: username
         context: context
         style: style
         goal: goal

@@ -119,11 +119,12 @@ def test_only_the_active_tab_reads_the_runs_events(tmp_path, monkeypatch):
     from silisocs.evaluations import run_artifact as artifact_module
 
     real_iter = artifact_module.iter_jsonl
-    monkeypatch.setattr(
-        artifact_module,
-        "iter_jsonl",
-        lambda files: (reads.append(tuple(files)), real_iter(files))[1],
-    )
+
+    def recording_iter(files):
+        reads.append(tuple(files))
+        return real_iter(files)
+
+    monkeypatch.setattr(artifact_module, "iter_jsonl", recording_iter)
 
     for tab in ("config", "logs", "platform", "overview"):
         reads.clear()
@@ -145,11 +146,12 @@ def test_a_runs_events_are_parsed_once_per_request(tmp_path, monkeypatch):
 
     parses = []
     real_iter = artifact_module.iter_jsonl
-    monkeypatch.setattr(
-        artifact_module,
-        "iter_jsonl",
-        lambda files: (parses.append(tuple(files)), real_iter(files))[1],
-    )
+
+    def recording_iter(files):
+        parses.append(tuple(files))
+        return real_iter(files)
+
+    monkeypatch.setattr(artifact_module, "iter_jsonl", recording_iter)
     assert client.get("/runs/demo/run-1?tab=analyze&view=overview").status_code == 200
     action_parses = [files for files in parses if files and "action" in files[0].name]
     assert len(action_parses) == 1
@@ -262,11 +264,12 @@ def test_scenario_page_defers_and_scopes_run_history(tmp_path, monkeypatch):
     client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=workspace))
     walked = []
     real_walk = catalog.os.walk
-    monkeypatch.setattr(
-        catalog.os,
-        "walk",
-        lambda path: (walked.append(path), real_walk(path))[1],
-    )
+
+    def recording_walk(path):
+        walked.append(path)
+        return real_walk(path)
+
+    monkeypatch.setattr(catalog.os, "walk", recording_walk)
 
     page = client.get("/scenarios/demo")
     assert page.status_code == 200
@@ -352,14 +355,15 @@ def _slow_workspace_scan(monkeypatch):
 
 def test_ready_reports_the_warmup_phase_and_then_ready(tmp_path, monkeypatch):
     release = _slow_workspace_scan(monkeypatch)
-    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
+    client = studio_client(app)
 
     warming = client.get("/api/ready").json()
     assert warming == {"ready": False, "phase": warming["phase"]}
     assert warming["phase"]
 
     release.set()
-    assert client.app.state.studio.warmup.wait(10)
+    assert app.state.studio.warmup.wait(10)
     assert client.get("/api/ready").json() == {"ready": True, "phase": "Ready"}
 
 
@@ -368,7 +372,8 @@ def test_page_loads_get_the_warming_screen_only_while_the_workspace_is_indexed(
 ):
     """A slow first index answers browsers immediately instead of stalling them."""
     release = _slow_workspace_scan(monkeypatch)
-    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
+    app = create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path)
+    client = studio_client(app)
     browser = {"accept": "text/html,application/xhtml+xml"}
 
     warming = client.get("/", headers=browser)
@@ -380,7 +385,7 @@ def test_page_loads_get_the_warming_screen_only_while_the_workspace_is_indexed(
     assert client.get("/api/scenarios").status_code == 200
 
     release.set()
-    assert client.app.state.studio.warmup.wait(10)
+    assert app.state.studio.warmup.wait(10)
     served = client.get("/", headers=browser)
     assert served.status_code == 200
     assert 'data-testid="studio-warming"' not in served.text

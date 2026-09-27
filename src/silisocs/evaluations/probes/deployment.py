@@ -213,8 +213,8 @@ class ProbeDeploymentOrchestrator:
                 salt = ""
             if not policy.enabled:
                 continue
-            ProbeClass = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
-            probe_obj = ProbeClass(dict(probe_data))
+            probe_class = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
+            probe_obj = probe_class(dict(probe_data))
             if probe_name:
                 probe_obj.probe_name = str(probe_name)
             entries.append(_ProbeEntry(probe_obj, policy, salt))

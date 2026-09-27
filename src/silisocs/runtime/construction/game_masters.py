@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -437,7 +438,7 @@ def _resolve_flow_chains(
             all_names.extend(names)
         if len(set(all_names)) != len(all_names):
             raise ValueError(f"Flow '{flow_name}' has duplicate GMs in chain: {gm_chain}")
-        for (_, left_max), (right_min, _) in zip(positions, positions[1:], strict=False):
+        for (_, left_max), (right_min, _) in itertools.pairwise(positions):
             if left_max >= right_min:
                 raise ValueError(
                     "Flow chain must be strictly serial by sequence for multi-GM flows: "

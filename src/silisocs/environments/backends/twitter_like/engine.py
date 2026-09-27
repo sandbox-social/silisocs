@@ -1,3 +1,5 @@
+"""SQLite engine behind the Twitter-like backend: schema, queries, and recommendation."""
+
 from __future__ import annotations
 
 import logging
@@ -226,9 +228,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 (target_user_id, source_user_id, action, post_id, time.time()),
             )
 
-    def create_post(
-        self, username: str, content: str, reply_to_id: int | None = None, sync: bool = True
-    ) -> Any:
+    def create_post(self, username: str, content: str, reply_to_id: int | None = None) -> Any:
         user_id = self._require_user(username)
 
         def work(conn: sqlite3.Connection) -> int:
@@ -252,9 +252,9 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 self._notify(conn, parent["user_id"], user_id, "reply", reply_to_id)
             return int(post_id or 0)
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
-    def _share(self, username: str, post_id: int, content: str, kind: str, sync: bool) -> Any:
+    def _share(self, username: str, post_id: int, content: str, kind: str) -> Any:
         """Create a repost (``kind='repost'``) or quote (``'quote'``) of a post's original."""
         user_id = self._require_user(username)
 
@@ -280,13 +280,13 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             self._notify(conn, original["user_id"], user_id, kind, original["id"])
             return int(new_id or 0)
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
-    def repost(self, username: str, post_id: int, sync: bool = True) -> Any:
-        return self._share(username, post_id, "", "repost", sync)
+    def repost(self, username: str, post_id: int) -> Any:
+        return self._share(username, post_id, "", "repost")
 
-    def quote_repost(self, username: str, post_id: int, content: str, sync: bool = True) -> Any:
-        return self._share(username, post_id, content, "quote", sync)
+    def quote_repost(self, username: str, post_id: int, content: str) -> Any:
+        return self._share(username, post_id, content, "quote")
 
     def _react(self, username: str, post_id: int, table: str, opposite: str) -> bool:
         """Add a like (``table='likes'``) or dislike, clearing the opposite reaction.
@@ -365,7 +365,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 (user_id, user_id, user_id),
             )
 
-    def follow(self, username: str, target_username: str, sync: bool = True) -> Any:
+    def follow(self, username: str, target_username: str) -> Any:
         """Follow a user; False for a self-follow or an existing follow."""
         follower_id = self._require_user(username)
         followee_id = self._require_user(target_username)
@@ -382,7 +382,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             self._notify(conn, followee_id, follower_id, "follow", None)
             return True
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
     def add_follows(self, edges: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
         """Bulk-apply follow edges in ONE queued transaction (init fast path).
@@ -437,10 +437,10 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
                 (),
             )
         )
-        self._execute_write(queries, sync=True)
+        self._execute_write(queries)
         return applied
 
-    def unfollow(self, username: str, target_username: str, sync: bool = True) -> Any:
+    def unfollow(self, username: str, target_username: str) -> Any:
         """Unfollow a user; False when not following them."""
         follower_id = self._require_user(username)
         followee_id = self._require_user(target_username)
@@ -454,9 +454,9 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             self._recount_follows(conn, follower_id, followee_id)
             return True
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
-    def block(self, username: str, target_username: str, sync: bool = True) -> Any:
+    def block(self, username: str, target_username: str) -> Any:
         """Block a user (dropping follows both ways); False for self or an existing block."""
         blocker_id = self._require_user(username)
         blocked_id = self._require_user(target_username)
@@ -477,7 +477,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
             self._recount_follows(conn, blocker_id, blocked_id)
             return True
 
-        return self._run_write(work, sync=sync)
+        return self._run_write(work)
 
     # --- Timelines and Feeds ---
 
@@ -528,7 +528,7 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
     def get_feed(
         self, feed_type: str, username: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        """Generic feed router. Returns dict with 'posts' and 'next_cursor'"""
+        """Generic feed router. Returns dict with 'posts' and 'next_cursor'."""
         if "limit" in kwargs:
             kwargs["limit"] = self._limit(kwargs["limit"])
         if feed_type == "chronological_home":

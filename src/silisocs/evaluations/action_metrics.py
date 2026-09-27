@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from typing import Any
 
-from silisocs.evaluations.normalize import metric_slug, safe_int
+from silisocs.evaluations.normalize import metric_slugs, safe_int
 
 
 def build_action_metrics(
@@ -91,8 +91,8 @@ def build_action_metrics(
             len(action_rows) / len(per_episode_counts) if per_episode_counts else 0.0
         ),
     }
-    for label in sorted({*action_labels, *label_counts}):
-        aggregated[f"actions_{metric_slug(label)}"] = float(label_counts.get(label, 0))
+    for label, slug in metric_slugs(sorted({*action_labels, *label_counts})).items():
+        aggregated[f"actions_{slug}"] = float(label_counts.get(label, 0))
 
     return {
         "summary_type": "action_metrics",

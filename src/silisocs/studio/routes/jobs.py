@@ -96,10 +96,15 @@ def api_stop_job(request: Request, job_id: str):
 async def api_job_stream(request: Request, job_id: str, log_offset: int = 0):
     """Server-sent job events; ``log_offset`` resumes the log where a page's render ended.
 
+    Every event's ``id`` is the log byte offset read so far, so a reconnecting
+    EventSource (``Last-Event-ID``) resumes the log instead of replaying it.
     Async on purpose: an idle job sleeps on the event loop instead of pinning a
     threadpool thread, and each poll's file reads run off the loop.
     """
     jobs = studio_state(request).jobs
+    last_event_id = request.headers.get("last-event-id", "")
+    if last_event_id.isdigit():
+        log_offset = int(last_event_id)
     try:
         tail = await asyncio.to_thread(JobEventTail, jobs.store, job_id, log_offset=log_offset)
     except KeyError as exc:
@@ -110,7 +115,10 @@ async def api_job_stream(request: Request, job_id: str, log_offset: int = 0):
         while not await request.is_disconnected():
             events = await asyncio.to_thread(tail.poll)
             for item in events:
-                yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+                yield (
+                    f"id: {item['id']}\nevent: {item['event']}\n"
+                    f"data: {json.dumps(item['data'])}\n\n"
+                )
             if tail.done:
                 return
             quiet = 0.0 if events else quiet + _STREAM_POLL_SECONDS

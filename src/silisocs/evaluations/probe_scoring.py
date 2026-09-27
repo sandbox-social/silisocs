@@ -20,8 +20,9 @@ from typing import Any
 
 import yaml
 
-from silisocs.evaluations.normalize import metric_slug, normalize_binary, parse_number, safe_int
+from silisocs.evaluations.normalize import metric_slugs, safe_int
 from silisocs.evaluations.probes.types import probe_analysis_kind
+from silisocs.runtime.text import normalize_binary, parse_number
 
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z'-]{2,}")
 _CHOICE_WORD_THRESHOLD = 4
@@ -397,13 +398,16 @@ def aggregated_probe_metrics(
         "probe_responses_present": float(present),
         "probe_responses_imputed": float(imputed),
         "probe_responses_missing": float(missing),
-        "probe_response_rate": (present / (present + missing)) if present + missing else 0.0,
     }
+    # A run with no observed probe rows has no response rate: missing, not 0.
+    if present + missing:
+        aggregated["probe_response_rate"] = present / (present + missing)
 
+    slug = metric_slugs(acc.per_label_counts)
     for label, values in acc.numeric_values.items():
         if values:
-            aggregated[f"probe_{metric_slug(label)}_mean"] = statistics.fmean(values)
-            aggregated[f"probe_{metric_slug(label)}_n"] = float(len(values))
+            aggregated[f"probe_{slug[label]}_mean"] = statistics.fmean(values)
+            aggregated[f"probe_{slug[label]}_n"] = float(len(values))
 
     binary_vocabulary = {label: ["Yes", "No"] for label in acc.binary_values}
     for source, vocabulary in (
@@ -414,13 +418,14 @@ def aggregated_probe_metrics(
             answered = sum(counter.values())
             if not answered:
                 continue
-            for value in dict.fromkeys([*vocabulary.get(label, []), *counter]):
+            answers = metric_slugs([*vocabulary.get(label, []), *counter])
+            for value, answer_slug in answers.items():
                 share = counter.get(value, 0) / answered
-                aggregated[f"probe_{metric_slug(label)}_share_{metric_slug(value)}"] = share
+                aggregated[f"probe_{slug[label]}_share_{answer_slug}"] = share
 
     for label, counts in acc.free_text_word_counts.items():
         if counts:
-            aggregated[f"probe_{metric_slug(label)}_word_count_mean"] = statistics.fmean(counts)
+            aggregated[f"probe_{slug[label]}_word_count_mean"] = statistics.fmean(counts)
 
     return aggregated
 

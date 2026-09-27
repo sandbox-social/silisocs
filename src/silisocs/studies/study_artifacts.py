@@ -9,7 +9,8 @@ import os
 import shlex
 import shutil
 import statistics
-from collections.abc import Iterator
+import warnings
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from typing import Any
 import yaml
 
 from silisocs.evaluations.study_matrix import matrix_cell, study_workspace
-from silisocs.studies.study_types import resolve_study_id
+from silisocs.studies.study_types import StudyConfigError, resolve_study_id
 
 # Two-tailed 95% critical values of the t-distribution, t(0.975, df).
 _T_CRITICAL_95: dict[int, float] = {
@@ -157,32 +158,56 @@ def study_artifacts_lock(generated_dir: Path) -> Iterator[None]:
     """
     generated_dir.mkdir(parents=True, exist_ok=True)
     with (generated_dir / ".lock").open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise StudyConfigError(
+                f"Cannot lock {generated_dir} ({exc.strerror}): its filesystem does not "
+                "support flock (e.g. Lustre mounted without `flock`/`localflock`). "
+                "Put the study workspace (--repo-root) on a filesystem that supports "
+                "flock, or ask your admins to enable it."
+            ) from exc
         yield
 
 
-def load_lock_records(generated_dir: Path) -> list[dict[str, Any]]:
+def load_lock_records(
+    generated_dir: Path, run_ids: Iterable[str] | None = None
+) -> list[dict[str, Any]]:
     """Every run's latest record, from the append-only ``repro_lock.jsonl``.
 
     Each ``run`` invocation appends the records it produced, so the log holds the
     whole study even when invocations were filtered or ran in parallel; the last
-    line per ``run_id`` wins. Falls back to ``repro_lock.json`` for studies whose
-    log predates this (or was removed).
+    line per ``run_id`` wins. ``run_ids`` (the current plan's) drops records of
+    runs no longer in ``study.yaml``. A torn trailing line (a writer killed
+    mid-append) is skipped with a warning; corruption anywhere else raises. Falls
+    back to ``repro_lock.json`` for studies whose log predates this.
     """
     lock_jsonl = generated_dir / "repro_lock.jsonl"
-    if not lock_jsonl.is_file():
+    if lock_jsonl.is_file():
+        lines = [
+            line for line in lock_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        records = []
+        for index, line in enumerate(lines):
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                if index < len(lines) - 1:
+                    raise
+                warnings.warn(f"Skipping a torn last line in {lock_jsonl}", stacklevel=2)
+    else:
         lock_json = generated_dir / "repro_lock.json"
         if not lock_json.is_file():
             return []
         records = json.loads(lock_json.read_text(encoding="utf-8")).get("records", [])
         if not isinstance(records, list):
             raise ValueError(f"Invalid repro_lock.json records payload: {lock_json}")
-        return records
-    latest: dict[str, dict[str, Any]] = {}
-    for line in lock_jsonl.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            record = json.loads(line)
-            latest[str(record.get("run_id"))] = record
+    wanted = None if run_ids is None else set(run_ids)
+    latest = {
+        str(record.get("run_id")): record
+        for record in records
+        if wanted is None or record.get("run_id") in wanted
+    }
     return [latest[run_id] for run_id in sorted(latest)]
 
 

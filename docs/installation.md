@@ -24,7 +24,7 @@ Install optional integrations only when needed:
 |---|---|---|
 | `concordia` | `gdm-concordia`, numpy, pandas | Legacy Concordia agent compatibility |
 | `studio` | FastAPI, Jinja, uvicorn | Unified workspace, analysis, and platform viewers |
-| `analysis` | matplotlib, pandas, plotly, scipy, seaborn, powerlaw | Notebooks and extended analysis utilities |
+| `analysis` | matplotlib, pandas, jinja2 | Evaluation plots, `silisocs-report`, and pandas exports |
 | `recsys` | scikit-learn, scipy, sentence-transformers | Recommendation system backends |
 | `hf` | `datasets` | Hugging Face persona datasets |
 | `mastodon` | `mastodon.py`, pyvis | Real Mastodon server integration |

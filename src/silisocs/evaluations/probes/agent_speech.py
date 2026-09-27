@@ -271,11 +271,11 @@ def deploy_probes(
         for probe_config in probes_config:
             if not isinstance(probe_config, dict):
                 continue
-            ProbeClass = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
+            probe_class = _resolve_probe_class(probe_config["probe_type"], probe_lib_module)
             probe_data = probe_config.get("probe_data", {})
             if not isinstance(probe_data, dict):
                 probe_data = {}
-            probe_obj = ProbeClass(probe_data)
+            probe_obj = probe_class(probe_data)
             probe_name = probe_config.get("probe_name") or probe_data.get("name")
             if probe_name:
                 probe_obj.probe_name = str(probe_name)
