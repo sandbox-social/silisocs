@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import builtins
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Any
 
 from silisocs.analysis.inputs import event_frame, probe_frame
+from silisocs.evaluations.run_artifact import RunArtifact
 from silisocs.evaluations.vocabulary import EventSemantics, register_event_semantics
 
 
-def _artifact() -> SimpleNamespace:
+def _run(
+    *,
+    actions: list[dict[str, Any]],
+    probes: list[dict[str, Any]],
+    game_masters: list[dict[str, Any]],
+) -> RunArtifact:
+    """An in-memory run: manifest GM layout plus pre-parsed event streams."""
+    artifact = RunArtifact(Path("."), {"status": "success", "game_masters": game_masters})
+    artifact.actions = actions
+    artifact.probes = probes
+    return artifact
+
+
+def _artifact() -> RunArtifact:
     register_event_semantics(
         "custom_world",
         EventSemantics(
@@ -28,7 +42,7 @@ def _artifact() -> SimpleNamespace:
             },
         ),
     )
-    return SimpleNamespace(
+    return _run(
         actions=[
             {
                 "label": "move",
@@ -77,7 +91,7 @@ def test_event_frame_filters_and_groups() -> None:
 
 
 def test_event_frame_does_not_guess_semantics_for_untyped_rows() -> None:
-    artifact = SimpleNamespace(
+    artifact = _run(
         actions=[{"label": "move", "source_user": "Ada", "episode": 1, "data": {}}],
         probes=[],
         game_masters=[{"name": "world", "backend_type": "custom_world"}],
@@ -89,7 +103,7 @@ def test_event_frame_does_not_guess_semantics_for_untyped_rows() -> None:
 
 
 def test_probe_frame_reads_the_writer_shape() -> None:
-    artifact = SimpleNamespace(
+    artifact = _run(
         actions=[],
         game_masters=[],
         probes=[

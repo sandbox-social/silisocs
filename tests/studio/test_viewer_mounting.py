@@ -37,7 +37,19 @@ def _make_run(root, name="demo/run-1", usernames=("alice",)):
     run.mkdir(parents=True)
     _seed_twitter_db(run / "twitter_like.db", usernames)
     (run / "run_manifest.json").write_text(
-        json.dumps({"status": "success", "scenario": name.split("/")[0], "game_masters": []})
+        json.dumps(
+            {
+                "status": "success",
+                "scenario": name.split("/")[0],
+                "game_masters": [
+                    {
+                        "name": "social",
+                        "backend_type": "twitter_like",
+                        "database": "twitter_like.db",
+                    }
+                ],
+            }
+        )
     )
     return run
 

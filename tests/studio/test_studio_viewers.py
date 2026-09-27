@@ -16,21 +16,38 @@ def _manifest(run, **gm):
     )
 
 
-def test_run_viewers_flat_and_per_gm_layouts(tmp_path):
+def test_run_viewers_come_from_the_manifest_databases(tmp_path):
+    """The manifest declares each GM's database; nothing is discovered by globbing."""
     (tmp_path / "twitter_like.db").write_bytes(b"")
     gm_dir = tmp_path / "social_gm"
     gm_dir.mkdir()
     (gm_dir / "reddit_like.db").write_bytes(b"")
-    (tmp_path / "unrelated.db").write_bytes(b"")  # unknown backend -> ignored
-    (tmp_path / "notes.txt").write_text("x")
+    (tmp_path / "undeclared.db").write_bytes(b"")  # not in the manifest -> ignored
+    (tmp_path / "run_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "game_masters": [
+                    {"name": "a", "backend_type": "twitter_like", "database": "twitter_like.db"},
+                    {
+                        "name": "social_gm",
+                        "backend_type": "reddit_like",
+                        "database": "social_gm/reddit_like.db",
+                    },
+                    {"name": "b", "backend_type": "twitter_like", "database": "gone.db"},
+                ],
+            }
+        )
+    )
 
     found = run_viewers(tmp_path)
     assert [(viewer.backend_type, viewer.database.name) for viewer in found] == [
         ("twitter_like", "twitter_like.db"),
         ("reddit_like", "reddit_like.db"),
     ]
-    # Missing directory -> empty, never raises.
+    # Missing directory or manifest -> empty, never raises.
     assert run_viewers(tmp_path / "nope") == []
+    assert run_viewers(gm_dir) == []
 
 
 def test_visualizer_plan_wires_env_module_and_url(tmp_path):

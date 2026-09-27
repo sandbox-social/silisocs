@@ -107,8 +107,9 @@ class InterventionContext:
         Interventions fire BEFORE ``run_step`` stamps the episode index, so a
         handler that logs backend events (directly or via ``resolve_action``)
         must stamp first — otherwise its rows land under the previous step's
-        index (or step 0 on resume). Covers action, exposure, and harness
-        loggers, same as the engine's per-step stamping.
+        index (or step 0 on resume). Delegates to the backend's
+        ``set_episode_index`` (every logger it owns), same as the engine's
+        per-step stamping.
         """
         set_gm_episode_index(game_master, self.step)
 

@@ -60,10 +60,10 @@ class AppObservationComponent(ObservationComponent):
         """Return the environment app observation for one agent."""
         active_agent_name = self._agent_name(agent_name)
         flow_tag = self._agent_flow_tags.get(active_agent_name, "default")
-        current_episode = getattr(getattr(self._backend, "action_logger", None), "episode_idx", 0)
         observe = getattr(self._backend, "observe", None)
-        if not callable(observe):
+        if self._backend is None or not callable(observe):
             return ""
+        current_episode = self._backend.current_episode()
         with getattr(self._backend, "state_lock", None) or contextlib.nullcontext():
             return str(
                 observe(
@@ -82,7 +82,7 @@ class EpisodeObservation(ObservationComponent):
     (e.g., fixed_pre agents see only episode numbers, not timelines).
     """
 
-    # Reads only the action logger's episode index; safe without the GM lock.
+    # Reads only the backend's episode index; safe without the GM lock.
     read_only = True
 
     def __init__(
@@ -111,6 +111,4 @@ class EpisodeObservation(ObservationComponent):
         if flow_type != self._episode_observation_flow:
             return ""
 
-        current_episode = getattr(getattr(self._backend, "action_logger", None), "episode_idx", 0)
-        result = f"EPISODE: {current_episode}"
-        return result
+        return f"EPISODE: {self._backend.current_episode()}"

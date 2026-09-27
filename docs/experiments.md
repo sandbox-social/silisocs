@@ -514,6 +514,36 @@ A command token starting with `./` is resolved relative to the study directory
 (and must exist, or the study fails to load) — that is how `builtin.study_eval`
 finds `./eval.py`.
 
+### Registering your own preset
+
+The built-in presets are entries in one registry
+(`silisocs.studies.evaluation_presets.EVAL_PRESETS`), registered through the same
+seam a plugin uses. To make an evaluator reusable across studies as
+`preset: <name>`, register it at import time of a module your installed package
+exposes as a `silisocs.plugins` entry point (imported by `silisocs-study` before
+it plans a study, and by Studio at warm-up):
+
+```python
+from silisocs.studies.evaluation_presets import PYTHON_TOKEN, register_eval_preset
+
+register_eval_preset(
+    "mylab.spread_metrics",
+    {
+        "command": [PYTHON_TOKEN, "-m", "mylab.evaluators.spread"],
+        "input_mode": "run_dir",
+        "run_dir_arg": "--run-dir",
+        "output_arg": "--output",
+        "output_subpath": "spread_metrics.json",
+    },
+)
+```
+
+A module whose `__main__` calls `silisocs.evaluations.cli.run_evaluator(evaluate)`
+fits the `run_dir` contract as-is (see
+[Study Schema](study_schema.md#writing-evalpy-for-a-new-study)). A study's own
+keys on the entry override the preset's; re-registering a name with a different
+spec raises. Studio's evaluator picker lists every registered preset.
+
 Extension hook for custom plotting/post-processing — add `--postprocessor
 module:function` args via evaluator `static_args`, where the function signature
 is `(records_by_type, out_dir, context) -> dict | list | None`:

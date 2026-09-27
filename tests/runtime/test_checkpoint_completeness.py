@@ -40,6 +40,7 @@ from silisocs.runtime.checkpointing.replay_mappers import (
 )
 from silisocs.runtime.checkpointing.restore import (
     CheckpointRestoreStrategy,
+    RestoreContext,
     SocialActionEventReplayRestore,
     build_checkpoint_restore,
     build_per_gm_checkpoint_restores,
@@ -243,9 +244,11 @@ def test_replay_strategy_rejects_non_replayable_backend(tmp_path):
     )
     with pytest.raises(ValueError, match="has no registered replay mapper"):
         SocialActionEventReplayRestore().restore(
-            game_masters=[gm],
-            action_events_files=[tmp_path / "missing.jsonl"],
-            checkpoint_step=1,
+            RestoreContext(
+                game_masters=[gm],
+                action_events_files=[tmp_path / "missing.jsonl"],
+                checkpoint_step=1,
+            )
         )
 
 
@@ -294,9 +297,11 @@ def test_register_replay_mapper_extends_the_strategy(tmp_path):
     log = tmp_path / "action_events.jsonl"
     log.write_text("", encoding="utf-8")
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm],
-        action_events_files=[log],
-        checkpoint_step=1,
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[log],
+            checkpoint_step=1,
+        )
     )
 
 
@@ -347,18 +352,18 @@ def test_mastodon_replay_mapping_and_id_remap():
     assert app._replay_event_to_action("like_toot", {"toot_id": "OLD1"}) is None
 
 
-def test_mastodon_get_state_embeds_committed_history():
-    """get_state embeds the committed-events mirror and the user mapping (no log re-read)."""
+def test_mastodon_checkpoint_embeds_committed_history():
+    """The checkpoint embeds the committed-events mirror and the user mapping (no log re-read)."""
     app = SocialNetworkApp(action_logger=None)
     app.set_user_mapping({"Alice": "user0001", "Bob": "user0002"})
     app.post_toot("Alice", "hi")
-    state = app.get_state()
+    state = app.checkpoint_state()
     assert [e["label"] for e in state["committed_events"]] == ["post"]
     assert state["user_mapping"] == {"Alice": "user0001", "Bob": "user0002"}
 
 
-def test_mastodon_set_state_replays_as_original_user(monkeypatch):
-    """set_state maps each event and re-invokes it as its original user."""
+def test_mastodon_restore_replays_as_original_user(monkeypatch):
+    """Restore maps each event and re-invokes it as its original user."""
     app = SocialNetworkApp(action_logger=None)
     calls: list[tuple[str, dict]] = []
 
@@ -367,7 +372,7 @@ def test_mastodon_set_state_replays_as_original_user(monkeypatch):
         return True, ""
 
     monkeypatch.setattr(app, "invoke_action_detailed", record)
-    app.set_state(
+    app.restore_checkpoint_state(
         {
             "committed_events": [
                 {"label": "post", "source_user": "Alice", "data": {"post_text": "hi"}},
@@ -381,8 +386,8 @@ def test_mastodon_set_state_replays_as_original_user(monkeypatch):
     ]
     # Empty / absent history is a no-op (nothing to rebuild).
     calls.clear()
-    app.set_state({})
-    app.set_state({"committed_events": []})
+    app.restore_checkpoint_state({})
+    app.restore_checkpoint_state({"committed_events": []})
     assert calls == []
 
 
@@ -572,11 +577,13 @@ def test_replay_routes_a_branch_flow_chain_to_a_choice_gm(tmp_path):
     # A rich chain with a branch; restore consumes its collapsed (spread) form.
     rich_chains = {"social": [BranchSpec(choices=("tw_gm", "rd_gm"))]}
     SocialActionEventReplayRestore().restore(
-        game_masters=[tw, rd],
-        action_events_files=[log],
-        checkpoint_step=5,
-        authoritative_gm_names=frozenset(),
-        flow_chains=collapse_flow_chains(rich_chains),
+        RestoreContext(
+            game_masters=[tw, rd],
+            action_events_files=[log],
+            checkpoint_step=5,
+            authoritative_gm_names=frozenset(),
+            flow_chains=collapse_flow_chains(rich_chains),
+        )
     )
     # The event replays through the first branch choice that owns the action.
     assert [name for name, _ in tw.resolved] == ["alice"]
@@ -600,10 +607,12 @@ def test_replay_skips_authoritative_gms(tmp_path):
         ],
     )
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm],
-        action_events_files=[log],
-        checkpoint_step=5,
-        authoritative_gm_names=frozenset({"gm_a"}),
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[log],
+            checkpoint_step=5,
+            authoritative_gm_names=frozenset({"gm_a"}),
+        )
     )
     assert gm.resolved == []
 
@@ -633,7 +642,11 @@ def test_replay_runs_for_non_authoritative_gm(tmp_path):
         ],
     )
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm], action_events_files=[log], checkpoint_step=5
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[log],
+            checkpoint_step=5,
+        )
     )
     assert len(gm.resolved) == 1
     agent_name, action = gm.resolved[0]
@@ -716,7 +729,11 @@ def test_replay_reads_multiple_action_event_files(tmp_path):
     )
     # Both per-GM files feed one call; with a single GM all events route to it.
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm], action_events_files=[f1, f2], checkpoint_step=5
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[f1, f2],
+            checkpoint_step=5,
+        )
     )
     assert [c[0] for c in gm.resolved] == ["alice", "bob"]
 
@@ -753,7 +770,11 @@ def test_replay_routes_each_event_to_owning_gm_by_gm_name(tmp_path):
         ],
     )
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm_a, gm_b], action_events_files=[log], checkpoint_step=5
+        RestoreContext(
+            game_masters=[gm_a, gm_b],
+            action_events_files=[log],
+            checkpoint_step=5,
+        )
     )
     assert [a.tool_calls[0].arguments["status"] for _, a in gm_a.resolved] == ["to-a"]
     assert [a.tool_calls[0].arguments["status"] for _, a in gm_b.resolved] == ["to-b"]
@@ -786,10 +807,12 @@ def test_replay_skips_event_owned_by_authoritative_gm(tmp_path):
         ],
     )
     SocialActionEventReplayRestore().restore(
-        game_masters=[snap_gm, live_gm],
-        action_events_files=[log],
-        checkpoint_step=5,
-        authoritative_gm_names=frozenset({"snap_gm"}),
+        RestoreContext(
+            game_masters=[snap_gm, live_gm],
+            action_events_files=[log],
+            checkpoint_step=5,
+            authoritative_gm_names=frozenset({"snap_gm"}),
+        )
     )
     assert snap_gm.resolved == []  # owned by authoritative GM -> skipped
     assert [a.tool_calls[0].arguments["status"] for _, a in live_gm.resolved] == ["y"]
@@ -801,17 +824,9 @@ class _RecordingStrategy(CheckpointRestoreStrategy):
     def __init__(self) -> None:
         self.calls: list[tuple[frozenset[str], frozenset[str]]] = []
 
-    def restore(
-        self,
-        *,
-        game_masters,
-        action_events_files,
-        checkpoint_step,
-        authoritative_gm_names=frozenset(),
-        flow_chains=None,
-    ):
-        gm_names = frozenset(str(getattr(g, "name", "")) for g in game_masters)
-        self.calls.append((gm_names, authoritative_gm_names))
+    def restore(self, context: RestoreContext) -> None:
+        gm_names = frozenset(str(getattr(g, "name", "")) for g in context.game_masters)
+        self.calls.append((gm_names, context.authoritative_gm_names))
 
 
 def test_run_checkpoint_restores_applies_per_gm_override(tmp_path):
@@ -821,12 +836,14 @@ def test_run_checkpoint_restores_applies_per_gm_override(tmp_path):
     gm_a = SimpleNamespace(name="default_gm")
     gm_b = SimpleNamespace(name="custom_gm")
     run_checkpoint_restores(
-        game_masters=[gm_a, gm_b],
+        RestoreContext(
+            game_masters=[gm_a, gm_b],
+            action_events_files=[tmp_path / "x.jsonl"],
+            checkpoint_step=5,
+            authoritative_gm_names=frozenset(),
+        ),
         default_strategy=default,
         per_gm_strategies={"custom_gm": custom},
-        action_events_files=[tmp_path / "x.jsonl"],
-        checkpoint_step=5,
-        authoritative_gm_names=frozenset(),
     )
     # Default got all GMs but was told to skip the overridden one.
     assert default.calls == [(frozenset({"default_gm", "custom_gm"}), frozenset({"custom_gm"}))]
@@ -840,12 +857,14 @@ def test_run_checkpoint_restores_skips_authoritative_override(tmp_path):
     custom = _RecordingStrategy()
     gm = SimpleNamespace(name="snap_gm")
     run_checkpoint_restores(
-        game_masters=[gm],
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[tmp_path / "x.jsonl"],
+            checkpoint_step=5,
+            authoritative_gm_names=frozenset({"snap_gm"}),
+        ),
         default_strategy=default,
         per_gm_strategies={"snap_gm": custom},
-        action_events_files=[tmp_path / "x.jsonl"],
-        checkpoint_step=5,
-        authoritative_gm_names=frozenset({"snap_gm"}),
     )
     assert custom.calls == []  # authoritative snapshot already restored it
 

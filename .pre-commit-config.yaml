@@ -18,7 +18,7 @@ repos:
         # Vendored third-party minified bundles legitimately contain a U+FFFD;
         # they are not our source to lint (and with fail_fast this hook would
         # otherwise short-circuit the whole gate before ruff/mypy run).
-        exclude: ^src/silisocs/studio/static/.*\.min\.js$
+        exclude: ^src/silisocs/analysis/assets/.*\.min\.js$
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0
     hooks:

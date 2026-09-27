@@ -11,7 +11,7 @@ from pathlib import Path
 import psutil
 
 from silisocs.studio.jobs import TERMINAL_STATUSES, Job, JobEventTail, JobManager, JobStore
-from silisocs.studio.jobs.tail import _checkpoint_finished_step
+from silisocs.studio.jobs.tail import checkpoint_finished_step
 
 TIMEOUT = 20.0  # generous: a loaded CI box spawns Python slowly
 
@@ -381,11 +381,11 @@ def test_checkpoint_completes_step_for_a_holding_interactive_run(tmp_path):
     """
     run = tmp_path / "run"
     (run / "checkpoints").mkdir(parents=True)
-    assert _checkpoint_finished_step(run) == -1
+    assert checkpoint_finished_step(run) == -1
     (run / "checkpoints" / "step_1_checkpoint.json").write_text("{}", encoding="utf-8")
-    assert _checkpoint_finished_step(run) == 0  # step_1 saved => episode 0 done
+    assert checkpoint_finished_step(run) == 0  # step_1 saved => episode 0 done
     (run / "checkpoints" / "step_3_checkpoint.json").write_text("{}", encoding="utf-8")
-    assert _checkpoint_finished_step(run) == 2
+    assert checkpoint_finished_step(run) == 2
 
     manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
     (run / "action_events.jsonl").write_text(

@@ -17,7 +17,7 @@ from silisocs.initialization.game_masters import (
 )
 from silisocs.initialization.simulation import SeedPostsSimulationInitializer
 from silisocs.initialization.simulation.seed_posts import SeedPostProvider
-from silisocs.runtime.checkpointing import SocialActionEventReplayRestore
+from silisocs.runtime.checkpointing import RestoreContext, SocialActionEventReplayRestore
 from silisocs.runtime.types import ActionOutput, ToolCall
 
 
@@ -174,10 +174,12 @@ def test_checkpoint_restore_routes_replay_to_matching_gm_backend(tmp_path: Path)
     )
 
     SocialActionEventReplayRestore().restore(
-        game_masters=[router_gm, audit_gm, social_gm],
-        action_events_files=[events_file],
-        checkpoint_step=1,
-        flow_chains={"social": ["audit_gm", "social_gm"]},
+        RestoreContext(
+            game_masters=[router_gm, audit_gm, social_gm],
+            action_events_files=[events_file],
+            checkpoint_step=1,
+            flow_chains={"social": ["audit_gm", "social_gm"]},
+        )
     )
 
     assert router_gm.replayed == []
@@ -201,29 +203,33 @@ def _write_replay_event(tmp_path: Path) -> Path:
 def test_checkpoint_restore_requires_flow_metadata_for_multi_gm_replay(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="agent_flow_tags"):
         SocialActionEventReplayRestore().restore(
-            game_masters=[
-                _ReplayGameMaster(name="first", actions=[]),
-                _ReplayGameMaster(name="second", actions=[]),
-            ],
-            action_events_files=[_write_replay_event(tmp_path)],
-            checkpoint_step=1,
+            RestoreContext(
+                game_masters=[
+                    _ReplayGameMaster(name="first", actions=[]),
+                    _ReplayGameMaster(name="second", actions=[]),
+                ],
+                action_events_files=[_write_replay_event(tmp_path)],
+                checkpoint_step=1,
+            )
         )
 
 
 def test_checkpoint_restore_rejects_unknown_gm_in_flow_chain(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown GM"):
         SocialActionEventReplayRestore().restore(
-            game_masters=[
-                _ReplayGameMaster(
-                    name="router",
-                    actions=[],
-                    agent_flow_tags={"Alice": "social"},
-                ),
-                _ReplayGameMaster(name="other", actions=[]),
-            ],
-            action_events_files=[_write_replay_event(tmp_path)],
-            checkpoint_step=1,
-            flow_chains={"social": ["missing"]},
+            RestoreContext(
+                game_masters=[
+                    _ReplayGameMaster(
+                        name="router",
+                        actions=[],
+                        agent_flow_tags={"Alice": "social"},
+                    ),
+                    _ReplayGameMaster(name="other", actions=[]),
+                ],
+                action_events_files=[_write_replay_event(tmp_path)],
+                checkpoint_step=1,
+                flow_chains={"social": ["missing"]},
+            )
         )
 
 
@@ -236,10 +242,12 @@ def test_checkpoint_restore_skips_unmatched_action_in_chain(tmp_path: Path) -> N
     )
     audit = _ReplayGameMaster(name="audit", actions=[])
     SocialActionEventReplayRestore().restore(
-        game_masters=[router, audit],
-        action_events_files=[_write_replay_event(tmp_path)],
-        checkpoint_step=1,
-        flow_chains={"social": ["router", "audit"]},
+        RestoreContext(
+            game_masters=[router, audit],
+            action_events_files=[_write_replay_event(tmp_path)],
+            checkpoint_step=1,
+            flow_chains={"social": ["router", "audit"]},
+        )
     )
     assert router.replayed == []
     assert audit.replayed == []
@@ -255,10 +263,12 @@ def test_checkpoint_restore_uses_first_matching_gm_in_chain(tmp_path: Path) -> N
     )
     audit = _ReplayGameMaster(name="audit", actions=[post_action])
     SocialActionEventReplayRestore().restore(
-        game_masters=[router, audit],
-        action_events_files=[_write_replay_event(tmp_path)],
-        checkpoint_step=1,
-        flow_chains={"social": ["router", "audit"]},
+        RestoreContext(
+            game_masters=[router, audit],
+            action_events_files=[_write_replay_event(tmp_path)],
+            checkpoint_step=1,
+            flow_chains={"social": ["router", "audit"]},
+        )
     )
     assert router.replayed == [("Alice", "create_tweet")]
     assert audit.replayed == []

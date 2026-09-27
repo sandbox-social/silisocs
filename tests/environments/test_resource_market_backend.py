@@ -154,7 +154,7 @@ def test_resource_market_checkpoint_state_restores_world() -> None:
     app.list_resource(agent_name="Alice", resource="food", quantity=1, price=7)
 
     restored = ResourceMarketApp(initial_cash=0, initial_inventory={})
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
 
     assert "Listing 1" in restored.observe("Bob")
     assert "Cash: 20" in restored.observe("Alice")
@@ -175,6 +175,6 @@ def test_resource_market_checkpoint_round_trips_committed_events_mirror() -> Non
     assert expected > 0
 
     restored = ResourceMarketApp(initial_cash=0, initial_inventory={})
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

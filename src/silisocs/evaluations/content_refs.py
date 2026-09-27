@@ -33,26 +33,6 @@ REPLY = "reply"
 SHARED = "content"
 
 
-def _read(data: Mapping[str, Any], path: str) -> Any:
-    value: Any = data
-    for part in path.split("."):
-        if not isinstance(value, Mapping) or part not in value:
-            return None
-        value = value[part]
-    return None if value == "" else value
-
-
-def _field_source(
-    semantics: EventSemantics, data: Mapping[str, Any], name: str
-) -> tuple[str, Any] | None:
-    """``(path, value)`` of the first populated path for a semantic field."""
-    for path in semantics.fields.get(name, ()):
-        value = _read(data, path)
-        if value is not None:
-            return path, value
-    return None
-
-
 def _namespace(semantics: EventSemantics, kind: str) -> str:
     shared = set(semantics.fields.get("content.id", ())) & set(
         semantics.fields.get("content.response_id", ())
@@ -80,7 +60,7 @@ def created_ref(
         kind, field_name = REPLY, "content.response_id"
     else:
         return None
-    source = _field_source(semantics, data, field_name)
+    source = semantics.source(data, field_name)
     return None if source is None else _ref(semantics, backend_type, kind, source[1])
 
 
@@ -94,7 +74,7 @@ def engaged_refs(
     """
     tags = semantics.tags_of(label)
     if "content.reply" in tags:
-        source = _field_source(semantics, data, "content.parent_id")
+        source = semantics.source(data, "content.parent_id")
         if source is None:
             return ()
         path, ident = source

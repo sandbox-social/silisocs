@@ -34,6 +34,9 @@ def test_package_data_includes_studio_assets() -> None:
     assert "studio/templates/*.html" in package_data
     assert "studio/static/*.css" in package_data
     assert "studio/static/*.js" in package_data
+    # The shared PanelOutput renderer + chart runtimes Studio and the report use.
+    assert "analysis/assets/*.html" in package_data
+    assert "analysis/assets/*.js" in package_data
 
 
 def test_public_package_excludes_live_mastodon_probe_module() -> None:

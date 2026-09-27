@@ -14,12 +14,16 @@ from silisocs.analysis.views import View, build_view, load_view
 from silisocs.design.css import css_variables
 from silisocs.evaluations.run_artifact import load_run, load_study
 
-_STUDIO_TEMPLATES = Path(__file__).parents[1] / "studio" / "templates"
+#: The analysis rendering assets every PanelOutput surface shares: the
+#: ``_output.html`` macro (server-side), ``panels.js`` (client-side hydration),
+#: and the vendored chart runtimes. The export reads them here and Studio serves
+#: them from here, so the two surfaces render one implementation.
+ASSETS_DIR = Path(__file__).parent / "assets"
 
 
 @lru_cache(maxsize=1)
 def _output_macros() -> Any:
-    """Return the Studio ``_output.html`` macro module — the one PanelOutput renderer.
+    """Return the shared ``_output.html`` macro module — the one PanelOutput renderer.
 
     Rendering the export through the same Jinja macro Studio uses keeps the two
     surfaces in lockstep by construction: a new output type or a layout fix (e.g.
@@ -32,7 +36,7 @@ def _output_macros() -> Any:
     import jinja2
 
     env = jinja2.Environment(
-        loader=jinja2.FileSystemLoader(str(_STUDIO_TEMPLATES)),
+        loader=jinja2.FileSystemLoader(str(ASSETS_DIR)),
         autoescape=True,
     )
     return env.get_template("_output.html").module
@@ -43,23 +47,20 @@ def _render_output(output: dict[str, Any]) -> str:
     return str(_output_macros().render_output(output))
 
 
-_STUDIO_STATIC = Path(__file__).parents[1] / "studio" / "static"
-
-
 def _inline_script(name: str) -> str:
-    r"""Inline one of Studio's vendored/static scripts into the export.
+    r"""Inline one of the shared analysis scripts into the export.
 
     A literal ``</script`` anywhere in the source (a comment, a template string)
     would end the tag and silently truncate the report, so it is escaped — the
     JS parser treats ``<\/script`` identically inside strings and comments.
     """
-    source = (_STUDIO_STATIC / name).read_text(encoding="utf-8")
+    source = (ASSETS_DIR / name).read_text(encoding="utf-8")
     escaped = source.replace("</script", "<\\/script")
     return f"<script>{escaped}</script>"
 
 
 def _hydration_script() -> str:
-    """Bring up the report's figures/networks through Studio's own panel module.
+    """Bring up the report's figures/networks through the shared panel module.
 
     ``panels.js`` is the single client-side panel implementation (see its
     header); the export reuses its ``initFigures``/``initNetwork`` rather than
@@ -131,7 +132,7 @@ _REPORT_CSS = (
 def missing_analysis_extra() -> str | None:
     """Return the install hint when the `analysis` extra is not importable.
 
-    ``silisocs-report`` renders through Studio's Jinja macro, so a lean install
+    ``silisocs-report`` renders through the shared Jinja macro, so a lean install
     reaches ``main`` and dies on a raw ``ModuleNotFoundError`` traceback. Mirrors
     how ``silisocs-studio`` reports its own missing extra: one actionable line.
     """

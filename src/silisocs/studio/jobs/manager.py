@@ -18,10 +18,12 @@ from typing import Any
 import psutil
 import yaml
 
-from silisocs.evaluations.run_artifact import load_run
+from silisocs.evaluations.run_artifact import RunStatus, load_run
+from silisocs.runtime.io.atomic import write_json_atomic
 from silisocs.runtime.io.redaction import redact_secrets
 from silisocs.studio.jobs.store import Job, JobStore
-from silisocs.studio.jobs.tail import _checkpoint_finished_step
+from silisocs.studio.jobs.tail import checkpoint_finished_step
+from silisocs.studio.launch import START_PAUSED_OVERRIDE
 
 _log = logging.getLogger("silisocs.studio")
 
@@ -40,13 +42,13 @@ def _held(job: Job) -> bool:
     try:
         target = json.loads(Path(str(job.control_path)).read_text(encoding="utf-8")).get("target")
     except FileNotFoundError:
-        paused = "sim.engine.control.start_paused=true" in job.command.get("argv", [])
+        paused = START_PAUSED_OVERRIDE in job.command.get("argv", [])
         target = 0 if paused else None
     except (OSError, ValueError, AttributeError):
         return False
     if not isinstance(target, int) or isinstance(target, bool) or not job.output_dir:
         return False
-    return _checkpoint_finished_step(Path(job.output_dir)) + 1 >= target
+    return checkpoint_finished_step(Path(job.output_dir)) + 1 >= target
 
 
 def _slots(job: Job) -> int:
@@ -369,9 +371,7 @@ class JobManager:
             raise ValueError("control requires 'target' or 'stopped'")
         path = Path(job.control_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        staged.write_text(json.dumps(state), encoding="utf-8")
-        staged.replace(path)
+        write_json_atomic(path, state, indent=None)
         return {"job": job_id, **state}
 
     def reconcile(self) -> None:
@@ -405,25 +405,24 @@ class JobManager:
             return
         try:
             artifact = load_run(output_dir)
-            if artifact.status != "running":
+            if artifact.status != RunStatus.RUNNING:
                 return
-            manifest = {**artifact.manifest, "status": "failed", "error": reason}
-            path = Path(output_dir) / "run_manifest.json"
-            staged = path.with_name(f".{path.name}.tmp")
-            staged.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-            staged.replace(path)
+            manifest = {**artifact.manifest, "status": str(RunStatus.FAILED), "error": reason}
+            write_json_atomic(Path(output_dir) / "run_manifest.json", manifest)
         except (OSError, ValueError) as exc:
             _log.warning("Could not mark %s failed (%s): %s", output_dir, reason, exc)
 
     @staticmethod
     def _output_complete(output_dir: str | None) -> bool:
+        """Whether the output finished: the study runner's marker, or a complete manifest."""
         if not output_dir:
             return False
         root = Path(output_dir)
         if (root / "RUN_COMPLETE.json").is_file():
             return True
+        if not (root / "run_manifest.json").is_file():
+            return False
         try:
-            status = str(load_run(root).status or "").lower()
+            return load_run(output_dir).is_complete
         except (OSError, ValueError):
             return False
-        return status in {"complete", "finished", "success", "succeeded"}

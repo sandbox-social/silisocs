@@ -65,8 +65,13 @@ class EventSemantics:
             return explicit
         return tuple(role for role, labels in self.roles.items() if label in labels)
 
-    def value(self, data: Mapping[str, Any], field_name: str) -> Any:
-        """Read the first populated dotted payload path for a semantic field."""
+    def source(self, data: Mapping[str, Any], field_name: str) -> tuple[str, Any] | None:
+        """Return ``(path, value)`` of the first populated dotted path for a field.
+
+        The path matters to readers that interpret WHERE a value came from (a
+        reply parent read from a ``content.id`` path is a root); :meth:`value` is
+        the common case that only needs the value. None when no path is populated.
+        """
         for path in self.fields.get(field_name, ()):
             value: Any = data
             for part in path.split("."):
@@ -75,8 +80,13 @@ class EventSemantics:
                     break
                 value = value[part]
             if value not in (None, ""):
-                return value
+                return path, value
         return None
+
+    def value(self, data: Mapping[str, Any], field_name: str) -> Any:
+        """Read the first populated dotted payload path for a semantic field."""
+        found = self.source(data, field_name)
+        return found[1] if found is not None else None
 
 
 _EVENT_SEMANTICS: dict[str, EventSemantics] = {}

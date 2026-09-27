@@ -107,11 +107,11 @@ def test_mirror_snapshot_round_trip(factory: Any, tmp_path: Any) -> None:
         src.create_reddit_post("Alice", "general", "Hi", "hello reddit")
         src.upvote("Bob", 1, "post")
     expected = list(src.iter_committed_events())
-    state = src.get_state()
+    state = src.checkpoint_state()
     src.shutdown()
 
     dst = factory(db_path=str(tmp_path / "b.db"), action_logger=_RecordingLogger())
-    dst.set_state(state)
+    dst.restore_checkpoint_state(state)
     assert list(dst.iter_committed_events()) == expected
     dst.shutdown()
 
@@ -128,12 +128,12 @@ def test_reddit_text_contains_any_matches_content_and_title(tmp_path: Any) -> No
     app.shutdown()
 
 
-def test_mastodon_override_mirrors_and_tolerates_missing_logger() -> None:
+def test_mastodon_log_event_mirrors_and_tolerates_missing_logger() -> None:
     from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 
     app = SocialNetworkApp(perform_operations=False, action_logger=None)
-    # Both call forms funnel through the shared base implementation and mirror.
-    app._log_action_event({"source_user": "Alice", "label": "post", "data": {"post_text": "hi"}})
+    # The public seam and the internal spelling share one implementation and mirror.
+    app.log_event("Alice", "post", {"post_text": "hi"})
     app._log_action_event("Bob", "follow", {"target_user": "Alice"})
     assert app.count_committed_events(labels=["post"]) == 1
     assert app.count_committed_events(agent="Bob") == 1
@@ -221,10 +221,10 @@ def test_mastodon_resume_round_trips_mirror_including_non_replayable_labels() ->
     # so the exact mirror round-trip is what keeps resume answers correct.
     src._log_action_event("Alice", "block_user", {"target_user": "Bob"})
     expected = list(src.iter_committed_events())
-    state = src.get_state()
+    state = src.checkpoint_state()
 
     dst = SocialNetworkApp(perform_operations=False, action_logger=_RecordingLogger())
-    dst.set_state(state)
+    dst.restore_checkpoint_state(state)
     assert list(dst.iter_committed_events()) == expected
     # episodes survive (a replay-only rebuild would collapse them), and the
     # non-replayable label is present.

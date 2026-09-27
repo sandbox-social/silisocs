@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from silisocs.evaluations.run_artifact import load_run
 from silisocs.evaluations.study_matrix import matrix_cell
 from silisocs.runtime.checkpointing import resolve_checkpoint_source
 from silisocs.runtime.io import append_jsonl_line
@@ -264,13 +265,14 @@ def _resolve_eval_command(
     if eval_spec.input_mode == "run_dir":
         cmd.extend([eval_spec.run_dir_arg, str(run_dir)])
     else:
-        checkpoint = _find_latest_checkpoint(run_dir)
+        # The run's files come from its manifest index, never a hand-kept layout.
+        run = load_run(run_dir)
         explicit_map: dict[str, Path | None] = {
-            "checkpoint": checkpoint,
-            "effective_config": run_dir / "effective_config.yaml",
-            "metrics": run_dir / "sim_metrics.json",
-            "prompts": run_dir / "prompts_and_responses.jsonl",
-            "run_stats": run_dir / "run_stats.log",
+            "checkpoint": _find_latest_checkpoint(run_dir),
+            "effective_config": run.artifact_path("effective_config"),
+            "metrics": run.artifact_path("sim_metrics"),
+            "prompts": run.artifact_path("prompts_and_responses"),
+            "run_stats": run.artifact_path("run_stats"),
         }
         for key, path in explicit_map.items():
             if path is not None and Path(path).is_file():

@@ -35,15 +35,15 @@ def test_resume_replays_history_without_rewriting_the_action_log(tmp_path) -> No
     src = _app(log_path)
     src.post_toot("Alice Smith", "hello")
     src.follow_user("Bob Jones", "Alice Smith")
-    state = src.get_state()
+    state = src.checkpoint_state()
     rows_before = len(_rows(log_path))
 
     # Resume twice into the same output file (auto_resume): no new rows appear.
     for _ in range(2):
         dst = _app(log_path)
-        dst.set_state(state)
+        dst.restore_checkpoint_state(state)
         assert list(dst.iter_committed_events()) == list(src.iter_committed_events())
-        state = dst.get_state()
+        state = dst.checkpoint_state()
     assert len(_rows(log_path)) == rows_before
 
 
@@ -63,7 +63,7 @@ def test_replay_covers_every_state_changing_label(tmp_path) -> None:
         return original(name, args)
 
     dst.invoke_action_detailed = _record  # type: ignore[method-assign,assignment]
-    dst.set_state(src.get_state())
+    dst.restore_checkpoint_state(src.checkpoint_state())
 
     names = [name for name, _ in replayed]
     assert names == ["post_status", "block_user", "mute_account", "send_direct_message"]

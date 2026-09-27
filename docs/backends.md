@@ -420,9 +420,18 @@ implements it against a live server). Everything else is declared, not written:
   `_get_username` already knows and otherwise raises `ValueError("<Backend> cannot
   create accounts ...")` — right for a live server (Mastodon inherits it).
 
-If your backend instead wraps a local platform engine, subclass
-`PlatformBackedSocialApp` — assign the engine to `self._platform` in your
-constructor (after `super().__init__()`) — to inherit platform accounts
+If your backend instead wraps a local SQLite platform engine, subclass
+`PlatformBackedSocialApp` and declare `platform_class` (your
+`SqliteSocialEngineBase` subclass) and `db_path`: the base builds
+`platform_class(db_path, use_queue=True)` into `self._platform` (creating the
+database directory), shuts it down in `shutdown()`, and checkpoints it — the
+database snapshot plus the account mapping, with `provides_checkpoint_state` and
+`supports_checkpoint_branching` already `True`. Checkpoint any extra attribute
+of your own through the `_extra_state()` / `_apply_extra_state(state)` hooks
+(reddit_like saves its default subreddit that way). A subclass that assigns
+`self._platform` itself instead (no `platform_class`) must override
+`get_state`/`set_state`; the inherited ones raise naming the fix. You also inherit
+platform accounts
 (`_get_username`, `ensure_account`, `_create_accounts`, with the display-name ->
 username mapping in `self._user_mapping`), `get_timeline_mode`, the recommender
 plumbing (`supported_recsys_types()` from the engine's `SUPPORTED_RECSYS_TYPES`,
@@ -518,7 +527,9 @@ where the mistake is, rather than showing up as missing output later).
    either way — but a constructor that *does* name `action_logger` receives it in
    time for `__post_init__`.
 6. **For checkpointing**, pick one: override both `get_state()` and `set_state()`
-   and set `provides_checkpoint_state = True`; or register a replay mapper; or
+   and set `provides_checkpoint_state = True` (your own state only — the
+   committed-events mirror is checkpointed beside it for you); or register a
+   replay mapper; or
    configure a custom `sim.checkpoint.restore` strategy. Setting the flag while
    inheriting either base no-op is rejected at build time — it would restore
    nothing silently.
@@ -633,6 +644,12 @@ A backend supports checkpoint restore in either (or both) of two ways.
    `provides_checkpoint_state = True` and make `get_state()` / `set_state()`
    round-trip the full backend state. Restore applies the saved block directly.
    Every shipped backend does this — it is the simplest and most robust path.
+   Return only your own state: checkpoints go through the base's
+   `checkpoint_state()` / `restore_checkpoint_state(state)`, which add the
+   committed-events mirror under the reserved `committed_events` key and restore
+   it around your `set_state` (before it, so a replaying `set_state` can read the
+   history via `iter_committed_events()`, and again after it, so the mirror is
+   exact).
 
     ```python
     class YourBackendApp(BackendApp):
@@ -696,16 +713,24 @@ the committed-events mirror without writing the already-logged rows again. Use
 `invoke_action_detailed(name, kwargs) -> (committed, result)` when a caller needs
 the outcome; `invoke_action_with_kwargs` is the string-only view.
 
-Use `_log_action_event(source_user, label, data)` only for a commit outside the
+Use `log_event(source_user, label, data)` only for a commit outside the
 normal invocation path, such as a scheduled update, initialization event, or
-custom direct dispatcher. Calling it inside an invoked action suppresses the
+custom direct dispatcher (inside the backend, `_log_action_event` is the same
+method). Calling it inside an invoked action suppresses the
 automatic row, so an existing manual action still records exactly once.
 
-**Committed-events mirror (runtime read path).** Every `_log_action_event` call
+**Episode stamping.** Every row carries the engine's episode: at each step
+boundary (and before an intervention fires) the runtime calls
+`backend.set_episode_index(step)`, which stamps every logger named in the
+class-level `episode_loggers` tuple (`action_logger`, `exposure_logger`,
+`harness_logger`). A backend that owns another logger extends that tuple. Read
+the episode with `current_episode()` (0 before the first step) or
+`episode_index` (`None` when unstamped) — never through a logger attribute.
+
+**Committed-events mirror (runtime read path).** Every committed row
 also appends one record — `{label, source_user, episode, data}` — to an in-memory
 mirror on `BackendApp` (every backend, social or not — `count_committed_events`,
-`iter_committed_events`, and the `_committed_events_state` /
-`_restore_committed_events` checkpoint helpers all live there), so scenario code
+`iter_committed_events`, and its checkpoint round-trip all live there), so scenario code
 (branch routers, intervention conditions, state-dependent policies) can query
 committed history at runtime
 instead of scraping `action_events.jsonl` and reaching into logger internals:
@@ -735,11 +760,9 @@ master in multi-GM runs), matching the per-GM log isolation. Iteration is in com
 order, which is scheduling-dependent under concurrent turns, so don't rely on it for
 ordering (use the filters/counts, which are order-independent).
 Memory/checkpoint cost is O(committed events). A backend that sets
-`provides_checkpoint_state = True` must round-trip the mirror through
-get_state/set_state via the base helpers (`state["committed_events"] =
-self._committed_events_state()` in get_state; `self._restore_committed_events(
-state.get("committed_events"))` in set_state); replay-restored backends rebuild it
-for free as restore re-fires the log path.
+`provides_checkpoint_state = True` round-trips the mirror for free (the
+checkpoint wrapper saves it beside `get_state()`); replay-restored backends
+rebuild it as restore re-fires the log path.
 
 ---
 
@@ -833,8 +856,9 @@ To implement a new generic environment:
     social-media-oriented GM components — you implement the timeline methods and
     declare the rest (`custom_verbs()`, `supported_recsys_types()`; see
     [Custom Backend Contract](#custom-backend-contract)). If those methods would
-    wrap a local platform engine, subclass `PlatformBackedSocialApp` (a
-    `SocialBackendApp` subclass) instead and inherit accounts, `get_timeline_mode`,
+    wrap a local SQLite platform engine, subclass `PlatformBackedSocialApp` (a
+    `SocialBackendApp` subclass) instead, declare `platform_class` and `db_path`,
+    and inherit the engine lifecycle and checkpoint, accounts, `get_timeline_mode`,
     and the recommender plumbing.
 
 3. **Configure the class path and params**:

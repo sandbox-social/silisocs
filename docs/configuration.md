@@ -41,13 +41,19 @@ only list that slot's built-ins, its base type, and its params:
 
 - **`class_path` wins** when both keys are set. It is imported at build time and
   must satisfy that slot's contract (usually a subclass of the slot's base
-  class; routers are plain callables instead).
+  class, checked before it is constructed; routers are plain callables instead).
+  An unknown `built_in` fails listing the available names and the config path; an
+  unimportable `class_path` fails naming the config path.
 - **`params` are strict constructor arguments.** An unknown key fails before the
   simulation starts rather than silently running with defaults — a typo'd param
   is a config error, not a surprise at step 40. The exception is a target class
   that accepts `**kwargs`. Values the runtime injects itself (`model`,
   `agent_names`, `sim_roles`, app handles) are filtered out when the constructor
-  does not accept them, so you never declare them in `params`.
+  does not accept them, so you never declare them in `params` (setting one there
+  is refused rather than silently shadowing the runtime's value).
+- **Retired params fail with a hint.** A class may declare
+  `retired_params: ClassVar[Mapping[str, str]]` (removed param -> migration
+  hint); configuring a retired param fails with that hint.
 - **`params: null` clears** a params block a merged config group supplied. Hydra
   merging cannot remove sibling keys, so `params: {}` leaves the group's params
   in place; `params: null` is the way to reset them.
@@ -2137,7 +2143,15 @@ sim:
 ```
 
 This is an ordinary [slot](#slots); the class must subclass
-`silisocs.runtime.checkpointing.restore.CheckpointRestoreStrategy`.
+`silisocs.runtime.checkpointing.restore.CheckpointRestoreStrategy` and implement
+`restore(self, context: RestoreContext) -> None`. The frozen `RestoreContext`
+(`silisocs.runtime.checkpointing.RestoreContext`) carries `game_masters`,
+`checkpoint_step`, `authoritative_gm_names` (GMs this call must not rebuild),
+`action_events_files`, `flow_chains`, and `run_dir` (the source run);
+`context.replay_game_masters()` returns the GMs this call reconstructs. The
+older keyword signature (`restore(self, *, game_masters, action_events_files,
+checkpoint_step, ...)`) is refused when the class is defined, with a message
+naming the replacement.
 
 ### Restore robustness
 

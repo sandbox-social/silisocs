@@ -8,13 +8,13 @@ import functools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from silisocs.agents.base_agent import Agent
 from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime import concurrency
-from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_class, slot_parts
+from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.types import ActionSpec, OutputType
 
 
@@ -208,26 +208,14 @@ def build_seed_post_provider(slot_cfg: Mapping[str, Any] | None = None) -> SeedP
             f"{_PROVIDER_PATH}.type was removed: the seed-post provider is a standard "
             f"slot, write {{built_in: {cfg['type']}, params: {{...}}}}."
         )
-    built_in, class_path, params = slot_parts(cfg)
-    if class_path:
-        target = load_class(class_path, what="seed-post provider")
-        if not issubclass(target, SeedPostProvider):
-            raise TypeError(
-                f"Seed-post provider class_path '{class_path}' must subclass "
-                "silisocs.initialization.simulation.seed_posts.SeedPostProvider."
-            )
-    else:
-        built_in = built_in or "agent"
-        if built_in not in _PROVIDER_BUILT_INS:
-            raise ConfigurationError(
-                f"Unknown {_PROVIDER_PATH}.built_in '{built_in}'. "
-                f"Available: {', '.join(sorted(_PROVIDER_BUILT_INS))}"
-            )
-        target = _PROVIDER_BUILT_INS[built_in]
-    return cast(
-        SeedPostProvider,
-        instantiate_with_supported_kwargs(target, params, config_path=f"{_PROVIDER_PATH}.params"),
+    provider: SeedPostProvider = build_slot(
+        cfg,
+        built_ins=_PROVIDER_BUILT_INS,
+        default="agent",
+        base=SeedPostProvider,
+        config_path=_PROVIDER_PATH,
     )
+    return provider
 
 
 def _seed_text_from_row(row: Mapping[str, str]) -> str:

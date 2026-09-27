@@ -1,4 +1,4 @@
-"""Run-health counters, plus the documented import home of event semantics.
+"""Run-health counters and run statuses, plus the import home of event semantics.
 
 Event semantics — the open action tags and semantic fields a backend uses to
 describe its own actions — live in the environments layer
@@ -10,6 +10,7 @@ stays one-directional (evaluations/analysis -> environments).
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from types import MappingProxyType
 
 from silisocs.environments.backends.event_semantics import (
@@ -23,6 +24,21 @@ from silisocs.environments.backends.event_semantics import (
     resolve_event_semantics,
     social_event_semantics,
 )
+
+
+class RunStatus(StrEnum):
+    """The ``status`` a run records in ``run_manifest.json`` (and ``run_events.jsonl``).
+
+    ``RUNNING`` is the provisional status written at launch; the others are the
+    terminal outcomes the session records on exit. Readers compare against these
+    members (``RunArtifact.is_complete``) instead of guessing string spellings.
+    """
+
+    RUNNING = "running"
+    SUCCESS = "success"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+
 
 # Degraded-run counters, in one place: incremented during the run through
 # ``SimMetricsCollector.increment_counter``, warned about at run end
@@ -79,6 +95,7 @@ def register_health_counter(name: str, description: str) -> None:
 __all__ = [
     "HEALTH_COUNTERS",
     "EventSemantics",
+    "RunStatus",
     "declared_event_semantics",
     "derive_event_semantics",
     "event_semantics_for",

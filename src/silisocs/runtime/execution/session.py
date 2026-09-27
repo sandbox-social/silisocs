@@ -44,6 +44,7 @@ from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.game_masters import build_game_master_initializer_strategy
 from silisocs.initialization.simulation import build_simulation_initializer
 from silisocs.runtime.checkpointing import (
+    RestoreContext,
     build_checkpoint_save_strategy,
     build_per_gm_checkpoint_restores,
     load_checkpoint_into_runtime,
@@ -85,6 +86,7 @@ from silisocs.runtime.execution.resume import (
 )
 from silisocs.runtime.execution.run_events import RunEventLog
 from silisocs.runtime.io import close_jsonl_writers, configure_logging, redact_secrets
+from silisocs.runtime.io.atomic import write_text_atomic
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.plugins import load_plugins
 from silisocs.runtime.telemetry import (
@@ -320,9 +322,8 @@ def _redact_multirun_snapshot() -> None:
     snapshot = yaml.safe_load(path.read_text(encoding="utf-8"))
     redacted = redact_secrets(snapshot)
     if redacted != snapshot:
-        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp_path.write_text(yaml.safe_dump(redacted, sort_keys=False), encoding="utf-8")
-        os.replace(tmp_path, path)  # concurrent sweep jobs may race; each write is whole
+        # Concurrent sweep jobs may race; each write is whole.
+        write_text_atomic(path, yaml.safe_dump(redacted, sort_keys=False))
 
 
 def _prepare_output_directory(
@@ -423,7 +424,7 @@ def _warn_silent_backends(game_masters: Sequence[Any], logger: logging.Logger) -
 
     Invoke-layer auto-logging covers ordinary ``@app_action`` calls. This warning
     catches runs where no action committed, or where a custom dispatch path
-    bypassed invoke without calling ``_log_action_event`` itself.
+    bypassed invoke without calling ``BackendApp.log_event`` itself.
     """
     for gm in game_masters:
         if not backend_committed_nothing(gm):
@@ -433,7 +434,7 @@ def _warn_silent_backends(game_masters: Sequence[Any], logger: logging.Logger) -
             f"(game master {getattr(gm, 'name', '?')!r}) committed no structured action events, "
             "so analysis of this run will show nothing it did. Either no agent action succeeded, "
             "its actions opted out of auto-logging, or a custom dispatch path bypassed the invoke "
-            "layer without calling _log_action_event(...) (see docs/backends.md)."
+            "layer without calling log_event(source_user, label, data) (see docs/backends.md)."
         )
 
 
@@ -912,14 +913,19 @@ def _restore_checkpoint(
     # snapshot-restored GMs were already applied by set_state above. Each
     # GM may override the global strategy via its own restore config.
     if resume.checkpoint_restore is not None and all_gm_names - resume.authoritative_gm_names:
-        run_checkpoint_restores(
+        source_run = resume.checkpoint_meta.get("source_run")
+        context = RestoreContext(
             game_masters=restore_gms,
-            default_strategy=resume.checkpoint_restore,
-            per_gm_strategies=build_per_gm_checkpoint_restores(cfg),
-            action_events_files=resume.action_event_files,
             checkpoint_step=resume.start_step,
             authoritative_gm_names=resume.authoritative_gm_names,
+            action_events_files=resume.action_event_files,
             flow_chains=collapse_flow_chains(flow_chains),
+            run_dir=Path(source_run) if source_run else None,
+        )
+        run_checkpoint_restores(
+            context,
+            default_strategy=resume.checkpoint_restore,
+            per_gm_strategies=build_per_gm_checkpoint_restores(cfg),
         )
     restore_rng_state_from_metadata(resume.checkpoint_meta)
 

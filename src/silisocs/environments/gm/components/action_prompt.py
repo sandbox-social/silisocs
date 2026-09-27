@@ -7,7 +7,15 @@ from typing import Any
 
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.environments.gm.components.base import ActionPromptComponent
-from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionFormat, ActionSpec, OutputType
+from silisocs.runtime.types import (
+    ACTION_FORMAT_KEY,
+    TOOL_MODE_KEY,
+    TOOL_SURFACE_KEY,
+    TOOLS_KEY,
+    ActionFormat,
+    ActionSpec,
+    OutputType,
+)
 
 
 def format_action_prompt(prompt: str, agent_name: str) -> str:
@@ -26,7 +34,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
     Handles native agents (a TEXT prompt, or a TOOL_CALLS spec carrying tool schemas when
     tool-calling is enabled) AND harness agents transparently: an acting agent that
     declares ``wants_tool_surface`` (duck-typed) gets the per-turn Tool Bridge bound into
-    ``extra_args['tool_surface']`` instead, so a harness agent acts on any backend with no
+    ``extra_args[TOOL_SURFACE_KEY]`` instead, so a harness agent acts on any backend with no
     special GM component or config. Non-harness agents never see the surface, so existing
     scenarios are unchanged.
     """
@@ -94,7 +102,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
         return ActionSpec(
             prompt=format_action_prompt(self._prompt_template(agent_name), agent_name),
             output_type=OutputType.TEXT,
-            extra_args={"tool_surface": surface},
+            extra_args={TOOL_SURFACE_KEY: surface},
         )
 
     def action_prompt(self, agent_name: str) -> ActionSpec:
@@ -115,11 +123,11 @@ class DefaultActionPromptComponent(ActionPromptComponent):
         ):
             tool_schemas = list(self._backend.generate_tool_schemas() or [])
             if tool_schemas:
-                extra_args["tools"] = tool_schemas
-                extra_args["tool_mode"] = self._tool_calling_mode
+                extra_args[TOOLS_KEY] = tool_schemas
+                extra_args[TOOL_MODE_KEY] = self._tool_calling_mode
                 extra_args[ACTION_FORMAT_KEY] = ActionFormat.TOOL_CALLING
         return ActionSpec(
             prompt=format_action_prompt(self._prompt_template(agent_name), agent_name),
-            output_type=OutputType.TOOL_CALLS if extra_args.get("tools") else OutputType.TEXT,
+            output_type=OutputType.TOOL_CALLS if extra_args.get(TOOLS_KEY) else OutputType.TEXT,
             extra_args=extra_args,
         )

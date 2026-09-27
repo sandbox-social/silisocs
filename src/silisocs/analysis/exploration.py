@@ -5,10 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import importlib.metadata
 import json
 import threading
-import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -23,24 +21,16 @@ from silisocs.analysis.panels._shared import (
     run_semantic_roles,
 )
 from silisocs.analysis.views import declared_skip_reason
+from silisocs.evaluations.action_events import EVENT_STREAMS, stream_name
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
+from silisocs.runtime.plugins import load_entry_points
 
 ScopeKind = Literal["run", "study"]
 
-_STREAM_READERS = {
-    "action": "iter_actions",
-    "exposure": "iter_exposures",
-    "probe": "iter_probes",
-    "harness": "iter_harness_events",
-}
-# Resolved through the artifact, never the manifest's artifact list: a running
+# Short stream name ("action") -> EVENT_STREAMS key ("action_events"). Files are
+# resolved through the artifact, never the manifest's artifact list: a running
 # run's provisional manifest predates the streams it creates later.
-_STREAM_FILES = {
-    "action": "action_event_files",
-    "exposure": "exposure_event_files",
-    "probe": "probe_event_files",
-    "harness": "harness_event_files",
-}
+_STREAMS = {stream_name(key): key for key in EVENT_STREAMS}
 
 
 def _values(params: Mapping[str, Any], key: str) -> tuple[str, ...]:
@@ -228,15 +218,7 @@ def _load_scene_entry_points() -> None:
     if _SCENE_ENTRY_POINTS_LOADED:
         return
     _SCENE_ENTRY_POINTS_LOADED.append(True)
-    for entry_point in importlib.metadata.entry_points(group="silisocs.scenes"):
-        try:
-            register_scene(entry_point.load())
-        except Exception as exc:
-            warnings.warn(
-                f"Skipping exploration scene {entry_point.name!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    load_entry_points("silisocs.scenes", register_scene)
 
 
 def list_scenes(scope: ScopeKind, features: Iterable[str]) -> list[SceneSpec]:
@@ -331,24 +313,19 @@ def _panel_json(panel: Any, *, reason: str = "") -> dict[str, Any]:
 
 
 def _stream_files(artifact: RunArtifact, stream: str) -> list[Path]:
-    return getattr(artifact, _STREAM_FILES[stream])()
+    return artifact.event_files(_STREAMS[stream])
 
 
 def _recorded_streams(artifact: RunArtifact) -> tuple[str, ...]:
-    return tuple(stream for stream in _STREAM_FILES if _stream_files(artifact, stream))
+    return tuple(stream for stream in _STREAMS if _stream_files(artifact, stream))
 
 
 def _viewer_backends(artifact: RunArtifact) -> tuple[str, ...]:
-    found: list[str] = []
-    for game_master in artifact.game_masters:
-        backend_type = str(game_master.get("backend_type") or "").strip()
-        database = game_master.get("database")
-        visualizer = game_master.get("visualizer")
-        path = Path(str(database)) if isinstance(database, str) and database else None
-        if path is not None and not path.is_absolute():
-            path = artifact.run_dir / path
-        if backend_type and isinstance(visualizer, Mapping) and path is not None and path.is_file():
-            found.append(backend_type)
+    found = [
+        gm.backend_type
+        for gm in artifact.game_masters
+        if gm.backend_type and gm.visualizer is not None and gm.database and gm.database.is_file()
+    ]
     return tuple(dict.fromkeys(found))
 
 
@@ -459,9 +436,9 @@ def _paths_fingerprint(paths: Iterable[Path]) -> str:
 
 
 def _artifact_fingerprint(artifact: RunArtifact) -> str:
-    """Fingerprint the event files the queries read (live-resolved; see _STREAM_FILES)."""
+    """Fingerprint the event files the queries read (live-resolved; see _STREAMS)."""
     return _paths_fingerprint(
-        sorted(path for stream in _STREAM_FILES for path in _stream_files(artifact, stream))
+        sorted(path for stream in _STREAMS for path in _stream_files(artifact, stream))
     )
 
 
@@ -516,7 +493,7 @@ class ExplorationQuery:
     def from_mapping(cls, params: Mapping[str, Any]) -> ExplorationQuery:
         """Parse an HTTP-style mapping and bound its page size."""
         streams = _values(params, "stream")
-        unknown = set(streams) - set(_STREAM_READERS)
+        unknown = set(streams) - set(_STREAMS)
         if unknown:
             raise ValueError(f"Unknown event streams: {', '.join(sorted(unknown))}")
         try:
@@ -603,8 +580,7 @@ def _iter_events(
 ) -> Iterable[tuple[str, int, Mapping[str, Any]]]:
     streams = query.streams or _recorded_streams(artifact)
     for stream in streams:
-        reader = getattr(artifact, _STREAM_READERS[stream])
-        for index, row in enumerate(reader()):
+        for index, row in enumerate(artifact.iter_events(_STREAMS[stream])):
             if _matches(stream, row, artifact, query):
                 yield stream, index, row
 

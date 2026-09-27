@@ -20,18 +20,16 @@ from silisocs.runtime.types import ActionOutput, ActionSpec
 
 
 def set_gm_episode_index(game_master: Any, step_index: int) -> None:
-    """Stamp ``step_index`` on all of a GM backend's event loggers.
+    """Stamp ``step_index`` on a GM's backend (``BackendApp.set_episode_index``).
 
-    The canonical episode-stamping seam: action, exposure, AND harness loggers,
-    so every event row a GM's backend writes carries the right episode index.
-    Used by the engine at each step boundary and by intervention handlers
-    (which fire BEFORE the step stamps it) via ``InterventionContext``.
+    The backend stamps every logger it owns, so every event row it writes
+    carries the right episode index. Used by the engine at each step boundary
+    and by intervention handlers (which fire BEFORE the step stamps it) via
+    ``InterventionContext``. A GM without a backend has nothing to stamp.
     """
-    backend = getattr(game_master, "backend", None)
-    for logger_attr in ("action_logger", "exposure_logger", "harness_logger"):
-        event_logger = getattr(backend, logger_attr, None)
-        if event_logger is not None and hasattr(event_logger, "episode_idx"):
-            event_logger.episode_idx = int(step_index)
+    stamp = getattr(getattr(game_master, "backend", None), "set_episode_index", None)
+    if callable(stamp):
+        stamp(int(step_index))
 
 
 @dataclass(frozen=True)

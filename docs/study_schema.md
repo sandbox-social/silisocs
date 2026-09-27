@@ -500,24 +500,24 @@ uv run python experiments/studies/{study_name}/eval.py \
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `--run-dir PATH` | yes (primary) | Simulation run directory containing `action_events.jsonl` |
+| `--run-dir PATH` | yes (primary) | Simulation run directory (holding its `run_manifest.json`) |
 | `--output PATH` | yes | Output path for `eval.json` (must end in `.json`) |
 | `--compare DIR...` | alt to `--run-dir` | Two or more run dirs for side-by-side comparison |
 
 ### Input files
 
-`eval.py` reads from the run directory, not a checkpoint file. Locate the event
-logs with `resolve_action_event_files` / `load_run` rather than by path — a
-multi-GM run writes them per game master under `<run>/<gm_name>/`:
+`eval.py` reads the run through `RunArtifact` (below), never by path — a
+multi-GM run writes its logs per game master under `<run>/<gm_name>/`, and the
+manifest is the index of what the run holds:
 
-| File | Required | Purpose |
+| Artifact | Required | Read it with |
 |------|----------|---------|
-| `run_manifest.json` | yes, for `load_run` | Run metadata and artifact index |
-| `action_events.jsonl` | yes | Post/reply/repost content: drives all text metrics |
-| `checkpoints/step_*_checkpoint.json` | no | Optional checkpoint state for evaluators that need it. Study runs enable per-step checkpoints by default for evaluator support; tune or disable this via `study.run_defaults.checkpoint_every_n_steps` (or override `sim.checkpoint.every_n_steps` directly in `study.run_defaults.overrides`) if a study does not need them. If absent, checkpoint-derived metrics should be `null` or omitted rather than crashing. |
-| `probe_events.jsonl` | no | Free-text probe responses for `probe_diversity` section. Each row's `data` carries the answer (`probe_return`) plus its probe's declaration — `probe_class` (qualified class name), `analysis_kind`, and `choices` for choice probes — so a script can type rows without reading the run's config (runs written before these fields existed lack them) |
-
-The script finds the latest checkpoint automatically (`step_N` with largest N). It never crashes if the checkpoint directory is missing.
+| `run_manifest.json` | yes | `load_run` / `run_evaluator` (raises if missing) |
+| action events | yes | `run.iter_actions()` / `run.actions` |
+| probe events | no | `run.iter_probes()`. Each row's `data` carries the answer (`probe_return`) plus its probe's declaration — `probe_class` (qualified class name), `analysis_kind`, and `choices` for choice probes — so a script can type rows without reading the run's config (runs written before these fields existed lack them) |
+| exposure / harness events | no | `run.iter_exposures()` / `run.iter_harness_events()` |
+| `effective_config.yaml`, `sim_metrics.json`, ... | no | `run.effective_config`, `run.metrics`, `run.artifact_path(key)` |
+| checkpoints | no | `silisocs.runtime.checkpointing.resolve_checkpoint_source(run.run_dir)` + `load_checkpoint_file(...)` (handles sharded checkpoints). Study runs enable per-step checkpoints by default for evaluator support; tune or disable this via `study.run_defaults.checkpoint_every_n_steps`. If absent, checkpoint-derived metrics should be `null` or omitted rather than crashing. |
 
 ### Output format (eval.json)
 
@@ -557,31 +557,45 @@ The runner resolves `./eval.py` relative to the study directory and raises a cle
 
 ### Writing eval.py for a new study
 
-1. Accept `--run-dir` and `--output` (both required); `--compare` is an optional
-   convenience the runner never uses.
-2. Read the run through the supported loaders, not by rediscovering the file
-   layout:
-   - `silisocs.evaluations.run_artifact.load_run(run_dir) -> RunArtifact` reads
-     the run's required `run_manifest.json` (raising `FileNotFoundError` if it is
-     missing) and gives you `.iter_actions()`, `.iter_exposures()`,
-     `.iter_probes()`, `.iter_harness_events()`, the cached `.actions` /
-     `.exposures` / `.probes` lists, plus `.metrics`, `.status`, `.scenario`,
-     `.seed`, `.num_agents`, `.num_steps`, `.llm_name`, `.health`, and
-     `.provenance`.
-   - `silisocs.evaluations.action_events.resolve_action_event_files(run_dir)`
-     returns the run's action logs directly. **Use it (or `load_run`) rather than
-     opening `<run>/action_events.jsonl`:** a multi-GM run has no flat file — each
-     game master writes `<run>/<gm_name>/action_events.jsonl`, and the resolver
-     returns all of them. `resolve_exposure_event_files` /
-     `resolve_probe_event_files` / `resolve_harness_event_files` are the
-     equivalents for the other streams.
-   - `silisocs.evaluations.run_artifact.iter_jsonl(files)` is the tolerant reader
-     for those paths (it skips blank and malformed lines).
-3. Compute metrics; write `eval.json` in the schema format above.
+An `eval.py` is one function from a run to a payload;
+`silisocs.evaluations.cli.run_evaluator` owns the rest of the contract
+(`--run-dir`/`--output` parsing, loading the run through its manifest, writing
+the JSON atomically, adding `run_dir` to the payload):
+
+```python
+from silisocs.evaluations.cli import run_evaluator
+from silisocs.evaluations.run_artifact import RunArtifact
+
+def evaluate(run: RunArtifact) -> dict:
+    ...
+    return {"aggregated": {...}}
+
+if __name__ == "__main__":
+    run_evaluator(evaluate, description=__doc__)
+```
+
+1. Read the run through `RunArtifact`, not by rediscovering the file layout:
+   `.iter_actions()`, `.iter_exposures()`, `.iter_probes()`,
+   `.iter_harness_events()` (or `.iter_events(stream)` for any
+   `EVENT_STREAMS` key), the cached `.actions` / `.exposures` / `.probes` lists,
+   `.metrics`, `.effective_config`, `.artifact_path(key)`, `.status` /
+   `.is_complete`, `.scenario`, `.seed`, `.num_agents`, `.num_steps`,
+   `.llm_name`, `.health`, `.provenance`, `.game_masters` (typed records:
+   `name`, `backend_type`, `database`, ...), `.backend_types`, and
+   `.semantics_for(gm_name)` for a backend's declared event semantics.
+2. An evaluator with its own options builds on
+   `evaluator_parser(description)`, parses, and passes the namespace:
+   `run_evaluator(evaluate, args=args)`. `required_event_files(run, stream)`
+   raises when the run recorded none of a stream the evaluator needs.
+3. Return metrics in the schema format above.
 4. Exit 0 on success. **A non-zero exit is a loud failure:** the runner counts it,
    prints `⚠ Evaluators failed: N/M` on stderr, and `run` itself returns 1 (see
    [Exit status](experiments.md#exit-status-and-evaluator-reporting)). Do not
-   swallow errors to keep the exit code clean.
+   swallow errors to keep the exit code clean — an exception out of `evaluate`
+   exits non-zero.
+
+A `--compare` mode (manual side-by-side runs) is an optional convenience the
+runner never uses; `experiments/studies/style_diversity/eval.py` shows one.
 
 **Only numeric values under the `aggregated` key reach the study comparison
 surface** — `generated/organized/summary.json`, `metrics_by_condition`, and
@@ -639,27 +653,24 @@ fuller example that also reads probe events.
 
 ```python
 #!/usr/bin/env python3
-"""Per-run evaluator: committed action mix for one run directory."""
+"""Per-run evaluator: committed action mix for one run."""
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections import Counter, defaultdict
-from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import resolve_action_event_files
-from silisocs.evaluations.run_artifact import iter_jsonl
+from silisocs.evaluations.cli import run_evaluator
+from silisocs.evaluations.run_artifact import RunArtifact
 
 CONTENT_LABELS = ("post", "reply", "repost", "like")
 
 
-def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
+def evaluate(run: RunArtifact) -> dict[str, Any]:
     """Compute per-run scalars from the run's committed action events."""
     rows = [
         row
-        for row in iter_jsonl(resolve_action_event_files(run_dir))
+        for row in run.iter_actions()
         if row.get("event_type") == "action"
         and not str(row.get("label", "")).startswith("init_")
     ]
@@ -680,29 +691,14 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     )
     # Only numbers under "aggregated" are compared across conditions.
     return {
-        "source": str(run_dir),
         "aggregated": aggregated,
         "agents": dict(per_agent),
         "summary": {"action_events": len(rows), "content_actions": content_total},
     }
 
 
-def main() -> None:
-    """Parse --run-dir/--output and write the eval JSON."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--run-dir", required=True)
-    parser.add_argument("--output", required=True)
-    args = parser.parse_args()
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(evaluate_run_dir(Path(args.run_dir)), indent=2, default=str),
-        encoding="utf-8",
-    )
-
-
 if __name__ == "__main__":
-    main()
+    run_evaluator(evaluate, description=__doc__)
 ```
 
 Studies that don't need custom metrics can omit `eval.py` and use only the

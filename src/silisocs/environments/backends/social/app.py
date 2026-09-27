@@ -7,11 +7,18 @@ live here, on top of the domain-neutral :class:`~silisocs.environments.backends.
 import dataclasses
 import inspect
 import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, cast
 
 from silisocs.environments.backends.base import ActionResult, BackendApp
 from silisocs.environments.backends.social.identity import username_for, username_mapping
+from silisocs.environments.backends.social.sqlite_engine import SqliteSocialEngineBase
+from silisocs.environments.backends.sqlite_state import (
+    SQLITE_SNAPSHOT_KEY,
+    restore_sqlite_database,
+    snapshot_sqlite_database,
+)
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import RUNTIME_AGENT_PARAM, SYSTEM_ACTOR, ToolCall
 
@@ -282,19 +289,35 @@ class SocialBackendApp(BackendApp):
 
 
 class PlatformBackedSocialApp(SocialBackendApp):
-    """Shared :class:`SocialBackendApp` plumbing for local platform engines.
+    """Shared :class:`SocialBackendApp` plumbing for local SQLite platform engines.
 
     Opt-in base for backends whose social state lives in a local platform
-    engine (``self._platform``, e.g. a :class:`SqliteSocialEngineBase`
-    subclass): platform accounts (display name -> username), the timeline-mode
-    fetch, recommender setup and refresh, and the recsys liveness probe below
-    are name-mapping/logging plumbing around ``_platform`` calls, identical
-    across such backends. Backends with their own social substrate (mastodon's
-    live server) subclass :class:`SocialBackendApp` directly.
+    engine (``self._platform``, a :class:`SqliteSocialEngineBase` subclass
+    named by :attr:`platform_class`, over the database at ``db_path``). It owns
+    the engine's lifecycle — construction (creating the database directory),
+    ``shutdown``, and an authoritative checkpoint (the database snapshot plus
+    the account mapping) — and the social plumbing around ``_platform`` calls:
+    platform accounts (display name -> username), the timeline-mode fetch,
+    recommender setup and refresh, and the recsys liveness probe. A subclass
+    declares ``platform_class`` and ``db_path`` and checkpoints any extra
+    attribute of its own through :meth:`_extra_state` / :meth:`_apply_extra_state`.
+    Backends with their own social substrate (mastodon's live server) subclass
+    :class:`SocialBackendApp` directly.
+
+    Works for plain subclasses (``__init__``) and dataclass subclasses alike (the
+    generated ``__init__`` runs the inherited ``__post_init__``).
     """
 
+    # The SQLite database snapshot + account mapping are the whole world, and
+    # restoring them into the run's own database is independent of any other run.
+    provides_checkpoint_state = True
+    supports_checkpoint_branching = True
+    # The engine class built over ``db_path`` (``platform_class(db_path, use_queue=True)``).
+    # None: the subclass assigns ``self._platform`` itself and owns its checkpoint.
+    platform_class: ClassVar[type[SqliteSocialEngineBase] | None] = None
+    # Path of the SQLite database the engine writes (a dataclass field on the built-ins).
+    db_path: str = ""
     # Platform engine backing the shared implementations below.
-    # Concrete apps assign it in their constructor.
     _platform: Any = None
     # Account setup, timeline reads and recommender refreshes logged below
     # (``timeline_retrieval_error``: older runs).
@@ -310,8 +333,86 @@ class PlatformBackedSocialApp(SocialBackendApp):
 
     def __init__(self) -> None:
         super().__init__()
-        # Display name -> platform username; checkpointed by the concrete app.
+        # Display name -> platform username; checkpointed with the database.
         self._user_mapping: dict[str, str] = {}
+        if self.platform_class is not None:
+            self._platform = self._open_platform()
+
+    def __post_init__(self) -> None:
+        """Run the base constructor for dataclass subclasses."""
+        PlatformBackedSocialApp.__init__(self)
+
+    # ------------------------------------------------------------------ #
+    # Platform lifecycle and checkpoint state
+    # ------------------------------------------------------------------ #
+
+    def _open_platform(self) -> SqliteSocialEngineBase:
+        """Build ``platform_class`` over ``db_path``, creating its directory first."""
+        if self.platform_class is None:
+            raise TypeError(f"{type(self).__name__} declares no platform_class to open.")
+        db_dir = os.path.dirname(self.db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        return self.platform_class(self.db_path, use_queue=True)
+
+    def shutdown(self) -> None:
+        """Shut the platform engine down (its writer thread and connections); idempotent."""
+        if self._platform is not None:
+            self._platform.shutdown()
+
+    def _extra_state(self) -> dict[str, Any]:
+        """Return subclass state checkpointed beside the database (default: none)."""
+        return {}
+
+    def _apply_extra_state(self, state: Mapping[str, Any]) -> None:
+        """Restore what :meth:`_extra_state` saved, from the whole checkpoint payload."""
+        del state
+
+    def get_state(self) -> dict[str, Any]:
+        """Return the database snapshot, the account mapping and :meth:`_extra_state`."""
+        if self.platform_class is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} declares no platform_class, so the inherited SQLite "
+                "checkpoint does not apply: declare platform_class or override "
+                "get_state()/set_state()."
+            )
+        return {
+            SQLITE_SNAPSHOT_KEY: snapshot_sqlite_database(self.db_path),
+            "user_mapping": dict(self._user_mapping),
+            **self._extra_state(),
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        """Replace the database with the snapshot, reopen the engine, restore accounts."""
+        name = type(self).__name__
+        if not isinstance(state, Mapping):
+            raise TypeError(f"{name} checkpoint state must be a mapping.")
+        snapshot = state.get(SQLITE_SNAPSHOT_KEY)
+        if not isinstance(snapshot, str) or not snapshot:
+            raise ValueError(f"{name} checkpoint state requires {SQLITE_SNAPSHOT_KEY}.")
+        user_mapping = state.get("user_mapping", {})
+        if not isinstance(user_mapping, Mapping):
+            raise TypeError(f"{name} checkpoint user_mapping must be a mapping.")
+        self._close_platform_for_restore()
+        restore_sqlite_database(self.db_path, snapshot)
+        self._platform = self._open_platform()
+        self._user_mapping = {str(k): str(v) for k, v in user_mapping.items()}
+        self._apply_extra_state(state)
+
+    def _close_platform_for_restore(self) -> None:
+        # Best-effort: the DB file is replaced right after this, so a failed
+        # shutdown must not abort the restore — but it must be visible, because
+        # a connection left open is exactly what corrupts the replacement.
+        try:
+            self.shutdown()
+        except Exception:
+            _LOGGER.warning(
+                "Failed to shut down the %s platform before checkpoint restore of %s; "
+                "open connections may interfere with the database replacement.",
+                type(self).__name__,
+                self.db_path,
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------ #
     # Accounts

@@ -34,6 +34,9 @@ from silisocs.runtime.types import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+# Reserved checkpoint-payload key holding the committed-events mirror, written
+# beside a backend's own get_state() by BackendApp.checkpoint_state().
+COMMITTED_EVENTS_KEY = "committed_events"
 _ACTION_LOG_SCOPES: ContextVar[tuple[list[bool], ...]] = ContextVar(
     "silisocs_action_log_scopes", default=()
 )
@@ -453,6 +456,14 @@ class BackendApp(metaclass=abc.ABCMeta):
     # tool loops). Wired by build_game_master_backend next to action_logger; read by the harness
     # Tool Bridge and the harness resolve component. None for runs without harness agents.
     harness_logger: Any = None
+    # Every event logger the backend owns, by attribute: set_episode_index stamps
+    # each one, so every row the backend writes carries the engine's episode. A
+    # backend adding a logger extends this tuple; nothing else stamps loggers.
+    episode_loggers: typing.ClassVar[tuple[str, ...]] = (
+        "action_logger",
+        "exposure_logger",
+        "harness_logger",
+    )
     _log_color: COLOR_TYPE = "blue"
 
     # Checkpoint capability contract (see docs/configuration.md#checkpointing).
@@ -523,12 +534,52 @@ class BackendApp(metaclass=abc.ABCMeta):
         del step, agent_names, context
 
     def get_state(self) -> dict[str, Any]:
-        """Return serializable backend state for checkpoints."""
+        """Return serializable backend state for checkpoints.
+
+        Only the backend's OWN state: the committed-events mirror is saved beside
+        it by :meth:`checkpoint_state`, so no backend writes it.
+        """
         return {}
 
     def set_state(self, state: dict[str, Any]) -> None:
-        """Restore backend state from a checkpoint payload."""
+        """Restore backend state from a checkpoint payload (what ``get_state`` returned)."""
         del state
+
+    @typing.final
+    def checkpoint_state(self) -> dict[str, Any]:
+        """Return the checkpoint payload: :meth:`get_state` plus the committed-events mirror.
+
+        The one entry point a checkpoint uses (never ``get_state`` directly), so
+        every snapshot backend round-trips its mirror (labels AND episodes) without
+        writing a line for it. The mirror sits under the reserved
+        :data:`COMMITTED_EVENTS_KEY`, which ``get_state`` must not use.
+        """
+        state = dict(self.get_state())
+        if COMMITTED_EVENTS_KEY in state:
+            raise ValueError(
+                f"{type(self).__name__}.get_state() returned the reserved key "
+                f"{COMMITTED_EVENTS_KEY!r}: the committed-events mirror is checkpointed "
+                "for you by checkpoint_state(); drop it from get_state()."
+            )
+        state[COMMITTED_EVENTS_KEY] = self._committed_events_state()
+        return state
+
+    @typing.final
+    def restore_checkpoint_state(self, state: Mapping[str, Any]) -> None:
+        """Restore a :meth:`checkpoint_state` payload: :meth:`set_state`, then the mirror.
+
+        The mirror is restored before ``set_state`` (so a replaying backend can
+        read the history it re-executes through :meth:`iter_committed_events`) and
+        again after it (so actions re-fired during that replay leave the mirror
+        exactly as checkpointed).
+        """
+        if not isinstance(state, Mapping):
+            raise TypeError(f"{type(self).__name__} checkpoint state must be a mapping.")
+        own_state = dict(state)
+        events = own_state.pop(COMMITTED_EVENTS_KEY, None)
+        self._restore_committed_events(events)
+        self.set_state(own_state)
+        self._restore_committed_events(events)
 
     def observe(self, actor_name: str, **kwargs: Any) -> str:
         """Return a domain-specific observation string for an actor."""
@@ -550,14 +601,31 @@ class BackendApp(metaclass=abc.ABCMeta):
             lock = self.__dict__.setdefault("_state_lock", threading.RLock())
         return lock
 
-    def current_episode(self) -> int:
-        """The engine's current episode index, as stamped on the action logger.
+    def set_episode_index(self, step: int) -> None:
+        """Stamp the engine's episode ``step`` on every logger in :attr:`episode_loggers`.
 
-        0 before the first step (or when no logger is wired). The seam
-        turn-structured backends use to key per-round state without holding
-        their own step counter.
+        The one episode-stamping seam: the engine calls it at each step boundary
+        and interventions (which fire before the step) through
+        ``InterventionContext.stamp_episode``.
         """
-        return int(getattr(self.action_logger, "episode_idx", 0) or 0)
+        for attr in self.episode_loggers:
+            event_logger = getattr(self, attr, None)
+            if event_logger is not None:
+                event_logger.episode_idx = int(step)
+
+    @property
+    def episode_index(self) -> int | None:
+        """The stamped episode index, or ``None`` before stamping (or with no logger)."""
+        episode = getattr(self.action_logger, "episode_idx", None)
+        return None if episode is None else int(episode)
+
+    def current_episode(self) -> int:
+        """The engine's current episode index (:attr:`episode_index`), 0 when unstamped.
+
+        The seam turn-structured backends and observe components use to key
+        per-round state without holding their own step counter.
+        """
+        return self.episode_index or 0
 
     def _print(
         self,
@@ -573,18 +641,27 @@ class BackendApp(metaclass=abc.ABCMeta):
 
         Message-shaped and unstructured: use it for narration a human reads. An
         action an agent took is a committed event — log it with
-        :meth:`_log_action_event` so analysis can attribute and group it.
+        :meth:`log_event` so analysis can attribute and group it.
         """
         log_fn = getattr(self.action_logger, "log", None)
         if callable(log_fn):
             log_fn({"event_type": event_type, "message": message})
 
+    def log_event(self, source_user: str, label: str, data: Mapping[str, Any]) -> None:
+        """Record a committed event outside an ``@app_action`` (setup, seeding, a direct commit).
+
+        Invoked actions are logged for you; this is the public seam for every
+        other commit point (an initializer's setup rows, a dispatcher that
+        bypasses invoke). Same semantics as the internal :meth:`_log_action_event`.
+        """
+        self._log_action_event(source_user, label, dict(data))
+
     def _log_action_event(self, source_user: str, label: str, data: dict[str, Any]) -> None:
         """Record a committed action event: mirror it in memory and persist to disk.
 
         This is the single commit point for the committed-only action log — call it
-        only on an action's success path (never after a swallowed error or an
-        idempotent no-op). Both the on-disk ``action_events.jsonl`` and the in-memory
+        (or the public :meth:`log_event`) only on an action's success path (never
+        after a swallowed error or an idempotent no-op). Both the on-disk ``action_events.jsonl`` and the in-memory
         mirror (:meth:`iter_committed_events`) get exactly one record per committed
         action, so the mirror is a lock-free runtime read path over the same events
         scenario code (routers, interventions, committed-counting policies) would
@@ -602,9 +679,7 @@ class BackendApp(metaclass=abc.ABCMeta):
             {
                 "label": label,
                 "source_user": source_user,
-                "episode": replay[0]
-                if replay
-                else getattr(self.action_logger, "episode_idx", None),
+                "episode": replay[0] if replay else self.episode_index,
                 "data": dict(data),
             }
         )
@@ -738,15 +813,13 @@ class BackendApp(metaclass=abc.ABCMeta):
         )
 
     def _committed_events_state(self) -> list[dict[str, Any]]:
-        """Snapshot the committed-events mirror for ``get_state`` (checkpoint).
+        """Snapshot the committed-events mirror (written by :meth:`checkpoint_state`).
 
-        Round-tripping this through get_state/set_state is the only way to restore an
-        EXACT mirror (correct labels + episodes): every shipped snapshot backend does
-        so, and Mastodon does too (it cannot snapshot its server but embeds the mirror
-        anyway). A backend restored purely by action-event replay instead rebuilds
+        The snapshot round-trip is the only way to restore an EXACT mirror (correct
+        labels + episodes), so every snapshot backend gets it from the checkpoint
+        wrapper. A backend restored purely by action-event replay instead rebuilds
         mirror *content* as the log path re-fires, but only for replayable labels and
-        with episodes reflecting the replay — so prefer the round-trip when the mirror
-        must be exact.
+        with episodes reflecting the replay.
         """
         return [
             {**event, "data": dict(event.get("data") or {})}
@@ -754,7 +827,7 @@ class BackendApp(metaclass=abc.ABCMeta):
         ]
 
     def _restore_committed_events(self, events: Any) -> None:
-        """Replace the committed-events mirror from a ``set_state`` payload."""
+        """Replace the committed-events mirror from a checkpoint payload."""
         log = self._committed_event_log()
         log.clear()
         if events:

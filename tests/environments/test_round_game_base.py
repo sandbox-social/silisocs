@@ -130,10 +130,10 @@ def test_checkpoint_round_trips_including_an_in_flight_round() -> None:
     game.action_logger.episode_idx = 1
     _pick(game, "Casey", "B")  # round 1 is mid-buffer, unresolved
 
-    payload = json.loads(json.dumps(game.get_state()))  # a real checkpoint is JSON
+    payload = json.loads(json.dumps(game.checkpoint_state()))  # a real checkpoint is JSON
     restored = MatchingGame()
     restored.action_logger = _Logger()
-    restored.set_state(payload)
+    restored.restore_checkpoint_state(payload)
 
     assert restored._players == ["Alex", "Blair", "Casey"]
     assert restored._choices[1] == {"Casey": "B"}  # in-flight choice survives

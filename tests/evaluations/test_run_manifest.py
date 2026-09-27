@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from silisocs.evaluations.run_artifact import RunArtifact
 from silisocs.runtime.execution.manifest import (
     MANIFEST_FILENAME,
     build_run_manifest,
@@ -172,8 +173,9 @@ def test_manifest_derived_tags_survive_to_a_fresh_analysis_process(tmp_path: Pat
         },
     }
 
-    artifact = SimpleNamespace(game_masters=[record])
+    artifact = RunArtifact(tmp_path, {"status": "success", "game_masters": [record]})
     semantics = semantics_for_backend(artifact, "custom_social")
+    assert artifact.semantics_for("w") is semantics
     assert semantics.tags_of("broadcast") == ("world.broadcast", "content.created")
     assert semantics.value({"message": "hello"}, "content.text") == "hello"
 

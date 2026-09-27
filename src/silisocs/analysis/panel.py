@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import importlib
-import importlib.metadata
-import warnings
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Literal, TypeAlias
 
 from silisocs.design.plotly import apply_template
+from silisocs.evaluations.action_events import EVENT_STREAMS
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
+from silisocs.runtime.plugins import load_entry_points
 
 
 @dataclass(frozen=True)
@@ -176,6 +176,12 @@ def validate_panel(cls: type[Panel]) -> type[Panel]:
     # read a run's manifest). On a study panel they would be silently ignored —
     # fail loud at declaration time instead of letting the author believe the
     # gate is in force.
+    unknown = set(cls.requires) - set(EVENT_STREAMS)
+    if unknown:
+        raise ValueError(
+            f"Panel {name!r} requires unknown event stream(s) {sorted(unknown)}; "
+            f"requires names streams from: {', '.join(EVENT_STREAMS)}"
+        )
     if cls.scope == "study" and (cls.requires or cls.semantics or cls.needs_tags):
         raise ValueError(
             f"Panel {name!r} has scope='study' but declares requires/semantics/"
@@ -196,17 +202,9 @@ def _load_entry_points() -> None:
     if _ENTRY_POINTS_LOADED:
         return
     _ENTRY_POINTS_LOADED.append(True)
-    for entry_point in importlib.metadata.entry_points(group="silisocs.panels"):
-        # One broken third-party plugin must not take down every analysis
-        # surface that lists panels — skip it with a warning instead.
-        try:
-            register_panel(entry_point.load())
-        except Exception as exc:
-            warnings.warn(
-                f"Skipping panel entry point {entry_point.name!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    # One broken third-party plugin must not take down every analysis surface that
+    # lists panels: load_entry_points warns and skips it.
+    load_entry_points("silisocs.panels", register_panel)
 
 
 def _load_builtins() -> None:

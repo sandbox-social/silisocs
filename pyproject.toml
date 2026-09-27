@@ -144,6 +144,8 @@ silisocs = [
   "studio/templates/*.html",
   "studio/static/*.css",
   "studio/static/*.js",
+  "analysis/assets/*.html",
+  "analysis/assets/*.js",
   "design/components/*.css",
   "design/components/*.js",
   "design/fonts/*.woff2",

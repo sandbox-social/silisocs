@@ -57,6 +57,14 @@ class ActionFormat(StrEnum):
 
 ACTION_FORMAT_KEY = "action_format"
 
+# The other ``ActionSpec.extra_args`` keys, named once so the GM that writes them and
+# the agent/model layer that reads them cannot drift apart:
+TOOLS_KEY = "tools"  # tool schemas offered for an OutputType.TOOL_CALLS spec
+TOOL_MODE_KEY = "tool_mode"  # "single" | "multi" tool-calling mode
+TOOL_SURFACE_KEY = "tool_surface"  # the harness Tool Bridge bound for this turn
+SCHEMA_KEY = "schema"  # JSON schema for an OutputType.STRUCTURED spec
+MODEL_KWARGS_KEY = "model_kwargs"  # extra sampling kwargs forwarded to the model
+
 
 @dataclass(frozen=True, init=False)
 class ActionSpec:

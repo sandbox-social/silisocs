@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from silisocs.evaluations.study_matrix import matrix_cell, study_workspace
+from silisocs.runtime.io.atomic import write_json_atomic, write_text_atomic
 from silisocs.studies.study_types import StudyConfigError, resolve_study_id
 
 # Two-tailed 95% critical values of the t-distribution, t(0.975, df).
@@ -128,24 +129,18 @@ def load_study_definition(path: Path) -> dict[str, Any]:
     return data
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    """Write ``text`` via temp file + rename, so a concurrent reader never sees half a file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
-
-
 def write_yaml(path: Path, data: dict[str, Any], *, dry_run: bool = False) -> None:
     """Write a study artifact as YAML (``dry_run`` resolves paths without writing)."""
     if not dry_run:
-        _write_atomic(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=False))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=False))
 
 
 def write_json(path: Path, data: Any, *, dry_run: bool = False) -> None:
     """Write a study artifact as pretty JSON (``dry_run`` writes nothing)."""
     if not dry_run:
-        _write_atomic(path, json.dumps(data, indent=2, sort_keys=False))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(path, data, indent=2)
 
 
 @contextmanager

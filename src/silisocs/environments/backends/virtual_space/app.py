@@ -79,7 +79,6 @@ class VirtualSpaceApp(BackendApp):
             "notes": {room: list(notes) for room, notes in self._notes.items()},
             "tasks": {task_id: dataclasses.asdict(task) for task_id, task in self._tasks.items()},
             "events": [dict(event, rooms=list(event["rooms"])) for event in self._events],
-            "committed_events": self._committed_events_state(),
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -121,7 +120,6 @@ class VirtualSpaceApp(BackendApp):
             else {"text": str(event), "rooms": []}
             for event in state.get("events", [])
         ]
-        self._restore_committed_events(state.get("committed_events"))
 
     def observe(self, actor_name: str, **kwargs: Any) -> str:
         limit = int(kwargs.get("limit", self.recent_event_limit) or self.recent_event_limit)

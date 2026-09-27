@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+from silisocs.analysis.report import ASSETS_DIR
 from silisocs.design.assets import CachedAsset
 from silisocs.design.css import css_variables
 from silisocs.studio.jobs import JobManager
@@ -53,11 +54,12 @@ def _token_matches(candidate: str, token: str) -> bool:
 class StudioWarmup:
     """The first-launch work a page load would otherwise block on.
 
-    Two things are slow exactly once: indexing the workspace's extensions reads
-    every project module, and the scenario composer drags in the engine import
-    tree. Both are sub-second on a local disk and take a minute or more on a
-    networked filesystem, so they run here on a background thread while the
-    server binds and answers.
+    Three things happen exactly once: installed plugins are imported (so their
+    registrations reach Studio as they reach a run), indexing the workspace's
+    extensions reads every project module, and the scenario composer drags in
+    the engine import tree. Each is sub-second on a local disk and can take a
+    minute or more on a networked filesystem, so they run here on a background
+    thread while the server binds and answers.
     """
 
     def __init__(self, workspace: WorkspaceCatalog) -> None:
@@ -83,6 +85,12 @@ class StudioWarmup:
         # request that needs the work re-runs it and raises to the caller. The
         # gate opens either way, so a broken workspace never hangs the server.
         try:
+            # Installed `silisocs.plugins` entry points register their panels,
+            # event semantics, providers, ... exactly as a run would see them.
+            self.phase = "Loading plugins"
+            from silisocs.runtime.plugins import load_plugins  # noqa: PLC0415
+
+            load_plugins(None)
             self.phase = "Loading the scenario composer"
             importlib.import_module("silisocs.studio.forms")
             self.phase = "Indexing workspace extensions"
@@ -146,20 +154,18 @@ def _build_assets(package: Path) -> dict[str, CachedAsset]:
             css_variables() + (package / "static" / "studio.css").read_text(encoding="utf-8"),
             "text/css",
         ),
+        # The analysis layer's shared rendering assets (see analysis.report):
+        # the vendored chart runtimes under stable names, and panels.js.
         "plotly.js": CachedAsset.build(
-            (package / "static" / "plotly.min.js").read_text(encoding="utf-8"),
-            "text/javascript",
+            (ASSETS_DIR / "plotly.min.js").read_text(encoding="utf-8"), "text/javascript"
         ),
         "cytoscape.js": CachedAsset.build(
-            (package / "static" / "cytoscape.min.js").read_text(encoding="utf-8"),
-            "text/javascript",
+            (ASSETS_DIR / "cytoscape.min.js").read_text(encoding="utf-8"), "text/javascript"
         ),
-        # Studio's own scripts: boot/shell/panels plus one module per page area.
-        # The vendored ``*.min.js`` bundles are served above under stable names.
+        # panels.js plus Studio's own scripts: boot/shell and one module per page area.
         **{
             path.name: CachedAsset.build(path.read_text(encoding="utf-8"), "text/javascript")
-            for path in sorted((package / "static").glob("*.js"))
-            if not path.name.endswith(".min.js")
+            for path in (ASSETS_DIR / "panels.js", *sorted((package / "static").glob("*.js")))
         },
         "manrope.woff2": CachedAsset.build_bytes(
             (package.parent / "design" / "fonts" / "manrope-latin-variable.woff2").read_bytes(),
@@ -309,7 +315,8 @@ def create_app(
     )
     plugin_pages = load_studio_pages()
     package = Path(__file__).resolve().parent
-    templates = Jinja2Templates(directory=str(package / "templates"))
+    # Studio's pages, plus the analysis layer's shared ``_output.html`` macro.
+    templates = Jinja2Templates(directory=[str(package / "templates"), str(ASSETS_DIR)])
     templates.env.globals["plugin_pages"] = plugin_pages
 
     token = auth_token or os.environ.get("STUDIO_AUTH_TOKEN") or secrets.token_urlsafe(32)

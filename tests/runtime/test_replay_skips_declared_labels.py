@@ -13,7 +13,7 @@ from silisocs.environments.backends.base import app_action
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.runtime.checkpointing import register_replay_mapper
-from silisocs.runtime.checkpointing.restore import SocialActionEventReplayRestore
+from silisocs.runtime.checkpointing.restore import RestoreContext, SocialActionEventReplayRestore
 from silisocs.runtime.types import ActionOutput, ToolCall
 
 
@@ -63,9 +63,11 @@ def test_an_old_log_with_recsys_diagnostic_rows_resumes(tmp_path: Path) -> None:
             "post",
         ]
         SocialActionEventReplayRestore().restore(
-            game_masters=[gm],
-            action_events_files=[_write_log(tmp_path / "a.jsonl", labels)],
-            checkpoint_step=1,
+            RestoreContext(
+                game_masters=[gm],
+                action_events_files=[_write_log(tmp_path / "a.jsonl", labels)],
+                checkpoint_step=1,
+            )
         )
         assert [action.tool_calls[0].name for _, action in gm.resolved] == ["create_tweet"]
     finally:
@@ -100,9 +102,11 @@ def test_a_strict_custom_mapper_never_sees_base_bookkeeping_rows(tmp_path: Path)
     gm = _GM(_Board(), "strict_board")
     labels = ["initialize", "recsys_update_skipped", "finish_action_episode", "peek", "shout"]
     SocialActionEventReplayRestore().restore(
-        game_masters=[gm],
-        action_events_files=[_write_log(tmp_path / "a.jsonl", labels)],
-        checkpoint_step=1,
+        RestoreContext(
+            game_masters=[gm],
+            action_events_files=[_write_log(tmp_path / "a.jsonl", labels)],
+            checkpoint_step=1,
+        )
     )
     assert seen == ["shout"]
     assert _Board.replay_skipped_labels() >= {"peek", "initialize", "finish_action_episode"}
@@ -113,9 +117,11 @@ def test_an_unknown_label_still_reaches_the_mapper(tmp_path: Path) -> None:
     try:
         with pytest.raises(ValueError, match="Unknown microblog action event label"):
             SocialActionEventReplayRestore().restore(
-                game_masters=[_GM(app, "twitter_like")],
-                action_events_files=[_write_log(tmp_path / "a.jsonl", ["teleport"])],
-                checkpoint_step=1,
+                RestoreContext(
+                    game_masters=[_GM(app, "twitter_like")],
+                    action_events_files=[_write_log(tmp_path / "a.jsonl", ["teleport"])],
+                    checkpoint_step=1,
+                )
             )
     finally:
         app.shutdown()

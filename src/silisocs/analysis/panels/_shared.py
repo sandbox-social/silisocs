@@ -4,19 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from silisocs.evaluations.vocabulary import (
-    EventSemantics,
-    event_semantics_for,
-    parse_event_semantics,
-)
+from silisocs.evaluations.run_artifact import RunArtifact
+from silisocs.evaluations.vocabulary import EventSemantics
 
 
 def _artifact_cache(artifact: Any) -> dict[Any, Any]:
-    """Return a per-artifact memo dict for run-constant capability resolution.
+    """Return a per-artifact memo dict for run-constant derived tables.
 
-    A backend's semantics are constant for the whole run, while the manifest
-    fallback would otherwise reparse them for every row. Falls back to a
-    throwaway dict if the artifact rejects the attribute.
+    Falls back to a throwaway dict if the artifact rejects the attribute.
     """
     cache = getattr(artifact, "_panel_capability_cache", None)
     if isinstance(cache, dict):
@@ -39,13 +34,8 @@ def episode_of(row: dict[str, Any]) -> int:
 
 
 def backend_types(artifact: Any) -> list[str]:
-    """Return the run's distinct backend types from its manifest GM layout."""
-    seen: list[str] = []
-    for game_master in getattr(artifact, "game_masters", []) or []:
-        backend_type = game_master.get("backend_type") if isinstance(game_master, dict) else None
-        if isinstance(backend_type, str) and backend_type not in seen:
-            seen.append(backend_type)
-    return seen
+    """Return the run's distinct backend types (see ``RunArtifact.backend_types``)."""
+    return list(artifact.backend_types) if isinstance(artifact, RunArtifact) else []
 
 
 def backend_type_for_event(row: dict[str, Any], artifact: Any) -> str:
@@ -54,38 +44,18 @@ def backend_type_for_event(row: dict[str, Any], artifact: Any) -> str:
     return str(row.get("backend_type") or "").strip()
 
 
-def _manifest_semantics(artifact: Any, backend_type: str) -> EventSemantics:
-    """Read semantics recorded for a backend that is unavailable in this process."""
-    for game_master in getattr(artifact, "game_masters", []) or []:
-        if not isinstance(game_master, dict) or game_master.get("backend_type") != backend_type:
-            continue
-        semantics = parse_event_semantics(game_master.get("event_semantics"))
-        if semantics.roles or semantics.fields or semantics.label_tags:
-            return semantics
-    return EventSemantics()
-
-
 def semantics_for_backend(artifact: Any, backend_type: str) -> EventSemantics:
-    """Resolve one backend's semantics: live declaration first, else the manifest."""
-    if not backend_type:
+    """Resolve one backend type's semantics through ``RunArtifact.semantics_for``."""
+    if not backend_type or not isinstance(artifact, RunArtifact):
         return EventSemantics()
-    cache = _artifact_cache(artifact)
-    cache_key = ("semantics", backend_type)
-    if cache_key in cache:
-        return cache[cache_key]
-    registered = event_semantics_for(backend_type)
-    result = (
-        registered
-        if (registered.roles or registered.fields or registered.label_tags)
-        else _manifest_semantics(artifact, backend_type)
-    )
-    cache[cache_key] = result
-    return result
+    return artifact.semantics_for("", backend_type=backend_type)
 
 
 def event_semantics_for_event(row: dict[str, Any], artifact: Any) -> EventSemantics:
-    """Resolve optional event semantics for an event's backend."""
-    return semantics_for_backend(artifact, backend_type_for_event(row, artifact))
+    """Resolve an event row's semantics (by its GM) through ``RunArtifact.semantics_for``."""
+    if not isinstance(artifact, RunArtifact):
+        return EventSemantics()
+    return artifact.semantics_for_event(row)
 
 
 def run_semantic_roles(artifact: Any) -> frozenset[str]:
@@ -95,9 +65,11 @@ def run_semantic_roles(artifact: Any) -> frozenset[str]:
     shown only when some backend here declares one of them, which is how a market
     run never renders a follow graph and a social run never renders a ledger.
     """
+    if not isinstance(artifact, RunArtifact):
+        return frozenset()
     roles: set[str] = set()
-    for backend_type in backend_types(artifact):
-        semantics = semantics_for_backend(artifact, backend_type)
+    for game_master in artifact.game_masters:
+        semantics = artifact.semantics_for(game_master.name)
         roles.update(role for role, labels in semantics.roles.items() if labels)
     return frozenset(roles)
 

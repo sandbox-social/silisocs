@@ -8,21 +8,13 @@ replacement for the Mastodon app in the simulation.
 from __future__ import annotations
 
 import dataclasses
-import logging
-import os
 from collections.abc import Mapping
 from typing import Any
 
 from silisocs.environments.backends.base import ActionResult, VisualizerSpec, app_action
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
-from silisocs.environments.backends.sqlite_state import (
-    restore_sqlite_database,
-    snapshot_sqlite_database,
-)
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
-
-_LOGGER = logging.getLogger(__name__)
 
 # Custom-mode verbs (ACTION TYPE: ...) and the action each performs.
 _REPOST = CustomVerb(
@@ -51,9 +43,8 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     """
 
     action_logger: Any = None
-    # Authoritative checkpoint state: full SQLite snapshot + user mapping.
-    provides_checkpoint_state = True
-    supports_checkpoint_branching = True
+    # The SQLite engine the inherited lifecycle builds over db_path (and checkpoints).
+    platform_class = TwitterLikePlatform
     # Setup and read rows this app logs (replay skips them).
     non_replayable_labels = frozenset(
         {"init_follow", "get_own_timeline", "get_trending", "do_nothing"}
@@ -82,14 +73,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     app_description: str = "TwitterLikeApp"
     db_path: str = "twitter_like.db"
     _platform: TwitterLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        super().__init__()
-        # Ensure the directory for the DB file exists (for output folder paths)
-        db_dir = os.path.dirname(self.db_path)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
-        self._platform = TwitterLikePlatform(self.db_path, use_queue=True)
 
     # ------------------------------------------------------------------ #
     # SocialBackendApp required interface
@@ -201,52 +184,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     def custom_verbs(self) -> Mapping[str, CustomVerb]:
         """Return the custom-mode verbs: post, reply, like, repost (retweet/boost)."""
         return _CUSTOM_VERBS
-
-    # ------------------------------------------------------------------ #
-    # Lifecycle and checkpoint state
-    # ------------------------------------------------------------------ #
-
-    def shutdown(self) -> None:
-        """Clean shutdown of the platform engine (idempotent)."""
-        self._platform.shutdown()
-
-    def get_state(self) -> dict[str, Any]:
-        """Return serializable backend state for checkpoints."""
-        return {
-            "db_snapshot_b64": snapshot_sqlite_database(self.db_path),
-            "user_mapping": dict(self._user_mapping),
-            "committed_events": self._committed_events_state(),
-        }
-
-    def set_state(self, state: dict[str, Any]) -> None:
-        """Restore backend state from a checkpoint payload."""
-        if not isinstance(state, Mapping):
-            raise TypeError("TwitterLikeApp checkpoint state must be a mapping.")
-        snapshot = state.get("db_snapshot_b64")
-        if not isinstance(snapshot, str) or not snapshot:
-            raise ValueError("TwitterLikeApp checkpoint state requires db_snapshot_b64.")
-        self._close_platform_for_restore()
-        restore_sqlite_database(self.db_path, snapshot)
-        self._platform = TwitterLikePlatform(self.db_path, use_queue=True)
-        user_mapping = state.get("user_mapping", {})
-        if not isinstance(user_mapping, Mapping):
-            raise TypeError("TwitterLikeApp checkpoint user_mapping must be a mapping.")
-        self._user_mapping = {str(k): str(v) for k, v in user_mapping.items()}
-        self._restore_committed_events(state.get("committed_events"))
-
-    def _close_platform_for_restore(self) -> None:
-        # Best-effort: the DB file is replaced right after this, so a failed
-        # shutdown must not abort the restore — but it must be visible, because
-        # a connection left open is exactly what corrupts the replacement.
-        try:
-            self._platform.shutdown()
-        except Exception:
-            _LOGGER.warning(
-                "Failed to shut down the twitter_like platform before checkpoint restore "
-                "of %s; open connections may interfere with the database replacement.",
-                self.db_path,
-                exc_info=True,
-            )
 
     # ------------------------------------------------------------------ #
     # @app_action methods

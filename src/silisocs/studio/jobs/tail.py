@@ -14,12 +14,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import resolve_event_files
+from silisocs.evaluations.action_events import EVENT_STREAMS as _STREAM_KEYS
+from silisocs.evaluations.action_events import resolve_stream_files, stream_name
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.runtime.execution.run_events import RUN_EVENTS_FILENAME
 from silisocs.studio.jobs.store import TERMINAL_STATUSES, JobStore
 
-EVENT_STREAMS = ("action", "exposure", "probe", "harness")
+# Short stream name the SSE events carry ("action", ...) -> its EVENT_STREAMS key.
+_STREAMS = {stream_name(key): key for key in _STREAM_KEYS}
+EVENT_STREAMS = tuple(_STREAMS)
 
 # Re-discovering event-log files stats the filesystem far more than the
 # incremental byte reads do, so it runs on this cadence, not every poll.
@@ -115,18 +118,18 @@ def _read_event_growth(
 
 
 def _event_stream_files(root: Path, stream: str, *, nested_runs: bool = False) -> list[Path]:
-    """A run's ``<stream>_events.jsonl`` logs; every replicate's for a study root."""
-    filename = f"{stream}_events.jsonl"
+    """A run's live logs of one stream; every replicate's for a study root."""
+    key = _STREAMS[stream]
     if not nested_runs:
-        return resolve_event_files(root, filename)
+        return resolve_stream_files(root, key)
     from silisocs.studio.catalog import run_directories  # noqa: PLC0415
 
     return [
-        path for run in sorted(run_directories(root)) for path in resolve_event_files(run, filename)
+        path for run in sorted(run_directories(root)) for path in resolve_stream_files(run, key)
     ]
 
 
-def _checkpoint_finished_step(root: Path) -> int:
+def checkpoint_finished_step(root: Path) -> int:
     """Highest episode index proven complete by a saved per-step checkpoint.
 
     Legacy fallback for runs predating ``run_events.jsonl``: a saved
@@ -295,7 +298,7 @@ class JobEventTail:
             events.append(self._step("step_started", self._started))
         # A saved per-step checkpoint completes an episode even when no later
         # episode has started — an interactive run holding at the boundary.
-        completed = _checkpoint_finished_step(root)
+        completed = checkpoint_finished_step(root)
         if completed > self._finished:
             self._finished = completed
             self._started = max(self._started, completed)

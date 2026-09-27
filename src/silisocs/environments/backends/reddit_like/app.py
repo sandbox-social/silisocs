@@ -8,8 +8,6 @@ replacement for the Mastodon app in the simulation.
 from __future__ import annotations
 
 import dataclasses
-import logging
-import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,13 +15,7 @@ from silisocs.environments.backends.base import ActionResult, VisualizerSpec, ap
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
 from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
-from silisocs.environments.backends.sqlite_state import (
-    restore_sqlite_database,
-    snapshot_sqlite_database,
-)
 from silisocs.runtime.types import SYSTEM_ACTOR
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def _vote_verb(action: str, target_type: str) -> CustomVerb:
@@ -88,9 +80,8 @@ class RedditLikeApp(PlatformBackedSocialApp):
     """
 
     action_logger: Any = None
-    # Authoritative checkpoint state: full SQLite snapshot + user mapping.
-    provides_checkpoint_state = True
-    supports_checkpoint_branching = True
+    # The SQLite engine the inherited lifecycle builds over db_path (and checkpoints).
+    platform_class = RedditLikePlatform
     # Setup and read rows this app logs (replay skips them).
     non_replayable_labels = frozenset(
         {
@@ -129,14 +120,6 @@ class RedditLikeApp(PlatformBackedSocialApp):
     db_path: str = "reddit_like.db"
     _platform: RedditLikePlatform = dataclasses.field(default=None, init=False, repr=False)  # type: ignore[assignment]
     _default_subreddit: str = dataclasses.field(default="general", init=False)
-
-    def __post_init__(self) -> None:
-        super().__init__()
-        # Ensure the directory for the DB file exists (for output folder paths)
-        db_dir = os.path.dirname(self.db_path)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
-        self._platform = RedditLikePlatform(self.db_path, use_queue=True)
 
     # ------------------------------------------------------------------ #
     # SocialBackendApp required interface
@@ -302,64 +285,14 @@ class RedditLikeApp(PlatformBackedSocialApp):
         return {"post": post, **_TARGETED_VERBS}
 
     # ------------------------------------------------------------------ #
-    # Lifecycle and checkpoint state
+    # Checkpoint state beside the database
     # ------------------------------------------------------------------ #
 
-    def shutdown(self) -> None:
-        """Clean shutdown of the platform engine."""
-        self._platform.shutdown()
+    def _extra_state(self) -> dict[str, Any]:
+        return {"default_subreddit": self._default_subreddit}
 
-    def get_state(self) -> dict[str, Any]:
-        """Return serializable backend state for checkpoints."""
-        return {
-            "db_snapshot_b64": snapshot_sqlite_database(self.db_path),
-            "user_mapping": dict(self._user_mapping),
-            "default_subreddit": self._default_subreddit,
-            "committed_events": self._committed_events_state(),
-        }
-
-    def set_state(self, state: dict[str, Any]) -> None:
-        """Restore backend state from a checkpoint payload."""
-        if not isinstance(state, Mapping):
-            raise TypeError("RedditLikeApp checkpoint state must be a mapping.")
-        snapshot = state.get("db_snapshot_b64")
-        if not isinstance(snapshot, str) or not snapshot:
-            raise ValueError("RedditLikeApp checkpoint state requires db_snapshot_b64.")
-        self._close_platform_for_restore()
-        restore_sqlite_database(self.db_path, snapshot)
-        self._platform = RedditLikePlatform(self.db_path, use_queue=True)
-        user_mapping = state.get("user_mapping", {})
-        if not isinstance(user_mapping, Mapping):
-            raise TypeError("RedditLikeApp checkpoint user_mapping must be a mapping.")
-        self._user_mapping = {str(k): str(v) for k, v in user_mapping.items()}
+    def _apply_extra_state(self, state: Mapping[str, Any]) -> None:
         self._default_subreddit = str(state.get("default_subreddit") or "general")
-        self._restore_committed_events(state.get("committed_events"))
-
-    def _close_platform_for_restore(self) -> None:
-        # Best-effort: the DB file is replaced right after this, so a failed close
-        # must not abort the restore — but it must be visible, because a connection
-        # left open is exactly what corrupts the replacement.
-        try:
-            local_conn = getattr(getattr(self._platform, "_local", None), "conn", None)
-            if local_conn is not None:
-                local_conn.close()
-                self._platform._local.conn = None
-        except Exception:
-            _LOGGER.warning(
-                "Failed to close the thread-local reddit_like connection before checkpoint "
-                "restore of %s.",
-                self.db_path,
-                exc_info=True,
-            )
-        try:
-            self._platform.shutdown()
-        except Exception:
-            _LOGGER.warning(
-                "Failed to shut down the reddit_like platform before checkpoint restore of %s; "
-                "open connections may interfere with the database replacement.",
-                self.db_path,
-                exc_info=True,
-            )
 
     # ------------------------------------------------------------------ #
     # @app_action methods — Core actions

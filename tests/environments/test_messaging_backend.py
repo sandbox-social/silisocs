@@ -92,10 +92,10 @@ def test_checkpoint_round_trips_messages_and_committed_mirror() -> None:
     _send(app, "Alex", "Blair", "before checkpoint")
     app.invoke_action_with_kwargs("BROADCAST", {"agent_name": "Blair", "text": "for everyone"})
 
-    payload = json.loads(json.dumps(app.get_state()))  # a real checkpoint is JSON
+    payload = json.loads(json.dumps(app.checkpoint_state()))  # a real checkpoint is JSON
     restored = MessagingApp()
     restored.action_logger = _Logger()
-    restored.set_state(payload)
+    restored.restore_checkpoint_state(payload)
 
     assert restored._participants == ["Alex", "Blair", "Casey"]
     assert "Alex -> You: before checkpoint" in restored.observe("Blair")

@@ -19,25 +19,12 @@ from silisocs.analysis.panel import (
 from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 from silisocs.runtime.class_loading import load_attr
 
-# Requirement names build_view can check against a run (Panel.requires may also
-# carry richer hints — e.g. a vocabulary name — that the shell ignores here).
-_FEATURE_PROBES = {
-    "action_events": RunArtifact.action_event_files,
-    "exposure_events": RunArtifact.exposure_event_files,
-    "probe_events": RunArtifact.probe_event_files,
-    "harness_events": RunArtifact.harness_event_files,
-}
-
 
 def missing_requirements(panel: type[Panel], artifact: RunArtifact | StudyArtifact) -> list[str]:
-    """Return the checkable panel requirements the artifact cannot satisfy."""
+    """Return the panel's required event streams (``requires``) the run did not record."""
     if not isinstance(artifact, RunArtifact):
         return []
-    return sorted(
-        name
-        for name in panel.requires
-        if name in _FEATURE_PROBES and not _FEATURE_PROBES[name](artifact)
-    )
+    return sorted(name for name in panel.requires if not artifact.event_files(name))
 
 
 def declared_skip_reason(panel: type[Panel], artifact: RunArtifact | StudyArtifact) -> str:

@@ -12,7 +12,6 @@ a study-level analysis layer, not here.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,38 +24,10 @@ from silisocs.evaluations.content_refs import (
 )
 from silisocs.evaluations.normalize import safe_int
 from silisocs.evaluations.run_artifact import RunArtifact, load_run
-from silisocs.evaluations.vocabulary import (
-    EventSemantics,
-    event_semantics_for,
-    parse_event_semantics,
-)
-
-
-def _semantics_resolver(artifact: RunArtifact) -> Callable[[str], EventSemantics]:
-    """backend_type -> its event semantics: the live declaration, else the run manifest."""
-    cache: dict[str, EventSemantics] = {}
-
-    def resolve(backend_type: str) -> EventSemantics:
-        if backend_type not in cache:
-            semantics = event_semantics_for(backend_type) if backend_type else EventSemantics()
-            if not (semantics.roles or semantics.fields or semantics.label_tags):
-                recorded = [
-                    gm.get("event_semantics")
-                    for gm in artifact.game_masters
-                    if isinstance(gm, dict) and gm.get("backend_type") == backend_type
-                ]
-                semantics = parse_event_semantics(recorded[0]) if recorded else semantics
-            cache[backend_type] = semantics
-        return cache[backend_type]
-
-    return resolve
-
-
-_Resolver = Callable[[str], EventSemantics]
 
 
 def _first_seen(
-    artifact: RunArtifact, semantics_for: _Resolver
+    artifact: RunArtifact,
 ) -> tuple[dict[str, dict[ContentRef, int]], dict[str, int]]:
     """Agent -> shown root ref -> first episode shown, and agent -> exposure count."""
     first_seen: dict[str, dict[ContentRef, int]] = defaultdict(dict)
@@ -68,7 +39,7 @@ def _first_seen(
         exposure_counts[agent] += 1
         episode = safe_int(event.get("episode"))
         backend_type = str(event.get("backend_type") or "")
-        semantics = semantics_for(backend_type)
+        semantics = artifact.semantics_for_event(event)
         seen = first_seen[agent]
         for post in event.get("posts") or []:
             if isinstance(post, dict) and post.get("id") is not None:
@@ -78,7 +49,7 @@ def _first_seen(
 
 
 def _action_refs(
-    artifact: RunArtifact, semantics_for: _Resolver
+    artifact: RunArtifact,
 ) -> list[tuple[str, int, set[ContentRef]]]:
     """Per action ``(agent, episode, refs)``: the content it created and engaged with.
 
@@ -93,7 +64,7 @@ def _action_refs(
             continue
         backend_type = str(event.get("backend_type") or "")
         label = str(event.get("label") or "")
-        semantics = semantics_for(backend_type)
+        semantics = artifact.semantics_for_event(event)
         parsed.append(
             (
                 str(event.get("source_user") or ""),
@@ -121,14 +92,13 @@ def exposure_action_join(run: RunArtifact | str | Path) -> dict[str, dict[str, A
     event semantics, so a reply to comment 3 never counts as engaging post 3.
     """
     artifact = run if isinstance(run, RunArtifact) else load_run(run)
-    semantics_for = _semantics_resolver(artifact)
-    first_seen, exposure_counts = _first_seen(artifact, semantics_for)
+    first_seen, exposure_counts = _first_seen(artifact)
 
     # Engagement counts only at or after the content was shown: an action before
     # any exposure (including the actor's own post, which may reach their feed
     # later) is not engagement WITH what they were shown.
     engaged: dict[str, set[ContentRef]] = defaultdict(set)
-    for agent, episode, refs in _action_refs(artifact, semantics_for):
+    for agent, episode, refs in _action_refs(artifact):
         seen = first_seen.get(agent, {})
         engaged[agent] |= {ref for ref in refs if ref in seen and seen[ref] <= episode}
 

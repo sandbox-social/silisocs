@@ -18,6 +18,10 @@ from silisocs.studio.scenario_repository import ScenarioRepository
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from silisocs.studio.state import StudioState
 
+#: The launch override that holds an interactive run before episode 0. The job
+#: manager reads it back from the argv to know a not-yet-started run is held.
+START_PAUSED_OVERRIDE = "sim.engine.control.start_paused=true"
+
 
 class ScenarioNotFoundError(ValueError):
     """Raised when a launch names a scenario absent from the repository."""
@@ -183,7 +187,7 @@ def apply_interactive(
     control_overrides = [
         "sim.engine.control.built_in=control_file",
         f"sim.engine.control.control_file={hydra_path(control_path)}",
-        f"sim.engine.control.start_paused={'true' if start_paused else 'false'}",
+        START_PAUSED_OVERRIDE if start_paused else "sim.engine.control.start_paused=false",
     ]
     # Interactive runs checkpoint per step (unless the payload says otherwise):
     # a paused or ended run must be resume-stable, and the saved checkpoint is

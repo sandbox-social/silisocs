@@ -68,7 +68,10 @@ def test_load_run_manifest_backed(tmp_path: Path) -> None:
     assert artifact.status == "success"
     assert artifact.scenario == "demo"  # manifest wins over sim_metrics meta
     assert (artifact.seed, artifact.num_agents, artifact.num_steps) == (7, 3, 5)
-    assert artifact.game_masters == [{"name": "social", "backend_type": "twitter_like"}]
+    assert [(gm.name, gm.backend_type) for gm in artifact.game_masters] == [
+        ("social", "twitter_like")
+    ]
+    assert artifact.backend_types == ["twitter_like"]
     assert artifact.llm_usage == {"totals": {"total_tokens": 42}, "estimated_cost_usd": 0.5}
     assert artifact.health["agent_turn_failures"] == 1
     assert artifact.provenance == {"git_commit": "abc123"}

@@ -438,7 +438,7 @@ class ComponentGameMaster(BaseGameMaster):
             state["backend"] = {
                 "backend_type": self.backend_type,
                 "backend_class": _class_id(self.backend),
-                "state": self.backend.get_state(),
+                "state": self.backend.checkpoint_state(),
             }
         return state
 
@@ -482,7 +482,7 @@ class ComponentGameMaster(BaseGameMaster):
         backend_state = backend_payload.get("state")
         if not isinstance(backend_state, Mapping):
             raise TypeError("Game master checkpoint backend.state must be a mapping.")
-        self.backend.set_state(dict(backend_state))
+        self.backend.restore_checkpoint_state(backend_state)
 
     def _restore_component_state(self, key: Any, component: Any, value: Any, expected: Any) -> None:
         """Restore one component's checkpoint state (``expected``: its saved class id)."""

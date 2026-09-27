@@ -19,6 +19,7 @@ The callers differ only in failure mode, which is the ``error`` parameter:
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, overload
 
@@ -171,3 +172,89 @@ def resolve_scenarios(
     if not scenarios and error is not None:
         raise error("No scenarios found. Set study.scenarios or run_defaults.scenario")
     return scenarios
+
+
+@dataclass(frozen=True)
+class MatrixCell:
+    """One planned (hypothesis, condition, scenario, seed) run of a study matrix.
+
+    ``reused_source`` is set for a ``reuse_existing`` condition's run (it lives at
+    that external source); ``custom_output`` marks a cell whose run directory an
+    ``output_root_override`` or ``working_directory`` moves off the default layout,
+    so a projection that only knows :func:`default_run_dir` cannot locate it.
+    """
+
+    hypothesis: str
+    condition: str
+    scenario: str | None
+    seed: Any
+    reused_source: str | None = None
+    custom_output: bool = False
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _reuse_cells(
+    hypothesis_id: str, condition_id: str, condition: dict[str, Any]
+) -> list[MatrixCell]:
+    runs = _mapping(condition.get("reuse")).get("runs")
+    return [
+        MatrixCell(
+            str(hypothesis_id),
+            str(condition_id),
+            ref.get("scenario"),
+            ref.get("seed"),
+            reused_source=str(ref.get("source") or ""),
+        )
+        for ref in (runs if isinstance(runs, list) else [])
+        if isinstance(ref, dict)
+    ]
+
+
+def matrix_cells(definition: dict[str, Any] | None) -> list[MatrixCell]:
+    """Tolerantly enumerate the runs a ``study.yaml`` definition declares.
+
+    The one projection of an authored study onto its run matrix for readers that
+    only have the definition (no ``generated/plan.json``): the Studio run count and
+    :attr:`~silisocs.evaluations.run_artifact.StudyArtifact.progress`. Honors
+    per-condition ``scenarios``/``seeds``/``seed``/``seed_repeats``, study
+    ``scenarios``/``base_scenarios`` and ``run_defaults.scenario``; a condition whose
+    seeds cannot be resolved contributes no cells rather than raising.
+    """
+    definition = _mapping(definition)
+    meta = _mapping(definition.get("study"))
+    run_defaults = _mapping(meta.get("run_defaults"))
+    base_scenarios = resolve_scenarios(meta, run_defaults) or ["default"]
+    default_override = run_defaults.get("output_root_override")
+    cells: list[MatrixCell] = []
+    for hypothesis_id, hypothesis in _mapping(definition.get("hypotheses")).items():
+        for condition_id, raw_condition in _mapping(_mapping(hypothesis).get("conditions")).items():
+            condition = _mapping(raw_condition)
+            execution = _mapping(condition.get("execution"))
+            if str(execution.get("mode", "run")) == "reuse_existing":
+                cells.extend(_reuse_cells(hypothesis_id, condition_id, condition))
+                continue
+            # A working_directory moves the default layout with the run's cwd, so
+            # it makes the path as unknown here as an override does.
+            custom_output = bool(
+                condition.get(
+                    "output_root_override",
+                    execution.get("output_root_override", default_override),
+                )
+                or condition.get("working_directory", run_defaults.get("working_directory"))
+            )
+            scenarios = string_list("condition.scenarios", condition.get("scenarios"))
+            for scenario in scenarios or base_scenarios:
+                cells.extend(
+                    MatrixCell(
+                        str(hypothesis_id),
+                        str(condition_id),
+                        scenario,
+                        seed,
+                        custom_output=custom_output,
+                    )
+                    for seed in resolve_seeds(run_defaults, condition) or []
+                )
+    return cells

@@ -15,13 +15,7 @@ from silisocs.environments.gm.components.social_media.initialize import (
     SocialMediaGameMasterInitializer,
 )
 from silisocs.initialization.context import InitializationContext
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs as _instantiate_with_supported_kwargs,
-)
-from silisocs.runtime.class_loading import (
-    load_class as _load_class,
-)
-from silisocs.runtime.class_loading import slot_parts
+from silisocs.runtime.class_loading import build_slot
 
 # The GM-owned initializers are GM components and live beside them; re-exported here
 # for their historical import path.
@@ -88,26 +82,15 @@ def build_game_master_initializer_strategy(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> GameMasterInitializerStrategy:
     """Build the engine-level GM initialization strategy."""
-    built_in, class_path, params = slot_parts(slot_cfg or {})
-    if class_path:
-        strategy = _instantiate_with_supported_kwargs(_load_class(class_path), params)
-    else:
-        built_in = built_in or "default"
-        built_ins: dict[str, type[GameMasterInitializerStrategy]] = {
+    strategy: GameMasterInitializerStrategy = build_slot(
+        slot_cfg,
+        built_ins={
             "default": DefaultGameMasterInitializerStrategy,
             "none": NoOpGameMasterInitializerStrategy,
-            "disabled": NoOpGameMasterInitializerStrategy,
-        }
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(
-                f"Unknown sim.initialization.game_masters built_in '{built_in}'. "
-                f"Available: {options}"
-            )
-        strategy = _instantiate_with_supported_kwargs(built_ins[built_in], params)
-    if not isinstance(strategy, GameMasterInitializerStrategy):
-        raise TypeError(
-            "Game-master initialization strategy must subclass "
-            "silisocs.initialization.game_masters.runtime.GameMasterInitializerStrategy"
-        )
+        },
+        aliases={"disabled": "none"},
+        default="default",
+        base=GameMasterInitializerStrategy,
+        config_path="sim.initialization.game_masters",
+    )
     return strategy

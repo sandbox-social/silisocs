@@ -12,12 +12,17 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import pytest
 from omegaconf import OmegaConf
 
 from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
 from silisocs.environments.gm.game_master import ComponentGameMaster
-from silisocs.runtime.checkpointing import CheckpointRestoreStrategy, run_checkpoint_restores
+from silisocs.runtime.checkpointing import (
+    CheckpointRestoreStrategy,
+    RestoreContext,
+    run_checkpoint_restores,
+)
 from silisocs.runtime.construction.engines import _build_step_strategy, build_engine
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.policies.steps import (
@@ -88,62 +93,41 @@ def test_custom_class_path_strategy_without_chains_field_is_unaffected() -> None
 
 
 class _ChainsAwareStrategy(CheckpointRestoreStrategy):
-    """Declares flow_chains -> must receive the resolved topology."""
+    """Reads the resolved topology off the restore context."""
 
     def __init__(self) -> None:
         self.seen: Any = "unset"
 
-    def restore(self, *, flow_chains=None, **_: Any) -> None:
-        self.seen = flow_chains
+    def restore(self, context: RestoreContext) -> None:
+        self.seen = context.flow_chains
 
 
-class _LegacyStrategy(CheckpointRestoreStrategy):
-    """Pre-dates flow_chains and declares neither it nor **_ -> must not break."""
-
-    def __init__(self) -> None:
-        self.called = False
-
-    def restore(  # type: ignore[override]  # deliberately legacy: no flow_chains/**_
-        self,
-        *,
-        game_masters,
-        action_events_files,
-        checkpoint_step,
-        authoritative_gm_names=frozenset(),
-    ) -> None:
-        del game_masters, action_events_files, checkpoint_step, authoritative_gm_names
-        self.called = True
-
-
-def test_run_checkpoint_restores_passes_flow_chains_to_aware_strategy(tmp_path) -> None:
+def test_run_checkpoint_restores_passes_flow_chains_to_strategy(tmp_path) -> None:
     strategy = _ChainsAwareStrategy()
     chains = {"social": ["audit_gm", "social_gm"]}
     run_checkpoint_restores(
-        game_masters=[_Entity("gm")],
+        RestoreContext(
+            game_masters=[_Entity("gm")],
+            action_events_files=[tmp_path / "x.jsonl"],
+            checkpoint_step=1,
+            flow_chains=chains,
+        ),
         default_strategy=strategy,
         per_gm_strategies={},
-        action_events_files=[tmp_path / "x.jsonl"],
-        checkpoint_step=1,
-        authoritative_gm_names=frozenset(),
-        flow_chains=chains,
     )
     assert strategy.seen == chains
 
 
-def test_run_checkpoint_restores_tolerates_strategy_without_flow_chains(tmp_path) -> None:
-    # A custom strategy whose restore() signature predates flow_chains is called
-    # without it instead of raising TypeError.
-    strategy = _LegacyStrategy()
-    run_checkpoint_restores(
-        game_masters=[_Entity("gm")],
-        default_strategy=strategy,
-        per_gm_strategies={},
-        action_events_files=[tmp_path / "x.jsonl"],
-        checkpoint_step=1,
-        authoritative_gm_names=frozenset(),
-        flow_chains={"social": ["gm"]},
-    )
-    assert strategy.called
+def test_keyword_signature_restore_strategy_is_refused_with_migration_hint() -> None:
+    # The pre-RestoreContext keyword signature fails when the class is defined,
+    # naming the replacement, instead of being signature-sniffed at call time.
+    with pytest.raises(TypeError, match=r"def restore\(self, context: RestoreContext\)"):
+
+        class _LegacyStrategy(CheckpointRestoreStrategy):
+            def restore(  # type: ignore[override]  # deliberately the removed signature
+                self, *, game_masters, action_events_files, checkpoint_step
+            ) -> None:
+                del game_masters, action_events_files, checkpoint_step
 
 
 class _GenericApp(BackendApp):

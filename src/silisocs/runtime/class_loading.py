@@ -6,7 +6,8 @@ it with only the kwargs it accepts is the identical operation behind every
 providers, checkpoint strategies, and the agent/GM/simulation initializers. This leaf
 module is the one home for it so the seam behaves the same everywhere: the same loud
 "unsupported config param" error naming the offending keys, the target, and the config
-block they came from.
+block they came from. :func:`build_slot` / :func:`slot_class` are the one resolution
+rule for every ``{built_in | class_path, params}`` slot built on top of it.
 
 It is a leaf: it imports only the standard library and the bottom-layer
 ``silisocs.exceptions``, so any layer can depend on it without an import cycle.
@@ -235,3 +236,94 @@ def instantiate_with_supported_kwargs(
 
 def _at(config_path: str | None) -> str:
     return f" (configured at {config_path})" if config_path else ""
+
+
+def slot_class(
+    slot: Any,
+    *,
+    built_ins: Mapping[str, type[Any] | str],
+    base: type[Any] | None,
+    config_path: str,
+    default: str | None = None,
+    aliases: Mapping[str, str] | None = None,
+) -> type[Any]:
+    """Resolve a ``{built_in | class_path, params}`` slot to its class, without building it.
+
+    The one resolution rule every slot shares: a ``class_path`` wins and is imported;
+    otherwise ``built_in`` (``default`` when blank) is looked up in ``built_ins`` (a
+    class, or a dotted path imported on first use to keep heavy built-ins lazy), with
+    ``aliases`` mapping alternate spellings (e.g. ``disabled`` -> ``none``) onto one
+    entry. An unknown name raises a ``ConfigurationError`` listing the options at
+    ``config_path``; a resolved class that does not subclass ``base`` raises a
+    ``TypeError`` (``base=None`` for a structural ``Protocol`` role, checked by use).
+    """
+    built_in, class_path, _ = slot_parts(slot if slot is not None else {})
+    if class_path:
+        try:
+            cls = load_class(class_path, what=f"class ({config_path}.class_path)")
+        except (ImportError, AttributeError) as exc:
+            raise ConfigurationError(
+                f"Could not import {config_path}.class_path {class_path!r}: {exc}"
+            ) from exc
+    else:
+        name = built_in or (default or "")
+        name = (aliases or {}).get(name, name)
+        if name not in built_ins:
+            options = ", ".join(sorted({*built_ins, *(aliases or {})}))
+            raise ConfigurationError(
+                f"Unknown {config_path}.built_in {built_in or name!r}. Available: {options}. "
+                f"Set {config_path}.class_path for a custom class."
+            )
+        target = built_ins[name]
+        cls = load_class(target) if isinstance(target, str) else target
+    if base is not None and not issubclass(cls, base):
+        raise TypeError(
+            f"{config_path}.class_path {class_path!r} ({describe_target(cls)}) must subclass "
+            f"{base.__name__} ({describe_target(base)})."
+        )
+    return cls
+
+
+def build_slot(
+    slot: Any,
+    *,
+    built_ins: Mapping[str, type[Any] | str],
+    base: type[Any] | None,
+    config_path: str,
+    default: str | None = None,
+    aliases: Mapping[str, str] | None = None,
+    runtime_kwargs: Mapping[str, Any] | None = None,
+) -> Any:
+    """Resolve and instantiate a ``{built_in | class_path, params}`` slot.
+
+    Resolution is :func:`slot_class`. ``params`` are the user's strict constructor
+    arguments (an unknown key fails naming ``<config_path>.params``);
+    ``runtime_kwargs`` are framework-supplied and passed only where the class declares
+    them, so a custom class names just what it needs. A ``params`` key that collides
+    with a runtime kwarg is refused rather than silently shadowing it. A class may
+    declare ``retired_params: ClassVar[Mapping[str, str]]`` (removed param -> migration
+    hint); configuring one fails with that hint instead of the generic error.
+    """
+    cls = slot_class(
+        slot,
+        built_ins=built_ins,
+        base=base,
+        config_path=config_path,
+        default=default,
+        aliases=aliases,
+    )
+    _, _, params = slot_parts(slot if slot is not None else {})
+    params_path = f"{config_path}.params"
+    retired = getattr(cls, "retired_params", None) or {}
+    hits = sorted(set(params) & set(retired))
+    if hits:
+        raise ConfigurationError(f"{params_path}.{hits[0]} was removed: {retired[hits[0]]}.")
+    injected = dict(runtime_kwargs or {})
+    clashes = sorted(set(params) & set(injected))
+    if clashes:
+        raise ConfigurationError(
+            f"{params_path} {clashes} are supplied by the runtime and cannot be configured."
+        )
+    return instantiate_with_supported_kwargs(
+        cls, {**injected, **params}, strict_keys=params.keys(), config_path=params_path
+    )

@@ -7,19 +7,12 @@ from typing import Any, ClassVar
 
 from silisocs.agents.base_agent import Agent
 from silisocs.environments.backends.social.app import backend_post_call
-from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation.seed_posts import (
     SeedPostProvider,
     build_seed_post_provider,
 )
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs as _instantiate_with_supported_kwargs,
-)
-from silisocs.runtime.class_loading import (
-    load_class as _load_class,
-)
-from silisocs.runtime.class_loading import slot_parts
+from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import ActionOutput
 
@@ -28,8 +21,8 @@ class SimulationInitializer:
     """Base class for engine-owned simulation initialization."""
 
     # Params this initializer no longer takes, each mapped to its migration hint.
-    # ``build_simulation_initializer`` refuses them with that hint instead of the
-    # generic "unsupported param" error.
+    # ``build_slot`` refuses them with that hint instead of the generic
+    # "unsupported param" error.
     retired_params: ClassVar[Mapping[str, str]] = {}
 
     def initialize(
@@ -105,41 +98,18 @@ def build_simulation_initializer(
     slot_cfg: Mapping[str, Any] | None = None,
 ) -> SimulationInitializer:
     """Build a simulation initializer from ``sim.initialization.simulation`` config."""
-    built_in, class_path, params = slot_parts(slot_cfg or {})
-    if class_path:
-        cls = _load_class(class_path)
-    else:
-        built_in = built_in or "none"
-        built_ins: dict[str, type[SimulationInitializer]] = {
+    initializer: SimulationInitializer = build_slot(
+        slot_cfg,
+        built_ins={
             "none": NoOpSimulationInitializer,
-            "disabled": NoOpSimulationInitializer,
             "seed_posts": SeedPostsSimulationInitializer,
-        }
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(
-                f"Unknown sim.initialization.simulation built_in '{built_in}'. Available: {options}"
-            )
-        cls = built_ins[built_in]
-    _reject_retired_params(cls, params)
-    initializer = _instantiate_with_supported_kwargs(
-        cls, params, config_path="sim.initialization.simulation.params"
+        },
+        aliases={"disabled": "none"},
+        default="none",
+        base=SimulationInitializer,
+        config_path="sim.initialization.simulation",
     )
-    if not isinstance(initializer, SimulationInitializer):
-        raise TypeError(
-            "Simulation initializer must subclass "
-            "silisocs.initialization.simulation.runtime.SimulationInitializer"
-        )
     return initializer
-
-
-def _reject_retired_params(cls: type[Any], params: Mapping[str, Any]) -> None:
-    retired = dict(getattr(cls, "retired_params", {}) or {})
-    hits = sorted(set(params) & set(retired))
-    if hits:
-        raise ConfigurationError(
-            f"sim.initialization.simulation.params.{hits[0]} was removed: {retired[hits[0]]}."
-        )
 
 
 def _owning_game_master(

@@ -148,15 +148,9 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
         logger.debug("recsys %s (step_count=%s): %s", event, self._step_count, data)
 
     def _current_episode(self) -> int | None:
-        """Return current engine episode index when available."""
-        action_logger = getattr(self.backend, "action_logger", None)
-        episode_idx = getattr(action_logger, "episode_idx", None)
-        if episode_idx is None:
-            return None
-        try:
-            return int(episode_idx)
-        except (TypeError, ValueError):
-            return None
+        """Return the backend's stamped episode index (``None`` before stamping)."""
+        episode: int | None = getattr(self.backend, "episode_index", None)
+        return episode
 
     def update(
         self,

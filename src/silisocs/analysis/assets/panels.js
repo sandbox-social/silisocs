@@ -3,7 +3,7 @@
  * A PanelOutput (figure / table / markdown / html / grid) is rendered in
  * exactly two places in this codebase, and this is one of them:
  *
- *   1. SERVER — `studio/templates/_output.html` (`render_output` macro).
+ *   1. SERVER — `analysis/assets/_output.html` (`render_output` macro).
  *      Used for first paint of the run and study pages, and by the static
  *      report exporter (`silisocs.analysis.report`), which renders through the
  *      very same macro rather than a third copy.

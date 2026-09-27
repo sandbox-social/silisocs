@@ -9,20 +9,42 @@ the authoritative description of the run.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from silisocs.evaluations.study_matrix import (
-    default_run_dir,
-    resolve_scenarios,
-    resolve_seeds,
-    string_list,
+from silisocs.evaluations.action_events import (
+    EVENT_STREAMS,
+    LIVE_STREAM_RESOLVERS,
+    RUN_ARTIFACT_FILES,
 )
-from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
+from silisocs.evaluations.study_matrix import (
+    STUDIES_ROOT,
+    MatrixCell,
+    default_run_dir,
+    matrix_cells,
+)
+from silisocs.evaluations.vocabulary import (
+    HEALTH_COUNTERS,
+    EventSemantics,
+    RunStatus,
+    event_semantics_for,
+    parse_event_semantics,
+)
+
+__all__ = [
+    "GameMasterRecord",
+    "RunArtifact",
+    "RunStatus",
+    "StudyArtifact",
+    "iter_jsonl",
+    "load_run",
+    "load_study",
+]
 
 # NOTE: iterate HEALTH_COUNTERS at use time — it is a live registry
 # (register_health_counter), so an import-time snapshot would miss plugins.
@@ -52,22 +74,109 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+@dataclass(frozen=True)
+class GameMasterRecord:
+    """One game master as the run manifest records it (``game_masters[]``).
+
+    ``database`` is resolved against the run directory (``None`` for a backend
+    without one); ``event_semantics`` is the vocabulary the backend declared when
+    the run was written. Consumers read these fields instead of the raw dict.
+    """
+
+    name: str
+    backend_type: str
+    database: Path | None = None
+    supports_checkpoint_branching: bool = False
+    backend_class_path: str | None = None
+    visualizer: Mapping[str, Any] | None = None
+    event_semantics: EventSemantics = field(default_factory=EventSemantics)
+
+    @classmethod
+    def from_manifest(cls, raw: Mapping[str, Any], run_dir: Path) -> GameMasterRecord:
+        """Build a record from one manifest ``game_masters`` entry (lenient)."""
+        database = raw.get("database")
+        db_path = Path(database) if isinstance(database, str) and database else None
+        if db_path is not None and not db_path.is_absolute():
+            db_path = run_dir / db_path
+        visualizer = raw.get("visualizer")
+        class_path = raw.get("backend_class_path")
+        return cls(
+            name=str(raw.get("name") or ""),
+            backend_type=str(raw.get("backend_type") or "").strip(),
+            database=db_path,
+            supports_checkpoint_branching=bool(raw.get("supports_checkpoint_branching")),
+            backend_class_path=str(class_path) if class_path else None,
+            visualizer=visualizer if isinstance(visualizer, Mapping) else None,
+            event_semantics=parse_event_semantics(raw.get("event_semantics")),
+        )
+
+
+def _declares_anything(semantics: EventSemantics) -> bool:
+    return bool(semantics.roles or semantics.fields or semantics.label_tags)
+
+
 class RunArtifact:
     """A manifest-backed run with streaming access to its indexed event logs."""
 
     def __init__(self, run_dir: Path, manifest: dict[str, Any]) -> None:
         self.run_dir = run_dir
         self.manifest = manifest
+        self._semantics: dict[tuple[str, str], EventSemantics] = {}
+
+    # ---- named artifacts --------------------------------------------------
+
+    def artifact_path(self, key: str) -> Path | None:
+        """The run's file (or directory) for a manifest artifact key, or None.
+
+        ``key`` is one of :data:`RUN_ARTIFACT_FILES` (``effective_config``,
+        ``sim_metrics``, ``run_stats``, ``prompts_and_responses``,
+        ``checkpoints``); an unknown key raises. A finished run answers from its
+        manifest index; a RUNNING run's provisional index predates the files it
+        writes later, so its conventional location is checked live. Returns None
+        when the run did not record (or no longer has) the artifact.
+        """
+        if key not in RUN_ARTIFACT_FILES:
+            known = ", ".join(sorted(RUN_ARTIFACT_FILES))
+            raise KeyError(f"Unknown run artifact {key!r}; expected one of: {known}")
+        if self.status == RunStatus.RUNNING:
+            listed: Any = RUN_ARTIFACT_FILES[key]
+        else:
+            artifacts = self.manifest.get("artifacts")
+            listed = artifacts.get(key) if isinstance(artifacts, dict) else None
+        if not isinstance(listed, str) or not listed:
+            return None
+        path = self.run_dir / listed
+        return path if path.exists() else None
+
+    @cached_property
+    def effective_config(self) -> dict[str, Any] | None:
+        """The run's resolved ``effective_config.yaml``, or None when absent/malformed."""
+        path = self.artifact_path("effective_config")
+        if path is None:
+            return None
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return None
+        return data if isinstance(data, dict) else None
 
     @cached_property
     def metrics(self) -> dict[str, Any] | None:
         """The run's ``sim_metrics.json`` payload, or None when absent/malformed."""
-        return _load_json(self.run_dir / "sim_metrics.json")
+        path = self.artifact_path("sim_metrics")
+        return _load_json(path) if path is not None else None
+
+    # ---- manifest fields --------------------------------------------------
 
     @property
     def status(self) -> str | None:
-        """Return the manifest's run status."""
+        """Return the manifest's run status (compare against :class:`RunStatus`)."""
         return self.manifest.get("status")
+
+    @property
+    def is_complete(self) -> bool:
+        """Whether the run finished successfully (its manifest says ``success``)."""
+        return self.status == RunStatus.SUCCESS
 
     @property
     def scenario(self) -> str | None:
@@ -89,11 +198,55 @@ class RunArtifact:
     def llm_name(self) -> str | None:
         return self.manifest.get("llm_name")
 
-    @property
-    def game_masters(self) -> list[dict[str, Any]]:
-        """Return the manifest's ``[{name, backend_type}]`` layout."""
+    @cached_property
+    def game_masters(self) -> list[GameMasterRecord]:
+        """The run's game masters, as recorded in the manifest."""
         layout = self.manifest.get("game_masters")
-        return layout if isinstance(layout, list) else []
+        return [
+            GameMasterRecord.from_manifest(raw, self.run_dir)
+            for raw in (layout if isinstance(layout, list) else [])
+            if isinstance(raw, Mapping)
+        ]
+
+    @property
+    def backend_types(self) -> list[str]:
+        """The run's distinct backend types, in game-master order."""
+        return list(dict.fromkeys(gm.backend_type for gm in self.game_masters if gm.backend_type))
+
+    def game_master(self, name: str) -> GameMasterRecord | None:
+        """The recorded game master named ``name``, or None."""
+        return next((gm for gm in self.game_masters if gm.name == name), None)
+
+    def semantics_for(self, gm_name: str, *, backend_type: str = "") -> EventSemantics:
+        """The event semantics of the backend behind one game master.
+
+        Event rows carry ``gm_name`` (and ``backend_type``), so this is keyed by
+        the GM — two ``type: custom`` backends in one run keep their own
+        vocabularies. The semantics recorded in the manifest win (they describe
+        the backend exactly as it ran); when the run recorded none — a provisional
+        manifest, an older run — the live registry for the backend type answers.
+        ``backend_type`` locates the GM when ``gm_name`` is unknown (rows written
+        before GMs were named). Cached per artifact.
+        """
+        key = (str(gm_name or ""), str(backend_type or "").strip())
+        cached = self._semantics.get(key)
+        if cached is not None:
+            return cached
+        record = self.game_master(key[0]) if key[0] else None
+        if record is None and key[1]:
+            record = next((gm for gm in self.game_masters if gm.backend_type == key[1]), None)
+        semantics = record.event_semantics if record is not None else EventSemantics()
+        live_type = record.backend_type if record is not None else key[1]
+        if not _declares_anything(semantics) and live_type:
+            semantics = event_semantics_for(live_type)
+        self._semantics[key] = semantics
+        return semantics
+
+    def semantics_for_event(self, row: Mapping[str, Any]) -> EventSemantics:
+        """The event semantics for one event row (by its ``gm_name``/``backend_type``)."""
+        return self.semantics_for(
+            str(row.get("gm_name") or ""), backend_type=str(row.get("backend_type") or "")
+        )
 
     @property
     def action_labels(self) -> list[str]:
@@ -103,10 +256,8 @@ class RunArtifact:
         so a label one replicate never used reads 0 there instead of missing.
         """
         labels: set[str] = set()
-        for layout in self.game_masters:
-            semantics = layout.get("event_semantics") if isinstance(layout, dict) else None
-            declared = semantics.get("labels") if isinstance(semantics, dict) else None
-            labels.update(declared or ())
+        for gm in self.game_masters:
+            labels.update(self.semantics_for(gm.name).label_tags)
         return sorted(labels)
 
     @property
@@ -145,50 +296,58 @@ class RunArtifact:
 
     # ---- event logs -------------------------------------------------------
 
-    def _event_files(self, manifest_key: str) -> list[Path]:
-        if self.status == "running":
-            # A provisional manifest indexes a run still writing its logs: its
-            # artifact list is a stale snapshot from launch time, so discover
-            # the stream files live (same resolvers the final manifest uses).
-            from silisocs.evaluations.action_events import LIVE_STREAM_RESOLVERS
+    def event_files(self, stream: str) -> list[Path]:
+        """The log files of one :data:`EVENT_STREAMS` stream (e.g. ``action_events``).
 
-            resolver = LIVE_STREAM_RESOLVERS.get(manifest_key)
-            return resolver(self.run_dir) if resolver else []
+        A finished run answers from its manifest index (a listed file that is
+        missing raises). A RUNNING run's provisional manifest is a stale
+        launch-time snapshot, so its stream files are discovered live with the
+        same resolvers the final manifest uses. An unknown stream raises.
+        """
+        if stream not in EVENT_STREAMS:
+            known = ", ".join(EVENT_STREAMS)
+            raise KeyError(f"Unknown event stream {stream!r}; expected one of: {known}")
+        if self.status == RunStatus.RUNNING:
+            return LIVE_STREAM_RESOLVERS[stream](self.run_dir)
         artifacts = self.manifest.get("artifacts")
-        listed = artifacts.get(manifest_key) if isinstance(artifacts, dict) else None
+        listed = artifacts.get(stream) if isinstance(artifacts, dict) else None
         if not isinstance(listed, list):
             return []
         files = [self.run_dir / entry for entry in listed if isinstance(entry, str)]
         missing = [path for path in files if not path.is_file()]
         if missing:
             raise FileNotFoundError(
-                f"Run manifest references missing {manifest_key} artifact: {missing[0]}"
+                f"Run manifest references missing {stream} artifact: {missing[0]}"
             )
         return files
 
+    def iter_events(self, stream: str) -> Iterator[dict[str, Any]]:
+        """Stream the rows of one :data:`EVENT_STREAMS` stream from disk."""
+        return iter_jsonl(self.event_files(stream))
+
     def action_event_files(self) -> list[Path]:
-        return self._event_files("action_events")
+        return self.event_files("action_events")
 
     def exposure_event_files(self) -> list[Path]:
-        return self._event_files("exposure_events")
+        return self.event_files("exposure_events")
 
     def probe_event_files(self) -> list[Path]:
-        return self._event_files("probe_events")
+        return self.event_files("probe_events")
 
     def harness_event_files(self) -> list[Path]:
-        return self._event_files("harness_events")
+        return self.event_files("harness_events")
 
     def iter_actions(self) -> Iterator[dict[str, Any]]:
-        return iter_jsonl(self.action_event_files())
+        return self.iter_events("action_events")
 
     def iter_exposures(self) -> Iterator[dict[str, Any]]:
-        return iter_jsonl(self.exposure_event_files())
+        return self.iter_events("exposure_events")
 
     def iter_probes(self) -> Iterator[dict[str, Any]]:
-        return iter_jsonl(self.probe_event_files())
+        return self.iter_events("probe_events")
 
     def iter_harness_events(self) -> Iterator[dict[str, Any]]:
-        return iter_jsonl(self.harness_event_files())
+        return self.iter_events("harness_events")
 
     # Materialized views of the streams above, parsed once per artifact.
     #
@@ -291,72 +450,56 @@ class StudyArtifact:
 
     @cached_property
     def progress(self) -> list[dict[str, Any]]:
-        """Project the declared condition matrix onto run completion markers.
+        """One ``{hypothesis, condition, scenario, seed, status, run_dir}`` row per planned run.
 
-        Enumerates the (hypothesis, condition, scenario, seed) matrix the *runner*
-        actually produces: seeds from condition/run-default ``seeds``/``seed``/
-        ``seed_repeats`` (not only ``seed_start``+``seed_repeats``), scenarios from
-        condition ``scenarios`` else study ``scenarios``/``base_scenarios``/
-        run-default ``scenario``. Cases whose on-disk path this projection cannot
-        model — ``reuse_existing`` conditions, ``output_root_override`` custom
-        run-dir templates, and a ``working_directory`` — are marked (``reused``/``skipped``) rather than
-        reported as false ``pending`` runs.
+        When the study has been planned, ``generated/plan.json`` is the authority:
+        its rows are the runs the runner launches, with their real output
+        directories (templates, overrides and working directories already
+        resolved). Otherwise the authored matrix is projected tolerantly
+        (:func:`~silisocs.evaluations.study_matrix.matrix_cells`) onto the default
+        run-dir layout; a cell whose directory an override moves off that layout is
+        reported ``skipped`` rather than a false ``pending``. ``reuse_existing``
+        runs are ``reused``; a run is ``complete`` when its ``RUN_COMPLETE.json``
+        marker exists.
         """
-        definition = self.definition or {}
-        meta = definition.get("study") or {}
-        run_defaults = meta.get("run_defaults") or {}
-        run_defaults = run_defaults if isinstance(run_defaults, dict) else {}
-        base_scenarios = resolve_scenarios(meta, run_defaults) or ["default"]
-        default_output_override = run_defaults.get("output_root_override")
+        planned = (self.plan or {}).get("plan")
+        if isinstance(planned, list) and planned:
+            return [self._planned_progress_row(row) for row in planned if isinstance(row, dict)]
+        return [self._matrix_progress_row(cell) for cell in matrix_cells(self.definition)]
 
-        rows: list[dict[str, Any]] = []
-        for hypothesis_id, hypothesis in (definition.get("hypotheses") or {}).items():
-            if not isinstance(hypothesis, dict):
-                continue
-            conditions = hypothesis.get("conditions") or {}
-            if not isinstance(conditions, dict):
-                continue
-            for condition_id, raw_condition in conditions.items():
-                condition = raw_condition if isinstance(raw_condition, dict) else {}
-                execution = condition.get("execution")
-                execution = execution if isinstance(execution, dict) else {}
-                mode = str(execution.get("mode", "run"))
-                # A working_directory moves the default layout with the run's cwd,
-                # so it makes the path as unknown here as an override does.
-                output_override = condition.get(
-                    "output_root_override",
-                    execution.get("output_root_override", default_output_override),
-                ) or condition.get("working_directory", run_defaults.get("working_directory"))
+    def _planned_run_dir(self, planned: Any) -> Path | None:
+        if not isinstance(planned, str) or not planned:
+            return None
+        path = Path(planned).expanduser()
+        if path.is_absolute():
+            return path
+        # Relative plan paths are anchored at the repo root that holds
+        # experiments/studies/<id>/ (see study_matrix.study_workspace).
+        parents = self.study_dir.resolve().parents
+        depth = len(STUDIES_ROOT.parts)
+        return parents[depth] / path if len(parents) > depth else None
 
-                if mode == "reuse_existing":
-                    rows.extend(self._reuse_progress_rows(hypothesis_id, condition_id, condition))
-                    continue
+    def _planned_progress_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Project one ``plan.json`` row onto its completion marker."""
+        reused = row.get("mode") == "reuse_existing"
+        run_dir = None if reused else self._planned_run_dir(row.get("planned_output_dir"))
+        if reused:
+            status = "reused"
+        elif run_dir is None:
+            status = "skipped"
+        else:
+            status = "complete" if (run_dir / "RUN_COMPLETE.json").is_file() else "pending"
+        return {
+            "hypothesis": row.get("hypothesis"),
+            "condition": row.get("condition"),
+            "scenario": row.get("scenario"),
+            "seed": row.get("seed"),
+            "status": status,
+            "run_dir": str(row.get("reused_source") or "") if reused else str(run_dir or ""),
+        }
 
-                cond_scenarios = (
-                    string_list("condition.scenarios", condition.get("scenarios")) or base_scenarios
-                )
-                seeds = resolve_seeds(run_defaults, condition)
-                if seeds is None:
-                    continue
-
-                for scenario in cond_scenarios:
-                    for seed in seeds:
-                        rows.append(
-                            self._matrix_progress_row(
-                                hypothesis_id, condition_id, scenario, seed, bool(output_override)
-                            )
-                        )
-        return rows
-
-    def _matrix_progress_row(
-        self,
-        hypothesis_id: str,
-        condition_id: str,
-        scenario: str,
-        seed: int,
-        has_output_override: bool,
-    ) -> dict[str, Any]:
-        """One (hyp, cond, scenario, seed) row for the default run-dir layout.
+    def _matrix_progress_row(self, cell: MatrixCell) -> dict[str, Any]:
+        """One matrix cell projected onto the default run-dir layout.
 
         A completion marker at the default location wins outright — the standard
         ``output_root_override`` template resolves to exactly this layout, so an
@@ -364,45 +507,24 @@ class StudyArtifact:
         the marker is absent does an override mean "path unknown": reported
         ``skipped``, never falsely ``pending``.
         """
-        run_dir = self.study_dir / default_run_dir(hypothesis_id, condition_id, scenario, seed)
+        row = {
+            "hypothesis": cell.hypothesis,
+            "condition": cell.condition,
+            "scenario": cell.scenario,
+            "seed": cell.seed,
+        }
+        if cell.reused_source is not None:
+            return {**row, "status": "reused", "run_dir": cell.reused_source}
+        run_dir = self.study_dir / default_run_dir(
+            cell.hypothesis, cell.condition, str(cell.scenario), cell.seed
+        )
         if (run_dir / "RUN_COMPLETE.json").is_file():
             status = "complete"
-        elif has_output_override:
+        elif cell.custom_output:
             status = "skipped"
         else:
             status = "pending"
-        return {
-            "hypothesis": hypothesis_id,
-            "condition": condition_id,
-            "scenario": scenario,
-            "seed": seed,
-            "status": status,
-            "run_dir": str(run_dir),
-        }
-
-    def _reuse_progress_rows(
-        self, hypothesis_id: str, condition_id: str, condition: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Rows for a ``reuse_existing`` condition (runs live at external sources)."""
-        reuse = condition.get("reuse")
-        reuse = reuse if isinstance(reuse, dict) else {}
-        runs = reuse.get("runs")
-        runs = runs if isinstance(runs, list) else []
-        rows: list[dict[str, Any]] = []
-        for ref in runs:
-            if not isinstance(ref, dict):
-                continue
-            rows.append(
-                {
-                    "hypothesis": hypothesis_id,
-                    "condition": condition_id,
-                    "scenario": ref.get("scenario"),
-                    "seed": ref.get("seed"),
-                    "status": "reused",
-                    "run_dir": str(ref.get("source") or ""),
-                }
-            )
-        return rows
+        return {**row, "status": status, "run_dir": str(run_dir)}
 
     @cached_property
     def repro_lock(self) -> dict[str, Any] | None:

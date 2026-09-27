@@ -74,10 +74,7 @@ class TimelineMakeObservation(ObservationComponent):
         active_agent_name = self._agent_name(agent_name)
         flow_type = self._agent_flow_tags.get(active_agent_name, "default")
         if flow_type in self._episode_observation_flows:
-            current_episode = getattr(
-                getattr(self._backend, "action_logger", None), "episode_idx", 0
-            )
-            return f"EPISODE: {current_episode}"
+            return f"EPISODE: {self._backend.current_episode()}"
 
         # Under the backend's state lock, like every action and generic observe(),
         # so a custom in-memory social backend needs no locking of its own.

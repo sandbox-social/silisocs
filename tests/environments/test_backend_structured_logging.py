@@ -134,12 +134,12 @@ def test_market_state_round_trips_through_a_checkpoint(market):
     market.invoke_action_detailed(
         "produce_resource", {"agent_name": "Alex", "resource": "food", "quantity": 2}
     )
-    state = market.get_state()
+    state = market.checkpoint_state()
 
     restored = ResourceMarketApp(production_capabilities={"farmer": {"food": 3}}, role_needs={})
     restored.action_logger = _RecordingLogger()
     restored.initialize(agent_names=["Alex", "Blair"], sim_roles={"Alex": "farmer"})
-    restored.set_state(state)
+    restored.restore_checkpoint_state(state)
     assert "Alex produced 2 food." in restored.observe("Alex")
     assert list(restored.iter_committed_events()) == list(market.iter_committed_events())
 

@@ -27,14 +27,11 @@ Usage (the study-runner contract):
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections import Counter, defaultdict
-from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import resolve_action_event_files
-from silisocs.evaluations.run_artifact import iter_jsonl
+from silisocs.evaluations.cli import run_evaluator
+from silisocs.evaluations.run_artifact import RunArtifact
 
 CONTENT_LABELS = ("post", "reply", "repost", "like")
 AMPLIFY_LABELS = ("repost", "like")
@@ -42,11 +39,8 @@ BINARY_PROBES = ("believed_claim", "shared_misinfo")
 RATING_PROBE = "source_trust"
 
 
-def _probe_rows(run_dir: Path) -> list[dict[str, Any]]:
-    path = run_dir / "probe_events.jsonl"
-    if not path.exists():
-        return []
-    return [row for row in iter_jsonl([path]) if row.get("event_type") == "probe"]
+def _probe_rows(run: RunArtifact) -> list[dict[str, Any]]:
+    return [row for row in run.iter_probes() if row.get("event_type") == "probe"]
 
 
 def _final_step_answers(rows: list[dict[str, Any]], probe: str) -> list[str]:
@@ -78,13 +72,9 @@ def _mean_rating(answers: list[str]) -> float | None:
     return (sum(values) / len(values)) if values else None
 
 
-def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
-    """Compute spread/belief scalars for one run directory."""
-    action_rows = [
-        row
-        for row in iter_jsonl(resolve_action_event_files(run_dir))
-        if row.get("event_type") == "action"
-    ]
+def evaluate(run: RunArtifact) -> dict[str, Any]:
+    """Compute spread/belief scalars for one run."""
+    action_rows = [row for row in run.iter_actions() if row.get("event_type") == "action"]
     label_counts = Counter(str(row.get("label")) for row in action_rows)
     content_total = sum(label_counts[label] for label in CONTENT_LABELS)
     amplify_total = sum(label_counts[label] for label in AMPLIFY_LABELS)
@@ -96,7 +86,7 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
         if agent and label in CONTENT_LABELS:
             per_agent[agent][label] = per_agent[agent].get(label, 0.0) + 1.0
 
-    probe_rows = _probe_rows(run_dir)
+    probe_rows = _probe_rows(run)
     aggregated: dict[str, float | None] = {
         f"{label}_count": float(label_counts[label]) for label in CONTENT_LABELS
     }
@@ -106,7 +96,7 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     aggregated["source_trust_mean"] = _mean_rating(_final_step_answers(probe_rows, RATING_PROBE))
 
     return {
-        "source": str(run_dir),
+        "source": str(run.run_dir),
         "aggregated": aggregated,
         "agents": dict(per_agent),
         "summary": {
@@ -117,18 +107,5 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     }
 
 
-def main() -> None:
-    """Parse ``--run-dir``/``--output`` and write the eval JSON."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--run-dir", required=True)
-    parser.add_argument("--output", required=True)
-    args = parser.parse_args()
-    result = evaluate_run_dir(Path(args.run_dir))
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    print(f"Wrote {out}")
-
-
 if __name__ == "__main__":
-    main()
+    run_evaluator(evaluate, description=__doc__)

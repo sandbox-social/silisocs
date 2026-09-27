@@ -1,6 +1,6 @@
 """Backend-neutral platform-viewer discovery, mounting, and launch planning for Studio.
 
-A run's manifest only NAMES its backends and databases. How a backend is viewed
+A run's manifest NAMES its backends and databases (``RunArtifact.game_masters``). How a backend is viewed
 (``VisualizerSpec``: the ASGI factory or the ``python -m`` module) is read from a
 backend class the operator installed — a built-in type, or a class discovered in
 a connected repository — never from run data: a shared or downloaded run
@@ -60,33 +60,23 @@ def _installed_visualizer(
 
 
 def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) -> list[RunViewer]:
-    """Visualizable databases of a run: manifest-declared, then named after a backend type.
+    """Visualizable databases of a run, as its manifest declares them.
 
     A database path must resolve inside the run directory.
     """
     root = Path(run_dir).resolve()
-    if not root.is_dir():
+    if not (root / "run_manifest.json").is_file():
         return []
     found: dict[tuple[str, Path], RunViewer] = {}
-    if (root / "run_manifest.json").is_file():
-        for gm in load_run(root).game_masters:
-            backend_type = str(gm.get("backend_type") or "").strip()
-            database = gm.get("database")
-            if not backend_type or not isinstance(database, str) or not database:
-                continue
-            path = (root / database).resolve()
-            if not (path.is_relative_to(root) and path.is_file()):
-                continue
-            spec = _installed_visualizer(
-                backend_type, gm.get("backend_class_path"), installed_classes
-            )
-            if spec:
-                found.setdefault((backend_type, path), RunViewer(backend_type, path, spec))
-    for pattern in ("*.db", "*/*.db"):
-        for path in sorted(root.glob(pattern)):
-            spec = _installed_visualizer(path.stem)
-            if spec:
-                found.setdefault((path.stem, path), RunViewer(path.stem, path, spec))
+    for gm in load_run(root).game_masters:
+        if not gm.backend_type or gm.database is None:
+            continue
+        path = gm.database.resolve()
+        if not (path.is_relative_to(root) and path.is_file()):
+            continue
+        spec = _installed_visualizer(gm.backend_type, gm.backend_class_path, installed_classes)
+        if spec:
+            found.setdefault((gm.backend_type, path), RunViewer(gm.backend_type, path, spec))
     return list(found.values())
 
 

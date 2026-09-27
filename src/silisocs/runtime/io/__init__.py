@@ -8,6 +8,9 @@ from typing import Any
 # `redact_secrets` (notably the Studio bind path). PEP 562 keeps the re-exports
 # working while deferring each submodule to first use.
 _EXPORTS = {
+    "open_atomic": "atomic",
+    "write_json_atomic": "atomic",
+    "write_text_atomic": "atomic",
     "EventLogger": "jsonl",
     "append_jsonl_line": "jsonl",
     "close_jsonl_writers": "jsonl",
@@ -26,9 +29,12 @@ __all__ = [
     "close_jsonl_writers",
     "configure_logging",
     "flush_jsonl_writers",
+    "open_atomic",
     "redact_secrets",
     "rewrite_jsonl",
+    "write_json_atomic",
     "write_jsonl_item",
+    "write_text_atomic",
 ]
 
 

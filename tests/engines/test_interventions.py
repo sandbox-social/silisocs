@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from omegaconf import OmegaConf
 
+from silisocs.environments.backends.base import BackendApp
 from silisocs.environments.gm.components.base import BaseComponent
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.interventions import (
@@ -46,6 +47,10 @@ class _Logger:
 
 
 class _Backend:
+    # The BackendApp stamping seam, borrowed: this fake is not a full backend.
+    episode_loggers = BackendApp.episode_loggers
+    set_episode_index = BackendApp.set_episode_index
+
     def __init__(self) -> None:
         self.action_logger = _Logger()
         self.exposure_logger = _Logger()

@@ -81,22 +81,21 @@ def field_values(files: dict[str, str], schema: FormSchema | None = None) -> dic
     return values
 
 
-# The generic component pipeline a non-social backend needs, written into a
-# scenario's env.yaml whenever the composer points it at one. ``params: null``
-# rather than ``{}`` is load-bearing: a scenario env.yaml is MERGED over the
-# default (social) env group, and OmegaConf.merge cannot clear sibling keys — an
-# empty mapping leaves the social params (graph, recsys, timeline) in place, and
-# the generic component then rejects them as unsupported. Null replaces the node.
-_GENERIC_COMPONENTS: dict[str, str] = {
-    "initialize": "app_initialize",
-    "observe": "app_observation",
-    "update": "none",
-    "action_prompt": "default",
-}
+# The generic component pipeline a non-social backend needs is the runtime's
+# (``generic_component_defaults``), written into a scenario's env.yaml whenever the
+# composer points it at one. ``params: null`` rather than ``{}`` is load-bearing: a
+# scenario env.yaml is MERGED over the default (social) env group, and
+# OmegaConf.merge cannot clear sibling keys — an empty mapping leaves the social
+# params (graph, recsys, timeline) in place, and the generic component then rejects
+# them as unsupported. Null replaces the node.
+def _generic_components_block(backend_class: type[Any], tool_calling_mode: Any) -> dict[str, Any]:
+    from silisocs.environments.gm.components.factory import (  # noqa: PLC0415
+        generic_component_defaults,
+    )
 
-
-def _generic_components_block(resolve_built_in: str) -> dict[str, Any]:
-    slots = {**_GENERIC_COMPONENTS, "resolve": resolve_built_in}
+    slots = generic_component_defaults(
+        backend_class, tool_calling_mode=str(tool_calling_mode or "")
+    )
     return {
         role: {"built_in": built_in, "class_path": None, "params": None}
         for role, built_in in slots.items()
@@ -137,13 +136,15 @@ def _gm_components(env: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]
     return gm, components
 
 
-def _reclaim_generated_components(gm: dict[str, Any], components: dict[str, Any]) -> None:
+def _reclaim_generated_components(
+    gm: dict[str, Any], components: dict[str, Any], backend_class: type[Any]
+) -> None:
     """Drop the generic block this composer wrote once a social backend is back.
 
     The social env group already supplies these; reclaim only the generic block
     this composer previously wrote, never a user-authored slot.
     """
-    for role in (*_GENERIC_COMPONENTS, "resolve"):
+    for role in _generic_components_block(backend_class, None):
         if _is_generated_component_slot(components.get(role)):
             components.pop(role, None)
     if not components:
@@ -151,23 +152,23 @@ def _reclaim_generated_components(gm: dict[str, Any], components: dict[str, Any]
 
 
 def _fill_generic_components(
-    documents: dict[str, Any], components: dict[str, Any], touched: set[str]
+    documents: dict[str, Any],
+    components: dict[str, Any],
+    touched: set[str],
+    backend_class: type[Any],
 ) -> None:
     """Give a non-social backend the generic components and ``generic`` action mode."""
     sim_file = _group_file("sim", list(documents)) or "sim.yaml"
     sim = documents.get(sim_file)
     tool_calling = ((sim or {}).get("tool_calling") or {}).get("mode") if sim else None
-    # action_mode is set to ``generic`` below; the canonical resolve for generic
-    # output is ``generic_action`` (parsed_action needs an ACTION TYPE block and
-    # a SocialBackendApp-only method, so it fails on generic output).
-    resolve = "tool_calling" if str(tool_calling or "") in {"single", "multi"} else "generic_action"
     # Fill only slots that are absent or hold our own prior generic block;
     # never overwrite a slot the user customized with params or a class_path.
-    for role, slot in _generic_components_block(resolve).items():
+    for role, slot in _generic_components_block(backend_class, tool_calling).items():
         if role not in components or _is_generated_component_slot(components.get(role)):
             components[role] = slot
     # The social group's prompt text is written for a timeline; a generic
-    # backend describes itself through its own action catalog instead.
+    # backend describes itself through its own action catalog instead (and the
+    # resolve chosen above is the generic-mode one).
     if isinstance(sim, dict):
         sim["action_mode"] = "generic"
         touched.add(sim_file)
@@ -202,9 +203,9 @@ def _apply_backend_component_defaults(documents: dict[str, Any], touched: set[st
         return
     gm, components = _gm_components(env)
     if issubclass(cls, SocialBackendApp):
-        _reclaim_generated_components(gm, components)
+        _reclaim_generated_components(gm, components, cls)
     else:
-        _fill_generic_components(documents, components, touched)
+        _fill_generic_components(documents, components, touched, cls)
     touched.add(env_file)
 
 

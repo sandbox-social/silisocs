@@ -151,7 +151,7 @@ def test_public_goods_checkpoint_restores_game_state() -> None:
 
     restored = PublicGoodsApp(endowment=20, multiplier=1.6)
     restored.action_logger = _Logger()
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
 
     assert restored._cumulative == app._cumulative
     assert restored._results[0]["pool"] == 40.0
@@ -169,6 +169,6 @@ def test_public_goods_checkpoint_round_trips_committed_events_mirror() -> None:
 
     restored = PublicGoodsApp(endowment=20, multiplier=1.6)
     restored.action_logger = _Logger()
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

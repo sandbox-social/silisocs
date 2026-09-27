@@ -159,7 +159,6 @@ class ResourceMarketApp(BackendApp):
             },
             "events": list(self._events),
             "next_listing_id": self._next_listing_id,
-            "committed_events": self._committed_events_state(),
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -194,7 +193,6 @@ class ResourceMarketApp(BackendApp):
             self._listings[listing.listing_id] = listing
         self._events = [str(event) for event in state.get("events", [])]
         self._next_listing_id = int(state.get("next_listing_id", 1))
-        self._restore_committed_events(state.get("committed_events"))
 
     def observe(self, actor_name: str, **kwargs: Any) -> str:
         limit = int(kwargs.get("limit", self.recent_event_limit) or self.recent_event_limit)

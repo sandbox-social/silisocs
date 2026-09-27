@@ -6,9 +6,11 @@ metrics per agent and aggregated across the simulation, with interpretive
 labels and optional JSON export.
 
 Usage:
-    uv run python experiments/studies/style_diversity/eval.py checkpoint.json
-    uv run python experiments/studies/style_diversity/eval.py ckpt1.json ckpt2.json --compare
-    uv run python experiments/studies/style_diversity/eval.py checkpoint.json -o results/
+    uv run python experiments/studies/style_diversity/eval.py --run-dir <run> -o eval.json
+    uv run python experiments/studies/style_diversity/eval.py --compare <run1> <run2> -o results/
+
+Runs are read through ``load_run`` (the manifest) and the runtime's checkpoint
+loader, never by globbing the run directory.
 """
 
 from __future__ import annotations
@@ -19,8 +21,12 @@ import math
 import re
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+from silisocs.evaluations.run_artifact import RunArtifact, load_run
+from silisocs.runtime.checkpointing import load_checkpoint_file, resolve_checkpoint_source
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
@@ -71,97 +77,67 @@ NEAR_DUPLICATE_THRESHOLD = 0.9  # Jaccard similarity threshold
 # ---------------------------------------------------------------------------
 
 
-def find_latest_checkpoint(run_dir: Path) -> Path | None:
-    """Return the highest-step checkpoint JSON in run_dir/checkpoints/, or None."""
-    ckpt_dir = run_dir / "checkpoints"
-    if not ckpt_dir.is_dir():
-        return None
-    candidates = sorted(ckpt_dir.glob("step_*_checkpoint.json"))
-    return candidates[-1] if candidates else None
+def _latest_raw_log(run: RunArtifact) -> list[dict[str, Any]]:
+    """The raw log of the run's latest checkpoint, or [] when it saved none."""
+    try:
+        checkpoint = load_checkpoint_file(resolve_checkpoint_source(run.run_dir))
+    except FileNotFoundError:
+        return []
+    return list(checkpoint.get("raw_log", []))
 
 
-def _load_posts_from_events(events_file: Path) -> list[Post]:
-    """Parse action_events.jsonl and return a list of Posts."""
+def _load_posts(events: Iterable[dict[str, Any]]) -> list[Post]:
+    """Turn committed post/reply/repost action events into Posts."""
     posts: list[Post] = []
-    if not events_file.is_file():
-        return posts
-    with events_file.open() as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            label = event.get("label", "")
-            episode = int(event.get("episode", 0))
-            source = str(event.get("source_user", ""))
-            ev_data = event.get("data", {}) or {}
-            if label == "post":
-                posts.append(
-                    Post(
-                        id=int(ev_data.get("post_id", 0) or 0),
-                        author=source,
-                        content=str(ev_data.get("post_text", "")),
-                        step=episode,
-                    )
+    for event in events:
+        label = event.get("label", "")
+        episode = int(event.get("episode", 0))
+        source = str(event.get("source_user", ""))
+        ev_data = event.get("data", {}) or {}
+        if label == "post":
+            posts.append(
+                Post(
+                    id=int(ev_data.get("post_id", 0) or 0),
+                    author=source,
+                    content=str(ev_data.get("post_text", "")),
+                    step=episode,
                 )
-            elif label == "reply":
-                reply_to_raw = ev_data.get("reply_to_id")
-                posts.append(
-                    Post(
-                        id=int(ev_data.get("post_id", 0) or 0),
-                        author=source,
-                        content=str(ev_data.get("post_text", "")),
-                        step=episode,
-                        reply_to=int(reply_to_raw) if reply_to_raw is not None else None,
-                    )
+            )
+        elif label == "reply":
+            reply_to_raw = ev_data.get("reply_to_id")
+            posts.append(
+                Post(
+                    id=int(ev_data.get("post_id", 0) or 0),
+                    author=source,
+                    content=str(ev_data.get("post_text", "")),
+                    step=episode,
+                    reply_to=int(reply_to_raw) if reply_to_raw is not None else None,
                 )
-            elif label == "repost":
-                original_raw = ev_data.get("post_id")
-                posts.append(
-                    Post(
-                        id=-1,
-                        author=source,
-                        content="",
-                        step=episode,
-                        boost_of=int(original_raw) if original_raw is not None else None,
-                    )
+            )
+        elif label == "repost":
+            original_raw = ev_data.get("post_id")
+            posts.append(
+                Post(
+                    id=-1,
+                    author=source,
+                    content="",
+                    step=episode,
+                    boost_of=int(original_raw) if original_raw is not None else None,
                 )
+            )
     return posts
 
 
 def load_run_dir(run_dir: Path) -> tuple[_PostStore, list[dict[str, Any]]]:
     """Load a simulation run directory and return (post_store, raw_log).
 
-    Locates action_events.jsonl for post/text data and the latest checkpoint
-    (if present) for raw_log / action-type metrics. Degrades gracefully when
+    Posts come from the run's committed action events (through its manifest)
+    and the raw log from its latest checkpoint, if any. Degrades gracefully when
     no checkpoint exists — action-type metrics will be None but all text-based
     style metrics are unaffected.
     """
-    run_dir = Path(run_dir)
-    ckpt_path = find_latest_checkpoint(run_dir)
-    raw_log: list[dict[str, Any]] = []
-    if ckpt_path is not None:
-        with ckpt_path.open() as f:
-            raw_log = json.load(f).get("raw_log", [])
-    posts = _load_posts_from_events(run_dir / "action_events.jsonl")
-    return _PostStore(posts), raw_log
-
-
-def load_checkpoint(path: str | Path) -> tuple[_PostStore, list[dict[str, Any]]]:
-    """Load from a checkpoint file path (legacy interface for --compare CLI mode).
-
-    Prefer load_run_dir() for new code.
-    """
-    path = Path(path)
-    with path.open() as f:
-        raw_log: list[dict[str, Any]] = json.load(f).get("raw_log", [])
-    # Posts come from action_events.jsonl two levels above the checkpoint file:
-    #   run_dir/checkpoints/step_N_checkpoint.json  →  run_dir = path.parent.parent
-    posts = _load_posts_from_events(path.parent.parent / "action_events.jsonl")
-    return _PostStore(posts), raw_log
+    run = load_run(run_dir)
+    return _PostStore(_load_posts(run.iter_actions())), _latest_raw_log(run)
 
 
 def extract_agent_actions(  # noqa: C901
@@ -480,33 +456,22 @@ def compute_inter_agent_distinctiveness(
 # ---------------------------------------------------------------------------
 
 
-def load_probe_responses(run_dir: Path) -> dict[str, dict[str, list[str]]]:
-    """Load free-text probe responses from probe_events.jsonl in run_dir.
+def load_probe_responses(run: RunArtifact) -> dict[str, dict[str, list[str]]]:
+    """Load free-text probe responses from the run's probe events.
 
     Returns: {probe_label: {agent_name: [response, ...]}}
     Only includes probes where raw_response is a non-empty string (i.e. FreeTextProbe).
     """
-    probe_file = run_dir / "probe_events.jsonl"
     responses: dict[str, dict[str, list[str]]] = {}
-    if not probe_file.is_file():
-        return responses
-    with probe_file.open() as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            data = event.get("data", {})
-            raw = str(data.get("raw_response", "") or "").strip()
-            # Skip non-text probes (numeric / binary responses are short)
-            if not raw or len(raw) < 20:  # noqa: PLR2004
-                continue
-            label = str(event.get("label", ""))
-            agent = str(event.get("source_user", ""))
-            responses.setdefault(label, {}).setdefault(agent, []).append(raw)
+    for event in run.iter_probes():
+        data = event.get("data", {})
+        raw = str(data.get("raw_response", "") or "").strip()
+        # Skip non-text probes (numeric / binary responses are short)
+        if not raw or len(raw) < 20:  # noqa: PLR2004
+            continue
+        label = str(event.get("label", ""))
+        agent = str(event.get("source_user", ""))
+        responses.setdefault(label, {}).setdefault(agent, []).append(raw)
     return responses
 
 
@@ -539,14 +504,14 @@ def compute_text_diversity(texts: list[str]) -> dict[str, float | None]:
     return {"self_bleu": sb, "lexical_diversity": ld, "opener_variety": ov, "content_evolution": ce}
 
 
-def compute_probe_diversity(run_dir: Path) -> dict[str, Any]:
+def compute_probe_diversity(run: RunArtifact) -> dict[str, Any]:
     """Compute diversity of free-text probe responses.
 
     For each free-text probe label returns:
       - per_agent: within-agent diversity across steps (self-repetition in reasoning)
       - inter_agent: diversity treating each agent's concatenated responses as a document
     """
-    probe_responses = load_probe_responses(run_dir)
+    probe_responses = load_probe_responses(run)
     result: dict[str, Any] = {}
     for label, agent_responses in probe_responses.items():
         # Per-agent: how diverse are an agent's responses across steps?
@@ -576,10 +541,10 @@ def compute_probe_diversity(run_dir: Path) -> dict[str, Any]:
 def _evaluate(
     app: _PostStore,
     raw_log: list[dict[str, Any]],
-    run_dir: Path,
+    run: RunArtifact,
     source_label: str,
 ) -> dict[str, Any]:
-    """Core evaluation logic shared by evaluate_run_dir and evaluate_checkpoint."""
+    """Core evaluation logic behind evaluate_run_dir."""
     agent_actions = extract_agent_actions(raw_log)
 
     all_posts = app.get_all_posts()
@@ -645,7 +610,7 @@ def _evaluate(
         "steps": max_step,
     }
 
-    probe_diversity = compute_probe_diversity(run_dir / "action_events.jsonl")
+    probe_diversity = compute_probe_diversity(run)
 
     return {
         "source": source_label,
@@ -662,16 +627,9 @@ def evaluate_run_dir(run_dir: str | Path) -> dict[str, Any]:
     Primary entry point for run_study.py integration. Locates the latest
     checkpoint automatically; degrades gracefully when none exists.
     """
-    run_dir = Path(run_dir)
-    app, raw_log = load_run_dir(run_dir)
-    return _evaluate(app, raw_log, run_dir, str(run_dir))
-
-
-def evaluate_checkpoint(path: str | Path) -> dict[str, Any]:
-    """Run all metrics on a checkpoint file (legacy interface for --compare)."""
-    path = Path(path)
-    app, raw_log = load_checkpoint(path)
-    return _evaluate(app, raw_log, path.parent.parent, str(path))
+    run = load_run(run_dir)
+    app = _PostStore(_load_posts(run.iter_actions()))
+    return _evaluate(app, _latest_raw_log(run), run, str(run.run_dir))
 
 
 # ---------------------------------------------------------------------------

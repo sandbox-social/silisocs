@@ -40,13 +40,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _gm_episode_index(game_master: Any) -> int:
-    backend = getattr(game_master, "backend", None)
-    action_logger = getattr(backend, "action_logger", None)
-    raw = getattr(action_logger, "episode_idx", -1)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return -1
+    """The GM backend's stamped episode index (``BackendApp.episode_index``), -1 if none."""
+    episode = getattr(getattr(game_master, "backend", None), "episode_index", None)
+    return -1 if episode is None else int(episode)
 
 
 class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):

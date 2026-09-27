@@ -51,11 +51,11 @@ A `PanelOutput` is turned into HTML in two places, and adding a new output type
 means teaching **both** (or neither):
 
 1. **Server** — the Jinja macro `render_output` in
-   `silisocs/studio/templates/_output.html`. It paints the run and study pages
+   `silisocs/analysis/assets/_output.html`. It paints the run and study pages
    on first load, and the static report exporter
    (`silisocs.analysis.report`) renders through the same macro rather than a
    third copy.
-2. **Client** — `silisocs/studio/static/panels.js` (`renderPanel`). It repaints
+2. **Client** — `silisocs/analysis/assets/panels.js` (`renderPanel`). It repaints
    a panel *without* a navigation: panel controls (`setPanelParam`), the Watch
    tab's live refresh, the study board, and both Explore surfaces, which build
    panels from the JSON the panel API returns.
@@ -196,9 +196,9 @@ def infect(self, agent_name: str, person_id: str) -> ActionResult:
 
 Plain string returns are committed successes. Use `log=False` for successful
 reads that should not be action events and `log_as="stable_label"` when the
-logged label should differ from the Python method name. Direct
-`_log_action_event(...)` calls are reserved for commits outside an invoked
-action, such as a scheduled world update.
+logged label should differ from the Python method name. A commit outside an
+invoked action, such as a scheduled world update, is logged with the public
+`self.log_event(source_user, label, data)` seam on `BackendApp`.
 
 Panels that need domain meaning, such as a threaded-content browser or an
 interaction graph, consume **open action tags** and **semantic fields** declared
@@ -207,6 +207,15 @@ primary category used by behavior charts. Fields map a stable semantic name to
 one or more paths in the logged payload. Decorator declarations are derived
 into `EventSemantics` and copied to `run_manifest.json`, so Studio can render a
 finished run without importing its backend.
+
+A panel reads a backend's semantics through the run artifact, never from the
+registry directly: `artifact.semantics_for(gm_name)` (or
+`artifact.semantics_for_event(row)` — every event row carries its `gm_name`)
+returns the semantics the manifest recorded for that game master, falling back to
+the live registry only when the run recorded none (a still-running run's
+provisional manifest). Keying by game master means two `type: custom` backends in
+one run each keep their own vocabulary. `event_frame()` and the exposure join
+resolve semantics this way.
 
 Custom panels consume normalized, immutable events instead of parsing raw JSONL
 rows:
@@ -275,7 +284,7 @@ is declared on the panel; whether the run supplies it decides:
 
 | Declaration | Meaning | Satisfied when |
 |---|---|---|
-| `requires` | event streams the panel reads | ALL of them recorded by the run (`action_events`, `exposure_events`, `probe_events`, `harness_events`) |
+| `requires` | event streams the panel reads (keys of `silisocs.evaluations.action_events.EVENT_STREAMS`; any other name raises at registration) | ALL of them recorded by the run (`action_events`, `exposure_events`, `probe_events`, `harness_events`) |
 | `semantics` | semantic roles the panel reads | ANY of them declared by a backend in the run |
 | `needs_tags` | the panel groups actions by their open tags | a backend in the run declares at least one tag |
 

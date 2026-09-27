@@ -220,7 +220,6 @@ class MessagingApp(BackendApp):
         return {
             "participants": list(self._participants),
             "messages": [dict(row) for row in self._messages],
-            "committed_events": self._committed_events_state(),
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -244,4 +243,3 @@ class MessagingApp(BackendApp):
                     "text": str(row.get("text", "")),
                 }
             )
-        self._restore_committed_events(state.get("committed_events"))

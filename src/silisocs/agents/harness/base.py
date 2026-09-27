@@ -31,7 +31,13 @@ from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.text import typed_output_from_text
-from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
+from silisocs.runtime.types import (
+    HARNESS_TURN_KEY,
+    TOOL_SURFACE_KEY,
+    ActionOutput,
+    ActionSpec,
+    OutputType,
+)
 
 
 def summarize_executed(executed: tuple[ExecutedToolCall, ...]) -> str:
@@ -79,7 +85,7 @@ class HarnessAgent(Agent):
     """An ``Agent`` whose turns are run by an embedded/out-of-process harness."""
 
     # Duck-typed marker read by the default action-prompt component: agents that want a
-    # per-turn Tool Bridge get one bound into ``ActionSpec.extra_args['tool_surface']``.
+    # per-turn Tool Bridge get one bound into ``ActionSpec.extra_args[TOOL_SURFACE_KEY]``.
     # Native agents lack this attribute, so nothing changes for non-harness runs.
     wants_tool_surface: bool = True
 
@@ -203,7 +209,7 @@ class HarnessAgent(Agent):
     # ------------------------------------------------------------------ #
 
     def act(self, action_spec: ActionSpec) -> ActionOutput:
-        surface = action_spec.extra_args.get("tool_surface")
+        surface = action_spec.extra_args.get(TOOL_SURFACE_KEY)
         if not isinstance(surface, ToolSurface):
             return self._act_probe(action_spec)
         request = self._build_turn_request(action_spec, surface)
@@ -211,7 +217,7 @@ class HarnessAgent(Agent):
         return self._turn_to_output(result, surface)
 
     async def act_async(self, action_spec: ActionSpec) -> ActionOutput:
-        surface = action_spec.extra_args.get("tool_surface")
+        surface = action_spec.extra_args.get(TOOL_SURFACE_KEY)
         if not isinstance(surface, ToolSurface):
             return await asyncio.to_thread(self._act_probe, action_spec)
         request = self._build_turn_request(action_spec, surface)

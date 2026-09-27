@@ -192,7 +192,6 @@ class SimultaneousRoundGame(BackendApp):
             "cumulative": {str(name): float(value) for name, value in self._cumulative.items()},
             "resolved": sorted(int(rnd) for rnd in self._resolved),
             "events": list(self._events),
-            "committed_events": self._committed_events_state(),
         }
 
     def set_state(self, state: dict[str, Any]) -> None:
@@ -222,4 +221,3 @@ class SimultaneousRoundGame(BackendApp):
         }
         self._resolved = {int(rnd) for rnd in state.get("resolved", [])}
         self._events = [str(event) for event in state.get("events", [])]
-        self._restore_committed_events(state.get("committed_events"))

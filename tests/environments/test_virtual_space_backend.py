@@ -134,7 +134,7 @@ def test_virtual_space_checkpoint_state_restores_world() -> None:
     app.invoke_action_with_kwargs("LEAVE_NOTE", {"agent_name": "Alice", "message": "Meet here."})
 
     restored = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
 
     alice_observation = restored.observe("Alice")
     bob_observation = restored.observe("Bob")
@@ -154,6 +154,6 @@ def test_virtual_space_checkpoint_round_trips_committed_events_mirror() -> None:
     assert expected > 0
 
     restored = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
-    restored.set_state(app.get_state())
+    restored.restore_checkpoint_state(app.checkpoint_state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

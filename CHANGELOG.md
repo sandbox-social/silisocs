@@ -18,6 +18,10 @@
 - **models**: `LanguageModel` owns telemetry (`ModelTelemetry`), the bounded retry loop (`_retry_request`, `_is_retryable`/`_retry_delay` hooks), a public `model_name`, `set_agent_roster()`, and `chat_endpoint()` / `offline` — any OpenAI-compatible provider can serve harness agents; the harness proxy no longer checks concrete classes or reads private keys
 - **agents**: Concordia prefab moved to `silisocs.adapters.concordia.prefab` (old path re-exports; the class declares `silisocs_compat`); `HarnessAgent` owns the persona fields; `probe_mode: harness` without `run_probe` fails at construction; one `typed_output_from_text` validates Concordia choice/float results (they raise instead of degrading to text); `get_last_log` removed
 - **probes**: rows are self-describing (`probe_class`, `analysis_kind`, `choices`); `probe_<kind>` presets select by `analysis_kind` (custom classes included); entries accept `class_path:`; the detailed payload's `filter_probe_type` is `filter_analysis_kind`; `deploy_probes` takes built probes
+- **checkpoints**: restore strategies take one `RestoreContext` (`restore(self, context)`); the old keyword signature is refused when the class is defined
+- **backends**: `PlatformBackedSocialApp` owns the SQLite lifecycle (subclasses declare `platform_class`; one that builds `_platform` by hand must declare it or override `get_state`/`set_state`); a backend's `get_state` must not return the reserved `committed_events` key
+- **runs**: `RunArtifact.game_masters` returns typed `GameMasterRecord`s; event semantics resolve per game master, manifest first (`RunArtifact.semantics_for`); `Panel.requires` names outside `EVENT_STREAMS` raise; Studio viewers come only from manifest-declared databases; analysis rendering assets moved to `silisocs/analysis/assets/`
+- **slots**: every slot resolves through `runtime.class_loading.build_slot`; a `params` key that shadows a runtime-injected argument raises
 - **agents**: FixedAgent reads `ActionSpec.extra_args["action_format"]` instead of sniffing prompts, emits plan verbs verbatim (no built-in social aliases), fills tool arguments from the offered schema, and rejects plan entries without `action_type`; the scripted model is domain-neutral (first offered all-string tool; neutral text default)
 - **analysis**: `exposure_action_join` loads through `load_run`; `scenario_gen` backend type is `twitter_like | reddit_like`
 - **evaluations**: action metrics and agent-facing panels count agent actions only — `system` rows (seed posts, setup, scheduled updates) no longer inflate `num_active_agents`, `actions_<label>` or per-agent counts
@@ -25,6 +29,7 @@
 
 ### ✨ Features
 
+- **evaluations**: `silisocs.evaluations.cli.run_evaluator(evaluate)` — an evaluator is one function of a `RunArtifact`; `register_eval_preset(name, spec)` / `EVAL_PRESETS` for custom presets
 - **interventions**: `inject_post` can post as any account; a name no agent has posts from a backend-only account (the optional backend `ensure_account` hook)
 - **runtime,studio**: checkpoint branching from any saved step (`sim.checkpoint.source_step`), per-agent/per-flow action prompt templates, and the `reproduce` agent workflow
 - **demo**: add scenario and study product tours
@@ -40,6 +45,7 @@
 
 ### 🐛🚑️ Fixes
 
+- **runs**: two `type: custom` backends in one run no longer share event semantics; the style_diversity example's probe diversity was always empty and picked its latest checkpoint by string sort
 - **agents**: under the `parsed_action` format a fixed action whose args the text cannot carry (anything but `content`/`target_id`/`reasoning`) raises instead of running with empty CONTENT; Hermes' default model id comes from the model's chat endpoint (`gpt-4o-mini` for offline models)
 - **models**: run summaries tolerate counter methods without a `phase` argument; `set_agent_roster` stores `agent_names` by default
 - **probes**: unstamped rows keep their inferred class names in `per_type`; a shared bare probe name with one kind scores; unstamped rows of `class_path:` entries import their class
@@ -85,6 +91,7 @@
 
 ### ♻️  Refactorings
 
+- **architecture (wave 4)**: one checkpoint wrapper for the committed-events mirror (`checkpoint_state`/`restore_checkpoint_state`), `set_episode_index`/`episode_loggers`, public `log_event`; `build_slot`/`slot_class`; `runtime.io.write_json_atomic`/`write_text_atomic`/`open_atomic` and `runtime.plugins.load_entry_points` replace copies; ActionSpec `extra_args` key constants; `EVENT_STREAMS`/`RUN_ARTIFACT_FILES` layout registry with `RunArtifact.artifact_path`/`event_files`/`effective_config`/`is_complete`/`backend_types`; `RunStatus`; `matrix_cells`; `generic_component_defaults` used by Studio; Studio loads `silisocs.plugins` at warm-up
 - **architecture**: social vocabulary out of generic layers — per-backend post/recsys/replay/text-key tables replaced by capabilities declared on `SocialBackendApp`; accounts and recsys wiring folded into `PlatformBackedSocialApp`; GM initializers moved into `environments.gm.components` (two import-linter exemptions removed); follow-graph validation owned by the social initializer; backends log their own `initialize` row; Studio hides classes declaring `unavailable_reason` (OpenClaw)
 - **backends**: SocialBackendApp is a pure interface again
 - **backends**: push twitter/reddit duplication into the base classes

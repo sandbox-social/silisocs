@@ -138,20 +138,6 @@ class SocialNetworkApp(SocialBackendApp):
         """Define the description of the app."""
         return self.app_description
 
-    def _log_action_event(self, *args: Any, **kwargs: Any) -> None:
-        """Accept Mastodon's single event-dict form as well as the base positional form."""
-        if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
-            event = args[0]
-        elif len(args) >= 3:
-            event = {"source_user": args[0], "label": args[1], "data": args[2]}
-        else:
-            event = dict(kwargs)
-        super()._log_action_event(
-            str(event.get("source_user", "")),
-            str(event.get("label", "")),
-            dict(event.get("data") or {}),
-        )
-
     def _require_mastodon_ops(self) -> Any:
         """Return the live Mastodon operations module, importing it if needed."""
         if self._mastodon_ops is None:
@@ -181,33 +167,30 @@ class SocialNetworkApp(SocialBackendApp):
     # ------------------------------------------------------------------ #
 
     def get_state(self) -> dict[str, Any]:
-        """Embed the user mapping and the committed action history."""
-        return {
-            "user_mapping": dict(self._user_mapping),
-            "committed_events": self._committed_events_state(),
-        }
+        """Embed the user mapping; the committed history rides beside it (the mirror)."""
+        return {"user_mapping": dict(self._user_mapping)}
 
     def set_state(self, state: dict[str, Any]) -> None:
         """Rebuild the server by replaying the checkpointed committed history.
 
+        ``restore_checkpoint_state`` restores the committed-events mirror before
+        calling this (and again after), so the history to replay is the mirror.
         The live server is wiped during resume init (``reset_server_on_setup``).
         Each committed action is remapped (old->new toot ids) and re-executed as
         its original user, in order, without writing to the action log again.
         A replayed action that does not commit raises: the restored world would
-        silently differ from the checkpoint. Afterwards the mirror is restored
-        exactly (labels and episodes).
+        silently differ from the checkpoint.
         """
         if not isinstance(state, Mapping):
             raise TypeError("Mastodon checkpoint state must be a mapping.")
         if state.get("user_mapping"):
             self._apply_user_mapping(dict(state["user_mapping"]))
         # ``replay_events`` is the pre-mirror checkpoint format.
-        history = state.get("committed_events") or state.get("replay_events") or []
+        history = list(self.iter_committed_events()) or state.get("replay_events") or []
         self.begin_action_replay()
         for event in history:
             if isinstance(event, Mapping):
                 self._replay_logged_action(event)
-        self._restore_committed_events(state.get("committed_events"))
 
     def begin_action_replay(self) -> None:
         """Reset per-replay state before replaying logged events."""

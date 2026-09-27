@@ -5,7 +5,7 @@
 <div class="explore-page" data-explore-root>
   <header class="explore-heading">
     <div><p class="eyebrow">Unified exploration</p><h1>{{ record.artifact.scenario or record.path.name }}</h1><p>{{ record.id }}</p></div>
-    <div class="explore-status"><span class="badge live" data-live hidden><i></i>Live</span><span class="badge {{ 'success' if record.artifact.status == 'success' else 'neutral' }}"><i></i>{{ record.artifact.status }}</span><span>{{ capabilities.artifact.episodes or '—' }} episodes</span><span>{{ capabilities.artifact.entities or '—' }} entities</span></div>
+    <div class="explore-status"><span class="badge live" data-live hidden><i></i>Live</span><span class="badge {{ 'success' if record.artifact.is_complete else 'neutral' }}"><i></i>{{ record.artifact.status }}</span><span>{{ capabilities.artifact.episodes or '—' }} episodes</span><span>{{ capabilities.artifact.entities or '—' }} entities</span></div>
   </header>
 
   <section class="explore-scope" aria-label="Exploration scope">

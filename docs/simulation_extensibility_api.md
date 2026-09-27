@@ -132,10 +132,21 @@ Three bases, in order of how much they give you:
   `recsys_active_types()`, which defaults to an empty set), so your backend owns
   its social behavior outright. The mastodon backend takes this route.
 - `PlatformBackedSocialApp` — a `SocialBackendApp` subclass for backends whose
-  social state lives in a local platform engine. Assign it to `self._platform`
-  and implement `_get_username`; you inherit working `get_timeline_mode`,
+  social state lives in a local SQLite platform engine. Declare the engine class
+  as `platform_class` and its database as `db_path`; the base opens the engine
+  (`self._platform`), shuts it down, and checkpoints it (database snapshot plus
+  the account mapping; add your own attributes through `_extra_state` /
+  `_apply_extra_state`). You also inherit accounts, `get_timeline_mode`,
   `update_recommendations`, and `recsys_active_types`. `twitter_like` and
   `reddit_like` take this route.
+
+Checkpoint and episode contract for every backend: `get_state()`/`set_state()`
+cover the backend's OWN state; the runtime calls the non-overridable
+`checkpoint_state()`/`restore_checkpoint_state()`, which add the committed-events
+mirror around them. The engine stamps the episode with
+`backend.set_episode_index(step)` (over the loggers named in `episode_loggers`);
+read it with `current_episode()` / `episode_index`. A commit point outside an
+`@app_action` call logs with `log_event(source_user, label, data)`.
 
 Custom app config:
 
@@ -442,6 +453,47 @@ Built-ins:
 Turn policy params include `observe_before_act: first | always | never`.
 `first` is the default and preserves existing behavior for repeated actions.
 Every policy factory reads the standard [slot](configuration.md#slots) shape.
+
+### Slot resolution (`silisocs.runtime.class_loading`)
+
+Every `{built_in | class_path, params}` slot is resolved by one primitive, so a new
+seam behaves exactly like the shipped ones:
+
+```python
+from silisocs.runtime.class_loading import build_slot, slot_class
+
+strategy = build_slot(
+    cfg.sim.my_seam,                       # the slot (mapping / DictConfig / None)
+    built_ins={"default": DefaultThing, "none": NoOpThing},
+    aliases={"disabled": "none"},          # alternate spellings -> one entry
+    default="default",                     # used when built_in is blank
+    base=Thing,                            # None for a structural Protocol role
+    config_path="sim.my_seam",             # named in every error
+    runtime_kwargs={"model": model},       # injected only where the class declares it
+)
+```
+
+`class_path` wins; an unknown `built_in` raises listing the options; the class
+must subclass `base`; `params` are strict and a `params` key colliding with a
+runtime kwarg is refused; a class's `retired_params` ClassVar turns a removed
+param into its migration hint. `slot_class(...)` performs the same resolution
+without constructing (for a seam that inspects the class first, such as the step
+strategy).
+
+### Checkpoint restore strategies
+
+A restore strategy subclasses `CheckpointRestoreStrategy` and implements
+`restore(self, context: RestoreContext) -> None`; see
+[Checkpoint Restore](configuration.md#checkpoint-restore) for the context fields.
+New inputs are added to `RestoreContext`, so the signature does not change again.
+
+### Plugin entry points
+
+`silisocs.runtime.plugins.load_entry_points(group, on_load=None)` loads every
+installed entry point in `group`, passes each loaded object to `on_load` (for
+example a `register_*` function), warns and skips one that fails to import or
+register, and returns the names that loaded. The `silisocs.plugins`,
+`silisocs.panels`, and `silisocs.scenes` groups all load through it.
 
 ## 7) Extension Recipes
 

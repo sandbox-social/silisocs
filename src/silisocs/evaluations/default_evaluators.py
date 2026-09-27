@@ -19,18 +19,18 @@ CLI usage (studies invoke this with the interpreter running the study):
 from __future__ import annotations
 
 import argparse
-import json
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from silisocs.evaluations.action_metrics import build_action_metrics
+from silisocs.evaluations.cli import evaluator_parser, required_event_files, run_evaluator
 from silisocs.evaluations.plots import build_probe_plots
 from silisocs.evaluations.probe_scoring import (
     PROBE_FILTER_BY_MODE,
     build_probe_metrics_with_context,
 )
-from silisocs.evaluations.run_artifact import load_run
+from silisocs.evaluations.run_artifact import RunArtifact
 
 VALID_MODES = {"action_metrics", *PROBE_FILTER_BY_MODE}
 
@@ -46,11 +46,9 @@ def _build_payload(
     raise ValueError(f"Unsupported mode: {mode}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for default evaluators."""
-    parser = argparse.ArgumentParser(description="Run default detailed evaluators")
-    parser.add_argument("--run-dir", required=True, help="Path to simulation output run directory")
-    parser.add_argument("--output", required=True, help="Path to write evaluator output JSON")
+    parser = evaluator_parser("Run default detailed evaluators")
     parser.add_argument(
         "--mode",
         required=True,
@@ -67,32 +65,27 @@ def parse_args() -> argparse.Namespace:
             "(probe_records_by_type, plot_dir, context)."
         ),
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Run selected evaluator and write JSON payload."""
-    args = parse_args()
-    run = load_run(Path(args.run_dir).expanduser().resolve())
+    args = parse_args(argv)
     output = Path(args.output).expanduser().resolve()
+    stream = "probe_events" if args.mode in PROBE_FILTER_BY_MODE else "action_events"
 
-    probe_mode = args.mode in PROBE_FILTER_BY_MODE
-    event_files = run.probe_event_files() if probe_mode else run.action_event_files()
-    if not event_files:
-        raise FileNotFoundError(
-            f"Run manifest lists no events for mode {args.mode!r}: {run.run_dir}"
+    def evaluate(run: RunArtifact) -> dict[str, Any]:
+        event_files = required_event_files(run, stream)
+        events = list(run.iter_events(stream))
+        payload = _build_payload(args.mode, events, run.run_dir, run.action_labels)
+        payload["mode"] = args.mode
+        payload["source_file"] = ", ".join(str(path) for path in event_files)
+        payload["plots"] = build_probe_plots(
+            args.mode, events, run.run_dir, output, postprocessors=list(args.postprocessor or [])
         )
-    events = list(run.iter_probes() if probe_mode else run.iter_actions())
-    payload = _build_payload(args.mode, events, run.run_dir, run.action_labels)
-    payload["mode"] = args.mode
-    payload["run_dir"] = str(run.run_dir)
-    payload["source_file"] = ", ".join(str(path) for path in event_files)
-    payload["plots"] = build_probe_plots(
-        args.mode, events, run.run_dir, output, postprocessors=list(args.postprocessor or [])
-    )
+        return payload
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    run_evaluator(evaluate, args=args)
 
 
 if __name__ == "__main__":

@@ -9,8 +9,6 @@ than duplicating them — ``effective_config.yaml`` stays the config record and
 
 from __future__ import annotations
 
-import contextlib
-import json
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, is_dataclass
@@ -25,6 +23,7 @@ from silisocs.evaluations.action_events import (
     resolve_probe_event_files,
 )
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, EventSemantics
+from silisocs.runtime.io.atomic import write_json_atomic
 from silisocs.runtime.provenance import environment_provenance
 
 logger = logging.getLogger(__name__)
@@ -99,7 +98,7 @@ def backend_committed_nothing(game_master: Any) -> bool:
 
     The committed-events mirror is the authoritative "did anything happen" signal;
     a backend whose actions bypass invoke-layer auto-logging and never call
-    ``_log_action_event`` runs to completion and leaves every analysis panel blank.
+    ``BackendApp.log_event`` runs to completion and leaves every analysis panel blank.
     Shared by the run-end warning
     (``session._warn_silent_backends``) and the persisted health block below so both
     judge silence identically.
@@ -202,21 +201,13 @@ def write_run_manifest(**kwargs: Any) -> Path | None:
     Never raises: the manifest is a convenience index and must not fail a run
     that already completed (or mask the real error of one that failed).
     """
-    output_dir = Path(kwargs["output_dir"])
-    tmp: Path | None = None
+    path = Path(kwargs["output_dir"]) / MANIFEST_FILENAME
     try:
-        manifest = build_run_manifest(**kwargs)
-        path = output_dir / MANIFEST_FILENAME
-        # Temp file + atomic rename: readers (Studio's catalog re-loads the
-        # run the moment this file's stat changes) must never see a
-        # half-written manifest, especially at the provisional->final rewrite.
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        # Atomic: readers (Studio's catalog re-loads the run the moment this file's
+        # stat changes) must never see a half-written manifest, especially at the
+        # provisional->final rewrite.
+        write_json_atomic(path, build_run_manifest(**kwargs), indent=2, default=str)
     except Exception:
         logger.warning("failed to write %s", MANIFEST_FILENAME, exc_info=True)
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
         return None
     return path

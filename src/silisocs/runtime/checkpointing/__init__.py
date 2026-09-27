@@ -12,6 +12,7 @@ from silisocs.runtime.checkpointing.replay_mappers import (
 )
 from silisocs.runtime.checkpointing.restore import (
     CheckpointRestoreStrategy,
+    RestoreContext,
     SocialActionEventReplayRestore,
     build_checkpoint_restore,
     build_per_gm_checkpoint_restores,
@@ -46,6 +47,7 @@ __all__ = [
     "CheckpointRestoreStrategy",
     "CheckpointSaveStrategy",
     "MonolithicJsonSaveStrategy",
+    "RestoreContext",
     "ShardedCheckpointSaveStrategy",
     "SocialActionEventReplayRestore",
     "build_checkpoint_restore",

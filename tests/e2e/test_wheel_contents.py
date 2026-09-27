@@ -21,22 +21,21 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # packaging change (a new asset, a dropped one, a vendored bundle moved out of
 # the base wheel) has to be made deliberately rather than noticed in production.
 #
-# `plotly.min.js`/`cytoscape.min.js` are vendored third-party bundles and are
-# ~1.7 MB of the wheel, but they stay in the BASE wheel on purpose: package-data
-# cannot be conditioned on an extra, and `analysis/report.py` inlines both into
-# the self-contained static report, which is not behind the `analysis` extra.
 EXPECTED_STUDIO_JS = {
     "boot.js",
     "composer.js",
-    "cytoscape.min.js",
     "explore.js",
-    "panels.js",
-    "plotly.min.js",
     "runs.js",
     "scenario.js",
     "studio.js",
     "study.js",
 }
+# The analysis layer's shared rendering assets, which Studio serves and the static
+# report inlines. `plotly.min.js`/`cytoscape.min.js` are vendored third-party
+# bundles and are ~1.7 MB of the wheel, but they stay in the BASE wheel on purpose:
+# package-data cannot be conditioned on an extra, and `analysis/report.py` inlines
+# both into the self-contained static report, which is not behind the `analysis` extra.
+EXPECTED_ANALYSIS_ASSETS = {"_output.html", "cytoscape.min.js", "panels.js", "plotly.min.js"}
 
 
 @pytest.mark.subprocess
@@ -73,3 +72,6 @@ def test_wheel_ships_engine_and_config_but_not_repo_content(tmp_path):
         f"extra={sorted(shipped_js - EXPECTED_STUDIO_JS)} "
         f"missing={sorted(EXPECTED_STUDIO_JS - shipped_js)}"
     )
+    assets = "silisocs/analysis/assets/"
+    shipped_assets = {name.rsplit("/", 1)[1] for name in names if assets in name}
+    assert shipped_assets == EXPECTED_ANALYSIS_ASSETS, sorted(shipped_assets)

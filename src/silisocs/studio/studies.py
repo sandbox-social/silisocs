@@ -8,7 +8,7 @@ from typing import Any
 import yaml
 
 from silisocs.evaluations.run_artifact import StudyArtifact
-from silisocs.evaluations.study_matrix import resolve_scenarios, resolve_seeds, string_list
+from silisocs.evaluations.study_matrix import matrix_cells
 from silisocs.studies.study_schema import validate_schema
 from silisocs.studio.save_conflicts import check_fingerprint, fingerprint_text
 from silisocs.studio.scenario_repository import leading_comment_block
@@ -16,9 +16,9 @@ from silisocs.studio.scenario_repository import leading_comment_block
 
 def evaluation_presets() -> tuple[str, ...]:
     """Return study evaluator presets from the runner's canonical registry."""
-    from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS
+    from silisocs.studies.evaluation_presets import EVAL_PRESETS
 
-    return tuple(sorted(BUILTIN_EVAL_PRESETS))
+    return tuple(sorted(EVAL_PRESETS))
 
 
 class StudyRepository:
@@ -205,28 +205,11 @@ def study_board(directory: Path) -> list[dict[str, Any]]:
 def planned_run_count(definition: dict[str, Any]) -> int:
     """Return how many runs the study plans, without filesystem checks.
 
-    Resolves each condition's scenarios and seeds with the same tolerant helpers
-    the progress board uses, so the count honors per-condition ``scenarios`` /
-    ``seeds`` / ``seed`` / ``seed_repeats``, ``study.base_scenarios`` and
-    ``run_defaults.scenario``. A ``reuse_existing`` condition counts its reused
-    runs; a condition whose seeds cannot be resolved counts none.
+    Counts the cells of the shared tolerant matrix projection
+    (:func:`~silisocs.evaluations.study_matrix.matrix_cells`) the progress board
+    uses: per-condition ``scenarios``/``seeds``/``seed``/``seed_repeats``,
+    ``study.base_scenarios`` and ``run_defaults.scenario``; a ``reuse_existing``
+    condition counts its reused runs, and one whose seeds cannot be resolved
+    counts none.
     """
-    meta = _mapping(definition.get("study"))
-    run_defaults = _mapping(meta.get("run_defaults"))
-    base_scenarios = resolve_scenarios(meta, run_defaults) or ["default"]
-    total = 0
-    for hypothesis in _mapping(definition.get("hypotheses")).values():
-        for raw_condition in _mapping(_mapping(hypothesis).get("conditions")).values():
-            condition = _mapping(raw_condition)
-            if _mapping(condition.get("execution")).get("mode") == "reuse_existing":
-                runs = _mapping(condition.get("reuse")).get("runs")
-                total += len(runs) if isinstance(runs, list) else 0
-                continue
-            scenarios = string_list("condition.scenarios", condition.get("scenarios"))
-            seeds = resolve_seeds(run_defaults, condition) or []
-            total += len(scenarios or base_scenarios) * len(seeds)
-    return total
-
-
-def _mapping(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
+    return len(matrix_cells(definition))

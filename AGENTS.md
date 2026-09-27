@@ -160,7 +160,10 @@ over `built_in`; `params` are strict constructor arguments that fail at build on
 an unknown key; `params: null` clears an inherited block. The rules are written
 once in [docs/configuration.md → Slots](docs/configuration.md#slots), and adding
 a slot means documenting it in that table. Anything you add that a user selects
-by name should be a slot, not a new config shape.
+by name should be a slot, not a new config shape. Slots are resolved by
+`runtime.class_loading.build_slot` (or `slot_class` when the class must be
+inspected before it is built); a new slot calls it rather than re-implementing
+resolution.
 
 Note: scenario `world/default.yaml` files REPLACE the base world group (Hydra
 searchpath shadowing), so every scenario must re-declare the universal run
@@ -629,7 +632,8 @@ logged read. The invocation layer logs plain returns and
 `ActionResult(committed=False)` for rejected or idempotent calls. On the
 `@app_action` decorator, `log=False` disables logging for a deliberate read and
 `log_as` selects a stable label; on the returned `ActionResult`, the `data`
-field supplies derived logged fields. `_log_action_event` remains for
+field supplies derived logged fields. `log_event(source_user, label, data)` (the
+public seam; `_log_action_event` is its internal implementation) remains for
 non-action commit points and direct dispatchers; calling it during an invoked
 action suppresses the automatic row. `invoke_action_detailed(name, kwargs) ->
 (committed, result)` reports the outcome to committed-counting policies.
@@ -638,9 +642,17 @@ on `BackendApp` — the supported runtime read path so scenario code (routers,
 intervention conditions, state-dependent policies) can ask "how many X committed
 so far" without scraping the log file: `count_committed_events(labels=..., agent=...,
 since_episode=..., before_episode=..., text_contains_any=...)` and the
-`iter_committed_events(...)` generator behind it (per-backend / per-GM; snapshot
-backends round-trip it via the `_committed_events_state()`/`_restore_committed_events()`
-helpers, replay-restored ones rebuild it for free).
+`iter_committed_events(...)` generator behind it (per-backend / per-GM). Every
+backend round-trips it for free: checkpoints go through the non-overridable
+`BackendApp.checkpoint_state()` / `restore_checkpoint_state()`, which save the
+mirror beside `get_state()` (the backend's OWN state only) under the reserved
+`committed_events` key; replay-restored backends rebuild it as they replay.
+Episode stamping is `backend.set_episode_index(step)` over the class's
+`episode_loggers`; reads use `current_episode()` / `episode_index`, never a
+logger attribute. `PlatformBackedSocialApp` owns the SQLite lifecycle: a
+subclass declares `platform_class` (+ `db_path`) and gets opening, snapshot
+checkpoints and shutdown, with `_extra_state()` / `_apply_extra_state()` for its
+own additions.
 
 **Backend restore contract** (backend authors): a backend supports either (or both)
 of two restore paths, and **a backend implements only `get_state`/`set_state`** —
@@ -655,7 +667,10 @@ there is no backend-level replay method.
    a registry keyed by `backend_type` (`runtime/checkpointing/replay_mappers.py`);
    a backend "supports replay" exactly when a mapper is registered for its
    `backend_type`. Opt in with `register_replay_mapper(backend_type, mapper)`
-   (mirrors `register_llm_provider`) — no core edit. Each backend class declares
+   (mirrors `register_llm_provider`) — no core edit. A custom
+   `sim.checkpoint.restore` strategy implements `restore(self, context:
+   RestoreContext)`; new restore inputs go on `RestoreContext`, never on the
+   signature. Each backend class declares
    the labels IT logs that change no replayable state (`non_replayable_labels`,
    unioned over the MRO by `replay_skipped_labels()`: `BackendApp` owns
    `finish_action_episode`, the social bases their setup/timeline/recsys rows);
@@ -849,7 +864,10 @@ Start from these files to understand the flow:
 8. **Run loading**: `src/silisocs/evaluations/run_artifact.py` — `load_run`/`load_study`
    typed artifact loaders (they require `run_manifest.json`; there is no legacy
    fallback); Studio, analysis tools, and study evaluators load runs through this,
-   never by rediscovering the file layout. Content ids are namespaced refs from the
+   never by rediscovering the file layout: named files via
+   `RunArtifact.artifact_path(key)`, streams via `EVENT_STREAMS` /
+   `event_files(stream)`, backend semantics via `RunArtifact.semantics_for(gm_name)`;
+   an evaluator is `run_evaluator(evaluate)` (`evaluations/cli.py`). Content ids are namespaced refs from the
    declared event semantics (`evaluations/content_refs.py`,
    `analysis.content_index`) — never key content by a bare id; per-agent counts
    use `EventFrame.agent_events()` / `is_agent_event` (runtime rows use

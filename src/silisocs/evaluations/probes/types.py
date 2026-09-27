@@ -28,7 +28,7 @@ from typing import Any, ClassVar
 
 from silisocs.runtime.class_loading import load_class
 from silisocs.runtime.text import match_choice, normalize_binary, parse_numbers
-from silisocs.runtime.types import ActionSpec, OutputType
+from silisocs.runtime.types import SCHEMA_KEY, ActionSpec, OutputType
 
 
 def _get_agent_name(agent: Any) -> str:
@@ -379,13 +379,13 @@ class StructuredProbe(ProbeBase):
                 prompt=prompt,
                 output_type=OutputType.STRUCTURED,
                 tag="structured_probe",
-                extra_args={"schema": self._schema},
+                extra_args={SCHEMA_KEY: self._schema},
             )
         except TypeError:
             return ActionSpec(
                 prompt=prompt,
                 output_type=OutputType.STRUCTURED,
-                extra_args={"schema": self._schema},
+                extra_args={SCHEMA_KEY: self._schema},
             )
 
     def form_question_for_agent(self, agent: Any) -> str:

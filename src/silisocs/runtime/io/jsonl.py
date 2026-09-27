@@ -13,6 +13,7 @@ from itertools import count
 from pathlib import Path
 from typing import Any
 
+from silisocs.runtime.io.atomic import open_atomic
 from silisocs.runtime.io.json_safe import json_safe
 
 
@@ -151,12 +152,10 @@ def rewrite_jsonl(path: Path, keep: Callable[[dict[str, Any]], bool]) -> None:
     The caller guarantees no writer holds ``path`` open (see
     :func:`close_jsonl_writers`); a writer would keep appending to the replaced file.
     """
-    tmp_path = path.with_name(path.name + ".tmp")
-    with path.open(encoding="utf-8") as src, tmp_path.open("w", encoding="utf-8") as dst:
+    with path.open(encoding="utf-8") as src, open_atomic(path) as dst:
         for line in src:
             if line.strip() and keep(json.loads(line)):
                 dst.write(line if line.endswith("\n") else line + "\n")
-    os.replace(tmp_path, path)
 
 
 def append_jsonl_line(path: Path, item: Any, lock: threading.Lock | None = None) -> None:

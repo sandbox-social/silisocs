@@ -49,14 +49,12 @@ Usage (the study-runner contract):
 
 from __future__ import annotations
 
-import argparse
-import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from silisocs.evaluations.action_events import resolve_action_event_files
-from silisocs.evaluations.run_artifact import iter_jsonl
+from silisocs.evaluations.cli import run_evaluator
+from silisocs.evaluations.run_artifact import RunArtifact, load_run
 
 CONTRIBUTE_LABEL = "contribute"
 RESOLVED_LABEL = "round_resolved"
@@ -70,31 +68,26 @@ def _num(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _manifest(run_dir: Path) -> dict[str, Any]:
-    """The run's self-describing ``run_manifest.json``, or ``{}`` when absent."""
-    try:
-        data = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _episodes_run(run_dir: Path) -> int | None:
+def _episodes_run(run: RunArtifact) -> int | None:
     """Episodes the engine actually executed, from ``sim_metrics.json``.
 
     Every executed episode appends one ``episode_metrics`` row, so this is the
     ground truth for rounds played even when a run was stopped early or crashed
     mid-study. ``None`` when the metrics file is absent (legacy/synthetic runs).
     """
-    try:
-        data = json.loads((run_dir / "sim_metrics.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    episodes = data.get("episode_metrics") if isinstance(data, dict) else None
+    episodes = (run.metrics or {}).get("episode_metrics")
     if not isinstance(episodes, list) or not episodes:
         return None
     indices = [int(_num(row.get("episode"), -1.0)) for row in episodes if isinstance(row, dict)]
     return (max(indices) + 1) if indices and max(indices) >= 0 else None
+
+
+def _health_failures(run: RunArtifact) -> int | None:
+    """Sum of the run's degraded-run counters, or None when it recorded no health."""
+    health = run.health
+    if not health:
+        return None
+    return sum(value for name, value in health.items() if name != "silent_backends")
 
 
 def _empty_payload(run_dir: Path) -> dict[str, Any]:
@@ -134,30 +127,22 @@ def _payoff_totals(
     return total_collective, total_floor, total_optimal
 
 
-def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
+def evaluate(run: RunArtifact) -> dict[str, Any]:
     """Compute cooperation/payoff scalars from a run's committed contribution events.
 
     Reconciled with the backend's payoff semantics: metrics are computed over the
     full ``roster x rounds`` grid (missing decisions = 0), not only over emitted
     rows, so opting out counts as free-riding.
     """
-    files = resolve_action_event_files(run_dir)
-    rows = [row for row in iter_jsonl(files) if row.get("event_type") == "action"]
+    run_dir = run.run_dir
+    rows = [row for row in run.iter_actions() if row.get("event_type") == "action"]
     contributions = [row for row in rows if row.get("label") == CONTRIBUTE_LABEL]
     resolved = [row for row in rows if row.get("label") == RESOLVED_LABEL]
-    manifest = _manifest(run_dir)
 
-    if not contributions:
-        # Total silence is deliberate defection (0.0) only for a demonstrably
-        # healthy run; a degraded/unknown pipeline is excluded, not scored.
-        health = manifest.get("health")
-        failures = (
-            sum(value for value in health.values() if isinstance(value, int))
-            if isinstance(health, dict)
-            else None
-        )
-        if not resolved or failures != 0:
-            return _empty_payload(run_dir)
+    # Total silence is deliberate defection (0.0) only for a demonstrably
+    # healthy run; a degraded/unknown pipeline is excluded, not scored.
+    if not contributions and (not resolved or _health_failures(run) != 0):
+        return _empty_payload(run_dir)
 
     # Deduplicate by (player, round), last-write-wins: idempotent under resume.
     # Both row kinds carry the game parameters, so an all-silent run still
@@ -187,8 +172,8 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     # the grid). The manifest's num_steps is the configured TARGET — only a
     # fallback, or an early-stopped run's un-run rounds would score as silence.
     observed = (max(rounds_seen) + 1) if rounds_seen else 0
-    ran = _episodes_run(run_dir)
-    n_rounds = max(ran if ran is not None else int(_num(manifest.get("num_steps"), 0.0)), observed)
+    ran = _episodes_run(run)
+    n_rounds = max(ran if ran is not None else int(_num(run.num_steps, 0.0)), observed)
 
     round_pool: dict[int, float] = defaultdict(float)
     per_player_total: dict[str, float] = defaultdict(float)
@@ -243,17 +228,10 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     }
 
 
-def main() -> None:
-    """Parse ``--run-dir``/``--output`` and write the eval JSON."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", required=True)
-    parser.add_argument("--output", "-o", required=True)
-    args = parser.parse_args()
-    result = evaluate_run_dir(Path(args.run_dir))
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+def evaluate_run_dir(run_dir: str | Path) -> dict[str, Any]:
+    """Evaluate the run at ``run_dir`` (loaded through its manifest)."""
+    return evaluate(load_run(run_dir))
 
 
 if __name__ == "__main__":
-    main()
+    run_evaluator(evaluate, description=__doc__)

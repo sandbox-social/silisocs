@@ -9,13 +9,7 @@ from typing import Any
 from silisocs.agents.base_agent import Agent
 from silisocs.initialization.context import AgentInitializationContext, InitializationContext
 from silisocs.runtime import concurrency
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs as _instantiate_with_supported_kwargs,
-)
-from silisocs.runtime.class_loading import (
-    load_class as _load_class,
-)
-from silisocs.runtime.class_loading import slot_parts
+from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.language_models import LanguageModel
 
 
@@ -98,29 +92,18 @@ def _normalize_memories(memories: object) -> list[str]:
 
 def build_agent_initializer(slot_cfg: Mapping[str, Any] | None = None) -> AgentInitializer:
     """Build an agent initializer from ``sim.initialization.agents`` config."""
-    built_in, class_path, params = slot_parts(slot_cfg or {})
-    if class_path:
-        initializer = _instantiate_with_supported_kwargs(_load_class(class_path), params)
-    else:
-        built_in = built_in or "default"
-        from silisocs.initialization.agents.formative import FormativeAgentInitializer
-
-        built_ins: dict[str, type[AgentInitializer]] = {
+    initializer: AgentInitializer = build_slot(
+        slot_cfg,
+        built_ins={
             "default": DefaultAgentInitializer,
             "raw_memory": RawMemoryAgentInitializer,
-            "formative_memory": FormativeAgentInitializer,
+            # Lazy: formative imports this module (its base class).
+            "formative_memory": "silisocs.initialization.agents.formative.FormativeAgentInitializer",
             "none": NoOpAgentInitializer,
-            "disabled": NoOpAgentInitializer,
-        }
-        if built_in not in built_ins:
-            options = ", ".join(sorted(built_ins))
-            raise ValueError(
-                f"Unknown sim.initialization.agents built_in '{built_in}'. Available: {options}"
-            )
-        initializer = _instantiate_with_supported_kwargs(built_ins[built_in], params)
-    if not isinstance(initializer, AgentInitializer):
-        raise TypeError(
-            "Agent initializer must subclass "
-            "silisocs.initialization.agents.runtime.AgentInitializer"
-        )
+        },
+        aliases={"disabled": "none"},
+        default="default",
+        base=AgentInitializer,
+        config_path="sim.initialization.agents",
+    )
     return initializer

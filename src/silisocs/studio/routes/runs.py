@@ -138,8 +138,6 @@ def _run_facets(artifact: Any) -> dict[str, Any]:
             max_episode = max(max_episode, episode)
         if row.get("label"):
             probes.add(str(row["label"]))
-    from silisocs.analysis.panels._shared import backend_types  # noqa: PLC0415
-
     return {
         "max_episode": max_episode,
         "action_count": action_count,
@@ -147,7 +145,7 @@ def _run_facets(artifact: Any) -> dict[str, Any]:
         "probes": sorted(probes),
         # Manifest-declared backend types; backend_select controls render only
         # when a run actually has more than one.
-        "backends": backend_types(artifact),
+        "backends": artifact.backend_types,
     }
 
 
@@ -156,7 +154,7 @@ def _watch_snapshot(artifact: Any, job: Any, facets: dict[str, Any]) -> dict[str
     status = str(artifact.status or job.status)
     total_steps = artifact.num_steps
     latest_episode = int(facets.get("max_episode", -1))
-    if status == "success" and total_steps:
+    if artifact.is_complete and total_steps:
         step = episode_label(total_steps - 1, total_steps, finished=True)
     elif latest_episode >= 0:
         step = episode_label(latest_episode, total_steps, finished=False)
@@ -337,7 +335,7 @@ def run_page(
     checkpoint_steps, checkpoint_error = _checkpoint_listing(record.path)
     game_masters = record.artifact.game_masters
     backend_branchable = bool(game_masters) and all(
-        item.get("supports_checkpoint_branching") for item in game_masters
+        item.supports_checkpoint_branching for item in game_masters
     )
     active_tab = tab or (
         "watch" if related_job and related_job.status in {"queued", "running"} else "overview"

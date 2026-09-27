@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from silisocs.runtime.types import (
     CHOICE_ACTION_TYPES,
     FREE_ACTION_TYPES,
+    MODEL_KWARGS_KEY,
+    SCHEMA_KEY,
+    TOOL_MODE_KEY,
+    TOOLS_KEY,
     ActionOutput,
     ActionSpec,
     OutputType,
@@ -77,7 +81,7 @@ def plan_model_call(context: str, action_spec: ActionSpec) -> ActionOutput | Mod
     if planner is None:
         raise NotImplementedError(f"Unsupported output type: {output_type}")
     prompt = _join_context_and_prompt(context, action_spec.prompt)
-    model_kwargs = dict(action_spec.extra_args.get("model_kwargs") or {})
+    model_kwargs = dict(action_spec.extra_args.get(MODEL_KWARGS_KEY) or {})
     return planner(prompt, action_spec, model_kwargs)
 
 
@@ -251,13 +255,13 @@ def _plan_tool_calls(
     prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
 ) -> ModelCallPlan:
     """Plan tool calls: ``sample_tool_calls(prompt, tools, mode=...)``."""
-    tools = action_spec.extra_args.get("tools")
+    tools = action_spec.extra_args.get(TOOLS_KEY)
     if not isinstance(tools, list) or not tools:
         raise ValueError("TOOL_CALLS action spec requires extra_args['tools'].")
     return ModelCallPlan(
         "sample_tool_calls",
         (prompt, tools),
-        {"mode": str(action_spec.extra_args.get("tool_mode") or "single"), **model_kwargs},
+        {"mode": str(action_spec.extra_args.get(TOOL_MODE_KEY) or "single"), **model_kwargs},
         _finish_tool_calls,
     )
 
@@ -272,7 +276,7 @@ def _plan_structured(
     prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
 ) -> ModelCallPlan:
     """Plan a JSON object: ``sample_structured(prompt, schema)``."""
-    schema = action_spec.extra_args.get("schema")
+    schema = action_spec.extra_args.get(SCHEMA_KEY)
     if not isinstance(schema, dict) or not schema:
         raise ValueError("STRUCTURED action spec requires extra_args['schema'].")
     return ModelCallPlan("sample_structured", (prompt, schema), model_kwargs, _finish_structured)

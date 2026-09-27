@@ -453,7 +453,11 @@ workspace or the environment lives on a networked filesystem:
   implementations the composer offers.
 
 Both now run on a background warm-up thread started when the app is created, so
-the server answers as soon as it binds. While the warm-up is in flight, browser
+the server answers as soon as it binds. The warm-up first imports installed
+`silisocs.plugins` entry points (`silisocs.runtime.plugins.load_plugins`), so the
+panels, event semantics, providers and evaluator presets a plugin registers
+appear in Studio exactly as they do in a run; a broken plugin warns and is
+skipped. While the warm-up is in flight, browser
 navigations (`GET` requests that accept `text/html`, outside `/api`) get a
 self-contained warming screen that shows the current phase, polls `/api/ready`,
 and reloads when it turns ready. Everything else is served normally: API
@@ -469,8 +473,12 @@ unauthorized request is answered with `401` whether Studio is warm or not.
 Studio's pages are Jinja templates under `silisocs/studio/templates/`; its
 client code is plain classic scripts under `silisocs/studio/static/`, served
 (and ETag-cached, read once at startup) from `/assets/<name>`. Every `.js` file
-in `static/` that is not a vendored `*.min.js` bundle is published
-automatically, so adding a module is one file.
+in `static/` is published automatically, so adding a module is one file. The
+PanelOutput renderers and chart runtimes are not Studio's: they live in the
+analysis layer (`silisocs/analysis/assets/` — the `_output.html` macro,
+`panels.js`, and the vendored Plotly/Cytoscape bundles), which Studio serves
+and the static report (`silisocs-report`) inlines, so both surfaces render one
+implementation.
 
 A template contains **no JavaScript**. It carries one JSON data island plus the
 page modules it needs — one for most pages, two for the composer pages, which

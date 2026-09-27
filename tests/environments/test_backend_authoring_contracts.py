@@ -317,7 +317,7 @@ def test_a_backend_that_only_narrates_is_reported_at_run_end(tmp_path, caplog):
 
     _warn_silent_backends([_GameMaster(backend)], logging.getLogger("test"))
     assert "committed no structured action events" in caplog.text
-    assert "_log_action_event" in caplog.text  # names the fix
+    assert "log_event(source_user, label, data)" in caplog.text  # names the fix
 
 
 def test_a_backend_that_commits_is_not_reported(tmp_path, caplog):

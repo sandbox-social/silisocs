@@ -75,20 +75,27 @@ def _write_run(
     (tmp_path / "action_events.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
     )
+    # A manifest with no health block: the run's artifact index, nothing vouched.
+    _update_manifest(
+        tmp_path,
+        status="success",
+        artifacts={"action_events": ["action_events.jsonl"], "sim_metrics": "sim_metrics.json"},
+    )
     return tmp_path
 
 
+def _update_manifest(run_dir: Path, **fields: Any) -> None:
+    path = run_dir / "run_manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    path.write_text(json.dumps({**manifest, **fields}), encoding="utf-8")
+
+
 def _write_manifest(run_dir: Path, *, num_steps: int, turn_failures: int = 0) -> None:
-    """Write the minimal run_manifest.json slice the evaluator reads."""
-    (run_dir / "run_manifest.json").write_text(
-        json.dumps(
-            {
-                "status": "success",
-                "num_steps": num_steps,
-                "health": {"agent_turn_failures": turn_failures, "action_parse_failures": 0},
-            }
-        ),
-        encoding="utf-8",
+    """Record the manifest slice the evaluator reads: target steps and run health."""
+    _update_manifest(
+        run_dir,
+        num_steps=num_steps,
+        health={"agent_turn_failures": turn_failures, "action_parse_failures": 0},
     )
 
 
@@ -220,8 +227,8 @@ def test_all_silent_degraded_run_is_excluded(tmp_path: Path) -> None:
     assert _EVAL.evaluate_run_dir(run_dir)["aggregated"]["avg_contribution_rate"] is None
 
 
-def test_all_silent_run_without_manifest_is_excluded(tmp_path: Path) -> None:
-    """With no manifest to vouch for run health, silence cannot be attributed."""
+def test_all_silent_run_without_recorded_health_is_excluded(tmp_path: Path) -> None:
+    """With no health block to vouch for the run, silence cannot be attributed."""
     run_dir = _write_run(tmp_path, [], resolved_rounds=[0, 1, 2])
     assert _EVAL.evaluate_run_dir(run_dir)["aggregated"]["avg_contribution_rate"] is None
 

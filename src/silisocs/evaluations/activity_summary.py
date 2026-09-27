@@ -4,20 +4,19 @@ Modes:
 - activity: action label counts and basic run coverage (the run's action events)
 - probes: probe label coverage and response counts (the run's probe events)
 
-Runs are loaded through :func:`~silisocs.evaluations.run_artifact.load_run`.
+Runs are loaded and payloads written by :func:`~silisocs.evaluations.cli.run_evaluator`.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 from collections import Counter
-from pathlib import Path
 from typing import Any
 
+from silisocs.evaluations.cli import evaluator_parser, required_event_files, run_evaluator
 from silisocs.evaluations.normalize import is_agent_event, safe_int
 from silisocs.evaluations.probe_scoring import has_probe_response
-from silisocs.evaluations.run_artifact import load_run
+from silisocs.evaluations.run_artifact import RunArtifact
 
 VALID_MODES = {"activity", "probes"}
 
@@ -76,39 +75,32 @@ def _summarize_probes(events: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
-    parser = argparse.ArgumentParser(description="Summarize one run directory's action events")
-    parser.add_argument("--run-dir", required=True, help="Path to simulation output run directory")
-    parser.add_argument("--output", required=True, help="Path to write summary JSON")
+    parser = evaluator_parser("Summarize one run directory's action events")
     parser.add_argument(
         "--mode",
         default="activity",
         choices=sorted(VALID_MODES),
         help="Summary mode",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    """Run evaluator and write summary JSON."""
-    args = parse_args()
-    run = load_run(Path(args.run_dir).expanduser().resolve())
-    out_path = Path(args.output).expanduser().resolve()
-
-    probes = args.mode == "probes"
-    event_files = run.probe_event_files() if probes else run.action_event_files()
-    if not event_files:
-        raise FileNotFoundError(
-            f"Run manifest lists no events for mode {args.mode!r}: {run.run_dir}"
-        )
-    events = list(run.iter_probes() if probes else run.iter_actions())
-    payload = _summarize_probes(events) if probes else _summarize_activity(events)
-
-    payload["run_dir"] = str(run.run_dir)
+def summarize(run: RunArtifact, mode: str = "activity") -> dict[str, Any]:
+    """Summarize a run's action (``activity``) or probe (``probes``) events."""
+    stream = "probe_events" if mode == "probes" else "action_events"
+    event_files = required_event_files(run, stream)
+    events = list(run.iter_events(stream))
+    payload = _summarize_probes(events) if mode == "probes" else _summarize_activity(events)
     payload["source_file"] = ", ".join(str(path) for path in event_files)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run evaluator and write summary JSON."""
+    args = parse_args(argv)
+    run_evaluator(lambda run: summarize(run, args.mode), args=args)
 
 
 if __name__ == "__main__":

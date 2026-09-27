@@ -643,6 +643,33 @@ config keeps its behavior.
 
 ### Analysis
 
+- **Checkpoint restore strategies take a `RestoreContext`.**
+  `restore(self, *, game_masters, action_events_files, checkpoint_step,
+  authoritative_gm_names=..., flow_chains=None)` is replaced by
+  `restore(self, context: RestoreContext)` (`from silisocs.runtime.checkpointing
+  import RestoreContext`): read `context.game_masters`,
+  `context.action_events_files`, `context.checkpoint_step`,
+  `context.authoritative_gm_names`, `context.flow_chains`; `context.run_dir` is the
+  source run and `context.replay_game_masters()` the GMs to rebuild. A subclass
+  keeping the old signature fails at import with a `TypeError` naming this.
+- **Backend checkpoint contract.** `get_state()` / `set_state()` cover the
+  backend's own state only — drop any `committed_events` entry and
+  `_restore_committed_events` call (the reserved key now raises); the framework's
+  `checkpoint_state()` / `restore_checkpoint_state()` add the mirror. A
+  `PlatformBackedSocialApp` subclass declares `platform_class` (and `db_path`)
+  instead of building `_platform` itself; one that keeps building it must override
+  `get_state` / `set_state`, because the base now snapshots. Read the episode with
+  `backend.current_episode()` / `episode_index`, and log non-action commits with
+  `backend.log_event(source_user, label, data)`.
+- **Slot params may not shadow runtime arguments.** Setting a slot `params` key
+  that the runtime injects (e.g. `config` on a custom engine) now raises instead
+  of being silently overridden.
+- **Run artifacts.** `RunArtifact.game_masters` returns `GameMasterRecord`
+  objects (attributes, not dict keys); read named files with
+  `artifact_path(key)` and event streams with `event_files(stream)`. A panel's
+  `requires` must name an `EVENT_STREAMS` key. Studio no longer discovers
+  `*.db` files the manifest does not declare. Rendering assets moved from
+  `studio/templates` / `studio/static` to `silisocs/analysis/assets/`.
 - **Content ids are namespaced refs.** The content feed, interaction network
   and exposure join resolve ids from each backend's declared event semantics
   (`evaluations.content_refs`, `analysis.content_index`), so reddit post N and

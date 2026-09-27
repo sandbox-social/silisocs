@@ -528,3 +528,33 @@ def build_update_components(
         component = build_update_component(instance_config, context=context)
         components[_instance_key("update", instance_name, component)] = component
     return components
+
+
+def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none") -> dict[str, str]:
+    """Return the component built-in, per role, a backend runs with in generic action mode.
+
+    ``backend`` is a backend instance or class. The domain-neutral set: the
+    backend's own ``initialize`` hook (``app_initialize``), the observe default a
+    slot naming none gets for this backend, no scheduled update, the default
+    action prompt, and :func:`default_resolve_built_in` in ``generic`` action
+    mode — or ``tool_calling`` when ``tool_calling_mode`` is ``single``/``multi``.
+    Config authors (Studio's composer) write these instead of restating the
+    capability rules.
+    """
+    backend_cls = backend if isinstance(backend, type) else type(backend)
+    tool_calling = str(tool_calling_mode or "none").strip().lower() in {"single", "multi"}
+    return {
+        "initialize": "app_initialize",
+        "observe": (
+            "timeline_every_turn"
+            if issubclass(backend_cls, SocialBackendApp)
+            else "app_observation"
+        ),
+        "update": "none",
+        "action_prompt": "default",
+        "resolve": (
+            "tool_calling"
+            if tool_calling
+            else default_resolve_built_in(backend_cls, action_mode="generic")
+        ),
+    }

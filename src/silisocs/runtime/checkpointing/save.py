@@ -29,18 +29,17 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs,
-    load_class,
-    slot_parts,
-)
+from silisocs.environments.backends.sqlite_state import SQLITE_SNAPSHOT_KEY
+from silisocs.runtime.class_loading import build_slot
+from silisocs.runtime.io.atomic import write_json_atomic
 
 # Marker replacing a value extracted to a sidecar file in the sharded layout.
 FILE_REF_KEY = "__checkpoint_file_ref__"
 
 # Object-state keys whose (large, base64-encoded) values are extracted to
-# sidecar files by the sharded strategy. Today: the SQLite backend snapshot.
-_SIDECAR_B64_KEYS = frozenset({"db_snapshot_b64"})
+# sidecar files by the sharded strategy. Today: the SQLite backend snapshot, whose
+# key the SQLite state module owns.
+_SIDECAR_B64_KEYS = frozenset({SQLITE_SNAPSHOT_KEY})
 
 
 class CheckpointSaveStrategy(ABC):
@@ -63,8 +62,11 @@ class MonolithicJsonSaveStrategy(CheckpointSaveStrategy):
         checkpoint_file = os.path.join(checkpoint_path, f"step_{step}_checkpoint.json")
         # Object params/state are already json_safe'd in make_checkpoint_data.
         # No indent: pretty-printing roughly doubles the bytes written per
-        # checkpoint, and checkpoints are machine-read.
-        _write_json_atomic(checkpoint_data, checkpoint_file)
+        # checkpoint, and checkpoints are machine-read. Atomic + fsync'd:
+        # ``step_{N}_checkpoint.json`` is what resume discovery globs, so a process
+        # killed mid-write must not leave a truncated file there (auto_resume would
+        # pick it and fail on every later launch instead of falling back to N-1).
+        write_json_atomic(checkpoint_file, checkpoint_data, indent=None, fsync=True)
         return checkpoint_file
 
 
@@ -124,7 +126,7 @@ class ShardedCheckpointSaveStrategy(CheckpointSaveStrategy):
         # so it must never exist half-written. Shards/sidecars are already on
         # disk by now; a crash before this point leaves no manifest and resume
         # cleanly falls back to the previous step.
-        _write_json_atomic(manifest, checkpoint_file)
+        write_json_atomic(checkpoint_file, manifest, indent=None, fsync=True)
         return checkpoint_file
 
     def _extract_sidecars(
@@ -241,70 +243,20 @@ def _safe_name(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name) or "object"
 
 
-def _write_json_atomic(payload: dict[str, Any], path: str) -> None:
-    """Write JSON via a same-directory temp file + atomic rename.
-
-    ``step_{N}_checkpoint.json`` is what resume discovery globs and loads; a
-    process killed mid-``json.dump`` must not leave a truncated file there
-    (auto_resume would pick it as the latest checkpoint and fail on every
-    subsequent launch instead of falling back to step N-1).
-    """
-    tmp_path = f"{path}.tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(tmp_path)
-        raise
-
-
 def build_checkpoint_save_strategy(slot_cfg: Any | None) -> CheckpointSaveStrategy:
     """Build the configured checkpoint save strategy (default: monolithic JSON).
 
-    Mirrors ``build_checkpoint_restore``: a custom ``class_path`` (built with
-    ``params``) takes precedence over ``built_in``; the class must subclass
-    :class:`CheckpointSaveStrategy`. A missing slot keeps today's format.
+    A standard slot (``class_path`` wins over ``built_in``; ``params`` strict); a
+    custom class must subclass :class:`CheckpointSaveStrategy`.
     """
-    if slot_cfg is None:
-        return MonolithicJsonSaveStrategy()
-    built_in, class_path, kwargs = slot_parts(slot_cfg)
-    if class_path:
-        return _load_save_strategy(class_path, kwargs)
-    built_ins: dict[str, type[CheckpointSaveStrategy]] = {
-        "": MonolithicJsonSaveStrategy,
-        "monolithic_json": MonolithicJsonSaveStrategy,
-        "sharded": ShardedCheckpointSaveStrategy,
-    }
-    strategy_cls = built_ins.get(built_in)
-    if strategy_cls is None:
-        raise ValueError(
-            f"Unknown sim.checkpoint.save.built_in {built_in!r}. Available: "
-            "monolithic_json, sharded. Set sim.checkpoint.save.class_path for a "
-            "custom strategy."
-        )
-    strategy: CheckpointSaveStrategy = instantiate_with_supported_kwargs(
-        strategy_cls, kwargs, config_path="sim.checkpoint.save.params"
+    strategy: CheckpointSaveStrategy = build_slot(
+        slot_cfg,
+        built_ins={
+            "monolithic_json": MonolithicJsonSaveStrategy,
+            "sharded": ShardedCheckpointSaveStrategy,
+        },
+        default="monolithic_json",
+        base=CheckpointSaveStrategy,
+        config_path="sim.checkpoint.save",
     )
-    return strategy
-
-
-def _load_save_strategy(class_path: str, kwargs: Mapping[str, Any]) -> CheckpointSaveStrategy:
-    """Import and instantiate a custom CheckpointSaveStrategy from a class path."""
-    try:
-        cls = load_class(class_path, what="checkpoint save strategy")
-    except (ImportError, AttributeError, ValueError) as exc:
-        raise ValueError(
-            f"Could not import checkpoint save class_path {class_path!r}: {exc}"
-        ) from exc
-    strategy = instantiate_with_supported_kwargs(
-        cls, kwargs, config_path="sim.checkpoint.save.params"
-    )
-    if not isinstance(strategy, CheckpointSaveStrategy):
-        raise TypeError(
-            f"Checkpoint save class {class_path!r} must subclass CheckpointSaveStrategy."
-        )
     return strategy

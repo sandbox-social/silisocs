@@ -7,7 +7,6 @@ import contextlib
 import functools
 import hashlib
 import importlib
-import os
 import pkgutil
 import sys
 import threading
@@ -20,6 +19,7 @@ from typing import Any
 import yaml
 
 from silisocs.runtime.class_loading import load_attr
+from silisocs.runtime.io.atomic import write_text_atomic
 from silisocs.studio.scenario_repository import ScenarioRepository
 
 _MANIFEST_NAMES = ("silisocs-studio.yaml", "silisocs-studio.yml")
@@ -518,12 +518,10 @@ class WorkspaceCatalog:
             for item in self.sources
             if not item.primary
         ]
-        temporary = self.state_path.with_name(f".{self.state_path.name}.tmp")
-        temporary.write_text(
+        write_text_atomic(
+            self.state_path,
             yaml.safe_dump({"version": 1, "repositories": entries}, sort_keys=False),
-            encoding="utf-8",
         )
-        os.replace(temporary, self.state_path)
 
     @property
     def sources(self) -> tuple[RepositorySource, ...]:

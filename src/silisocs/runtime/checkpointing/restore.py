@@ -3,47 +3,91 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from omegaconf import OmegaConf
 
 from silisocs.runtime.checkpointing.replay_mappers import get_replay_mapper
-from silisocs.runtime.class_loading import (
-    instantiate_with_supported_kwargs,
-    load_class,
-    slot_parts,
-    supported_kwargs,
-)
+from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.types import ActionOutput
 
 
-class CheckpointRestoreStrategy:
-    """Checkpoint-owned runtime restore hook.
+@dataclass(frozen=True)
+class RestoreContext:
+    """Everything a restore strategy may read, handed over as one value.
 
-    ``authoritative_gm_names`` lists game masters this call should NOT
-    reconstruct because they were already restored elsewhere (from an
-    authoritative snapshot, or by a per-GM restore override), so a strategy
-    reconstructs only the remaining game masters. ``action_events_files`` is the
-    list of per-run action logs (one flat file for single-GM runs, one per-GM
-    file for multi-GM runs). ``flow_chains`` is the flow -> GM-sequence routing
-    topology resolved from config (engine config, not GM state), used to route
-    untagged replay events to their owning GM. Custom strategies should accept
-    ``**_`` for forward compatibility.
+    ``game_masters`` is the full GM set (so flow-chain routing stays intact);
+    ``authoritative_gm_names`` lists game masters this call must NOT reconstruct
+    because they were already restored elsewhere (from an authoritative snapshot, or
+    by a per-GM restore override). ``action_events_files`` are the source run's
+    action logs (one flat file for single-GM runs, one per GM for multi-GM runs);
+    ``flow_chains`` is the config-resolved flow -> GM-sequence routing topology, used
+    to route untagged events to their owning GM; ``run_dir`` is the source run
+    directory the checkpoint came from (``None`` when built programmatically). New
+    fields are added here, so a strategy's signature never changes again.
     """
 
-    def restore(
-        self,
-        *,
-        game_masters: Sequence[Any],
-        action_events_files: Sequence[Path],
-        checkpoint_step: int,
-        authoritative_gm_names: frozenset[str] = frozenset(),
-        flow_chains: Mapping[str, Any] | None = None,
-    ) -> None:
-        del game_masters, action_events_files, checkpoint_step, authoritative_gm_names, flow_chains
+    game_masters: Sequence[Any]
+    checkpoint_step: int
+    authoritative_gm_names: frozenset[str] = frozenset()
+    action_events_files: Sequence[Path] = ()
+    flow_chains: Mapping[str, Any] = field(default_factory=dict)
+    run_dir: Path | None = None
+
+    def replay_game_masters(self) -> list[Any]:
+        """The game masters this call reconstructs (not authoritatively restored)."""
+        return [
+            gm
+            for gm in self.game_masters
+            if str(getattr(gm, "name", "")) not in self.authoritative_gm_names
+        ]
+
+
+class CheckpointRestoreStrategy:
+    """Checkpoint-owned runtime restore hook: ``restore(context)``.
+
+    Subclasses override :meth:`restore` and read what they need from the
+    :class:`RestoreContext`. The pre-context keyword signature
+    (``restore(self, *, game_masters, action_events_files, checkpoint_step, ...)``)
+    is refused when the subclass is defined, naming the replacement.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        restore = cls.__dict__.get("restore")
+        if restore is not None and not _takes_context(restore):
+            raise TypeError(
+                f"{cls.__module__}.{cls.__qualname__}.restore uses the removed keyword "
+                "signature restore(*, game_masters, action_events_files, checkpoint_step, "
+                "...). Checkpoint restore strategies now take one argument: "
+                "def restore(self, context: RestoreContext) -> None, reading "
+                "context.game_masters / context.action_events_files / "
+                "context.checkpoint_step / context.authoritative_gm_names / "
+                "context.flow_chains / context.run_dir "
+                "(silisocs.runtime.checkpointing.RestoreContext)."
+            )
+
+    def restore(self, context: RestoreContext) -> None:
+        """Reconstruct the game masters not in ``context.authoritative_gm_names``."""
+        del context
+
+
+def _takes_context(restore: Any) -> bool:
+    """Whether ``restore`` accepts one positional ``context`` after ``self``."""
+    try:
+        params = list(inspect.signature(restore).parameters.values())[1:]
+    except (TypeError, ValueError):
+        return True
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return any(
+        param.kind in positional or param.kind == inspect.Parameter.VAR_POSITIONAL
+        for param in params
+    )
 
 
 class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
@@ -56,33 +100,24 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
     already restored authoritatively from a snapshot are skipped.
     """
 
-    def restore(
-        self,
-        *,
-        game_masters: Sequence[Any],
-        action_events_files: Sequence[Path],
-        checkpoint_step: int,
-        authoritative_gm_names: frozenset[str] = frozenset(),
-        flow_chains: Mapping[str, Any] | None = None,
-    ) -> None:
+    def restore(self, context: RestoreContext) -> None:
+        game_masters = context.game_masters
         if not game_masters:
             raise ValueError("Checkpoint restore requires at least one game master.")
-        chains = dict(flow_chains or {})
-        replay_gms = [
-            gm for gm in game_masters if str(getattr(gm, "name", "")) not in authoritative_gm_names
-        ]
+        chains = dict(context.flow_chains)
+        replay_gms = context.replay_game_masters()
         if not replay_gms:
             # Every game master was restored from its authoritative snapshot.
             return
-        if not action_events_files:
+        if not context.action_events_files:
             raise ValueError("Checkpoint replay requires action_events.jsonl.")
         _assert_backends_replayable(replay_gms)
         replay_names = frozenset(str(getattr(gm, "name", "")) for gm in replay_gms)
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
-        for events_file in action_events_files:
+        for events_file in context.action_events_files:
             for row in _read_jsonl(events_file):
-                fields = _replay_event_fields(row, checkpoint_step)
+                fields = _replay_event_fields(row, context.checkpoint_step)
                 if fields is None:
                     continue
                 label, source_user, data = fields
@@ -159,19 +194,13 @@ def build_checkpoint_restore(slot_cfg: Any) -> CheckpointRestoreStrategy:
     """
     if slot_cfg is None:
         raise ValueError("sim.checkpoint.source_run requires sim.checkpoint.restore.")
-    built_in, class_path, kwargs = slot_parts(slot_cfg)
-    if class_path:
-        return _load_restore_strategy(class_path, kwargs)
-    if built_in == "social_action_event_replay":
-        strategy: CheckpointRestoreStrategy = instantiate_with_supported_kwargs(
-            SocialActionEventReplayRestore, kwargs, config_path="sim.checkpoint.restore.params"
-        )
-        return strategy
-    raise ValueError(
-        "Unknown sim.checkpoint.restore.built_in "
-        f"{built_in!r}. Available: social_action_event_replay. "
-        "Set sim.checkpoint.restore.class_path for a custom strategy."
+    strategy: CheckpointRestoreStrategy = build_slot(
+        slot_cfg,
+        built_ins={"social_action_event_replay": SocialActionEventReplayRestore},
+        base=CheckpointRestoreStrategy,
+        config_path="sim.checkpoint.restore",
     )
+    return strategy
 
 
 def build_per_gm_checkpoint_restores(cfg: Any) -> dict[str, CheckpointRestoreStrategy]:
@@ -201,81 +230,30 @@ def build_per_gm_checkpoint_restores(cfg: Any) -> dict[str, CheckpointRestoreStr
 
 
 def run_checkpoint_restores(
+    context: RestoreContext,
     *,
-    game_masters: Sequence[Any],
     default_strategy: CheckpointRestoreStrategy,
     per_gm_strategies: Mapping[str, CheckpointRestoreStrategy],
-    action_events_files: Sequence[Path],
-    checkpoint_step: int,
-    authoritative_gm_names: frozenset[str],
-    flow_chains: Mapping[str, Any] | None = None,
 ) -> None:
     """Restore non-authoritative game masters with per-GM strategy overrides.
 
     The default strategy reconstructs every non-authoritative GM that has no
     override; each overridden GM is reconstructed by its own strategy. Every
     strategy receives the full game-master set (so flow-chain routing is intact)
-    plus ``flow_chains`` (the config-resolved flow -> GM routing topology) and only
-    reconstructs the GMs not named in its skip set.
+    and only reconstructs the GMs not named in its context's
+    ``authoritative_gm_names``.
     """
-    names = [str(getattr(gm, "name", "")) for gm in game_masters]
+    names = [str(getattr(gm, "name", "")) for gm in context.game_masters]
     override_names = frozenset(name for name in names if name in per_gm_strategies)
-    _call_restore(
-        default_strategy,
-        game_masters=game_masters,
-        action_events_files=action_events_files,
-        checkpoint_step=checkpoint_step,
-        authoritative_gm_names=authoritative_gm_names | override_names,
-        flow_chains=flow_chains,
+    default_strategy.restore(
+        replace(context, authoritative_gm_names=context.authoritative_gm_names | override_names)
     )
-    for gm in game_masters:
-        name = str(getattr(gm, "name", ""))
+    for name in names:
         strategy = per_gm_strategies.get(name)
-        if strategy is None or name in authoritative_gm_names:
+        if strategy is None or name in context.authoritative_gm_names:
             continue
-        _call_restore(
-            strategy,
-            game_masters=game_masters,
-            action_events_files=action_events_files,
-            checkpoint_step=checkpoint_step,
-            authoritative_gm_names=frozenset(other for other in names if other != name),
-            flow_chains=flow_chains,
-        )
-
-
-def _call_restore(
-    strategy: CheckpointRestoreStrategy, *, flow_chains: Mapping[str, Any] | None, **kwargs: Any
-) -> None:
-    """Invoke a restore strategy, passing ``flow_chains`` only if it accepts it.
-
-    ``flow_chains`` was added to the restore contract after custom strategies could
-    already exist. Strategies that declare it (the shipped ones) or follow the
-    documented ``**_`` forward-compat convention receive it; an older custom
-    strategy that declares neither is called without it instead of raising.
-    """
-    declared = supported_kwargs(strategy.restore)
-    if declared is None or "flow_chains" in declared:
-        strategy.restore(flow_chains=flow_chains, **kwargs)
-    else:
-        strategy.restore(**kwargs)
-
-
-def _load_restore_strategy(class_path: str, kwargs: Mapping[str, Any]) -> CheckpointRestoreStrategy:
-    """Import and instantiate a custom CheckpointRestoreStrategy from a class path."""
-    try:
-        cls = load_class(class_path, what="checkpoint restore strategy")
-    except (ImportError, AttributeError, ValueError) as exc:
-        raise ValueError(
-            f"Could not import checkpoint restore class_path {class_path!r}: {exc}"
-        ) from exc
-    strategy = instantiate_with_supported_kwargs(
-        cls, kwargs, config_path="sim.checkpoint.restore.params"
-    )
-    if not isinstance(strategy, CheckpointRestoreStrategy):
-        raise TypeError(
-            f"Checkpoint restore class {class_path!r} must subclass CheckpointRestoreStrategy."
-        )
-    return strategy
+        others = frozenset(other for other in names if other != name)
+        strategy.restore(replace(context, authoritative_gm_names=others))
 
 
 def _read_jsonl(path: Path) -> Iterator[dict[str, Any]]:

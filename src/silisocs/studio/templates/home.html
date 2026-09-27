@@ -39,7 +39,7 @@
 
 <section class="pulse-strip" aria-label="Workspace activity">
   <div><span class="pulse-icon teal"><svg><use href="#icon-runs"/></svg></span><small>Indexed runs</small><strong>{{ all_runs|length }}</strong></div>
-  <div><span class="pulse-icon coral"><svg><use href="#icon-spark"/></svg></span><small>Successful</small><strong>{{ all_runs|selectattr('artifact.status', 'equalto', 'success')|list|length }}</strong></div>
+  <div><span class="pulse-icon coral"><svg><use href="#icon-spark"/></svg></span><small>Successful</small><strong>{{ all_runs|selectattr('artifact.is_complete')|list|length }}</strong></div>
   <div><span class="pulse-icon violet"><svg><use href="#icon-scenarios"/></svg></span><small>Scenarios</small><strong>{{ scenario_count }}</strong></div>
   <div><span class="pulse-icon sky"><svg><use href="#icon-studies"/></svg></span><small>Studies</small><strong>{{ study_count }}</strong></div>
   <div><span class="pulse-icon amber"><svg><use href="#icon-live"/></svg></span><small>Live now</small><strong>{{ live_count }}</strong></div>
@@ -51,11 +51,11 @@
 {% for record in runs %}
   <a class="run-row" href="/runs/{{ record.id|urlencode }}">
     <span class="run-index">{{ '%02d'|format(loop.index) }}</span>
-    <span class="run-mark {{ 'ok' if record.artifact.status == 'success' else '' }}">{{ (record.artifact.scenario or 'R')[:2]|upper }}</span>
-    <span class="run-name"><strong>{{ record.artifact.scenario or record.path.name }}</strong><small>{{ record.id }}</small>{# Full only when the run actually completed — the track is a completion signal, not a step-count decoration. #}<span class="run-track"><i style="width:{{ '100' if record.artifact.status == 'success' else '0' }}%"></i></span></span>
+    <span class="run-mark {{ 'ok' if record.artifact.is_complete else '' }}">{{ (record.artifact.scenario or 'R')[:2]|upper }}</span>
+    <span class="run-name"><strong>{{ record.artifact.scenario or record.path.name }}</strong><small>{{ record.id }}</small>{# Full only when the run actually completed — the track is a completion signal, not a step-count decoration. #}<span class="run-track"><i style="width:{{ '100' if record.artifact.is_complete else '0' }}%"></i></span></span>
     <span class="run-meta"><b>{{ record.artifact.num_agents or '—' }}</b><small>agents</small></span>
     <span class="run-meta"><b>{{ record.artifact.num_steps or '—' }}</b><small>episodes</small></span>
-    <span class="badge {{ 'success' if record.artifact.status == 'success' else 'neutral' }}"><i></i>{{ record.artifact.status or 'legacy' }}</span><span class="arrow"><svg><use href="#icon-arrow"/></svg></span>
+    <span class="badge {{ 'success' if record.artifact.is_complete else 'neutral' }}"><i></i>{{ record.artifact.status or 'legacy' }}</span><span class="arrow"><svg><use href="#icon-arrow"/></svg></span>
   </a>
 {% endfor %}
 </div>

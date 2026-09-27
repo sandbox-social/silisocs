@@ -1,4 +1,11 @@
-"""Static evaluator presets shared by the study runner and visual composer.
+"""Evaluator presets shared by the study runner and visual composer: one registry.
+
+A preset is a named, reusable evaluator entry (``command``, ``input_mode``,
+``run_dir_arg``, ``output_arg``, ``output_subpath``) a study selects with
+``preset: <name>``. The built-ins register through :func:`register_eval_preset`
+exactly like a plugin's own (a ``silisocs.plugins`` entry-point module that
+registers at import); :data:`EVAL_PRESETS` is the live read-only view both the
+planner and Studio read.
 
 Preset commands start with the :data:`PYTHON_TOKEN` placeholder rather than a
 hard-coded launcher: :func:`silisocs.studies.plan._resolve_eval_spec` swaps it
@@ -10,6 +17,8 @@ commands may use the same ``{python}`` token.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 from silisocs.evaluations.probe_scoring import PROBE_FILTER_BY_MODE
@@ -18,55 +27,72 @@ from silisocs.evaluations.probe_scoring import PROBE_FILTER_BY_MODE
 PYTHON_TOKEN = "{python}"
 
 
-def _default_evaluator_preset(mode: str) -> dict[str, Any]:
-    """The preset running ``default_evaluators --mode <mode>`` into ``<mode>_detailed.json``."""
+def _run_dir_preset(command: list[str], output_subpath: str) -> dict[str, Any]:
+    """A preset for a ``--run-dir``/``--output`` evaluator writing ``output_subpath``."""
     return {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.default_evaluators",
-            "--mode",
-            mode,
-        ],
+        "command": command,
         "input_mode": "run_dir",
         "run_dir_arg": "--run-dir",
         "output_arg": "--output",
-        "output_subpath": f"{mode}_detailed.json",
+        "output_subpath": output_subpath,
     }
 
 
-BUILTIN_EVAL_PRESETS: dict[str, dict[str, Any]] = {
-    "builtin.activity_summary": {
-        "command": [PYTHON_TOKEN, "-m", "silisocs.evaluations.activity_summary"],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "activity_summary.json",
-    },
-    "builtin.probe_summary": {
-        "command": [
-            PYTHON_TOKEN,
-            "-m",
-            "silisocs.evaluations.activity_summary",
-            "--mode",
-            "probes",
-        ],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "probe_summary.json",
-    },
-    "builtin.action_metrics_detailed": _default_evaluator_preset("action_metrics"),
-    # One detailed preset per probe evaluator mode: probe_metrics (all kinds),
-    # then one per analysis kind — generated from PROBE_ANALYSIS_KINDS.
-    **{
-        f"builtin.{mode}_detailed": _default_evaluator_preset(mode) for mode in PROBE_FILTER_BY_MODE
-    },
-    "builtin.study_eval": {
-        "command": [PYTHON_TOKEN, "./eval.py"],
-        "input_mode": "run_dir",
-        "run_dir_arg": "--run-dir",
-        "output_arg": "--output",
-        "output_subpath": "eval.json",
-    },
-}
+def _default_evaluator_preset(mode: str) -> dict[str, Any]:
+    """The preset running ``default_evaluators --mode <mode>`` into ``<mode>_detailed.json``."""
+    return _run_dir_preset(
+        [PYTHON_TOKEN, "-m", "silisocs.evaluations.default_evaluators", "--mode", mode],
+        f"{mode}_detailed.json",
+    )
+
+
+_EVAL_PRESETS: dict[str, dict[str, Any]] = {}
+#: Every registered preset (built-in and plugin), name -> spec. A live view.
+EVAL_PRESETS: Mapping[str, dict[str, Any]] = MappingProxyType(_EVAL_PRESETS)
+#: Backwards-compatible name for :data:`EVAL_PRESETS`.
+BUILTIN_EVAL_PRESETS = EVAL_PRESETS
+
+
+def register_eval_preset(name: str, spec: Mapping[str, Any]) -> None:
+    """Register an evaluator preset a study can select with ``preset: <name>``.
+
+    ``spec`` is an evaluator entry: at least ``command`` (a list of tokens, which
+    may start with :data:`PYTHON_TOKEN`), usually ``input_mode``/``run_dir_arg``/
+    ``output_arg``/``output_subpath``; a study's own keys override it. A
+    :func:`silisocs.evaluations.cli.run_evaluator` script fits the ``run_dir``
+    contract as-is. Re-registering a name with a different spec raises.
+    """
+    key = str(name).strip()
+    if not key:
+        raise ValueError("Evaluation preset name must be a non-empty string.")
+    command = spec.get("command") if isinstance(spec, Mapping) else None
+    if not isinstance(command, (list, tuple)) or not command:
+        raise ValueError(f"Evaluation preset {key!r} needs a non-empty 'command' list.")
+    normalized = {**dict(spec), "command": [str(token) for token in command]}
+    existing = _EVAL_PRESETS.get(key)
+    if existing is not None and existing != normalized:
+        raise ValueError(f"Evaluation preset {key!r} is already registered with a different spec.")
+    _EVAL_PRESETS[key] = normalized
+
+
+register_eval_preset(
+    "builtin.activity_summary",
+    _run_dir_preset(
+        [PYTHON_TOKEN, "-m", "silisocs.evaluations.activity_summary"], "activity_summary.json"
+    ),
+)
+register_eval_preset(
+    "builtin.probe_summary",
+    _run_dir_preset(
+        [PYTHON_TOKEN, "-m", "silisocs.evaluations.activity_summary", "--mode", "probes"],
+        "probe_summary.json",
+    ),
+)
+register_eval_preset("builtin.action_metrics_detailed", _default_evaluator_preset("action_metrics"))
+# One detailed preset per probe evaluator mode: probe_metrics (all kinds), then
+# one per analysis kind — generated from PROBE_ANALYSIS_KINDS.
+for _mode in PROBE_FILTER_BY_MODE:
+    register_eval_preset(f"builtin.{_mode}_detailed", _default_evaluator_preset(_mode))
+register_eval_preset(
+    "builtin.study_eval", _run_dir_preset([PYTHON_TOKEN, "./eval.py"], "eval.json")
+)

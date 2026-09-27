@@ -25,6 +25,7 @@ from silisocs.runtime.language_models import LanguageModel, NoLanguageModel
 from silisocs.runtime.language_models.tool_schemas import fill_required_args, find_tool_schema
 from silisocs.runtime.types import (
     ACTION_FORMAT_KEY,
+    TOOLS_KEY,
     ActionFormat,
     ActionOutput,
     OutputType,
@@ -390,7 +391,7 @@ class FixedAgent(Agent):
         tool_kwargs = item.get("tool_kwargs")
         if isinstance(tool_kwargs, Mapping) and tool_kwargs:
             return {str(key): value for key, value in tool_kwargs.items() if str(key).strip()}
-        tools = (getattr(action_spec, "extra_args", None) or {}).get("tools") or []
+        tools = (getattr(action_spec, "extra_args", None) or {}).get(TOOLS_KEY) or []
         schema = find_tool_schema(tools, action_name)
         if schema is None:
             return {}  # not offered: resolve reports the unknown tool

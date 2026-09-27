@@ -9,6 +9,10 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+# Checkpoint-payload key of a backend's base64 SQLite snapshot. The sharded save
+# layout moves values under this key into sidecar files.
+SQLITE_SNAPSHOT_KEY = "db_snapshot_b64"
+
 
 def snapshot_sqlite_database(db_path: str) -> str:
     """Return a base64 SQLite backup for an existing database path."""
