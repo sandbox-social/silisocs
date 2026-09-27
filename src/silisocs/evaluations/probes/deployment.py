@@ -53,6 +53,33 @@ def _agent_name(agent: Any) -> str:
     return str(getattr(agent, "_agent_name", getattr(agent, "name", "")))
 
 
+def _label(value: Any) -> str | None:
+    """Return ``value`` stripped when it is a non-empty string, else ``None``."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _role_label(value: Any) -> str | None:
+    """Return a role label given as a string or as a ``{"name": ...}`` mapping."""
+    if isinstance(value, Mapping):
+        return _label(value.get("name"))
+    return _label(value)
+
+
+def _agent_classes(agent: Any) -> set[str]:
+    """Return configured class/role labels for an agent."""
+    labels = [
+        _role_label(getattr(agent, attr, None))
+        for attr in ("sim_role_name", "sim_role", "role", "class_name", "agent_class")
+    ]
+    params = getattr(agent, "_params", None)
+    if isinstance(params, Mapping):
+        labels.append(_role_label(params.get("sim_role")))
+        labels.extend(_label(params.get(key)) for key in ("role", "class_name", "agent_class"))
+    return {label for label in labels if label}
+
+
 @dataclass(frozen=True)
 class ProbeDeploymentPolicy:
     """Configurable policy for probe scheduling and target selection."""
@@ -260,60 +287,26 @@ class ProbeDeploymentOrchestrator:
         """
         policy = policy or self._policy
 
-        def _agent_flow(agent: Any) -> str:
-            return str((agent_flows or {}).get(_agent_name(agent), DEFAULT_FLOW_TAG))
+        def agent_flow(agent: Any) -> set[str]:
+            return {str((agent_flows or {}).get(_agent_name(agent), DEFAULT_FLOW_TAG))}
 
-        def _agent_classes(agent: Any) -> set[str]:
-            """Return configured class/role labels for an agent."""
-            out: set[str] = set()
+        def agent_name(agent: Any) -> set[str]:
+            return {_agent_name(agent)}
 
-            for attr in ("sim_role_name", "sim_role", "role", "class_name", "agent_class"):
-                value = getattr(agent, attr, None)
-                if isinstance(value, str) and value.strip():
-                    out.add(value.strip())
-                elif isinstance(value, Mapping):
-                    role_name = value.get("name")
-                    if isinstance(role_name, str) and role_name.strip():
-                        out.add(role_name.strip())
-
-            params = getattr(agent, "_params", None)
-            if isinstance(params, Mapping):
-                sim_role = params.get("sim_role")
-                if isinstance(sim_role, Mapping):
-                    role_name = sim_role.get("name")
-                    if isinstance(role_name, str) and role_name.strip():
-                        out.add(role_name.strip())
-                elif isinstance(sim_role, str) and sim_role.strip():
-                    out.add(sim_role.strip())
-
-                for key in ("role", "class_name", "agent_class"):
-                    value = params.get(key)
-                    if isinstance(value, str) and value.strip():
-                        out.add(value.strip())
-
-            return out
-
+        # (include, exclude, labels an agent carries for that filter), applied in order.
+        filters = (
+            (policy.include_classes, policy.exclude_classes, _agent_classes),
+            (policy.include_agents, policy.exclude_agents, agent_name),
+            (policy.include_flows, policy.exclude_flows, agent_flow),
+        )
         selected = list(agents)
-        if policy.include_classes:
-            include_classes = set(policy.include_classes)
-            selected = [agent for agent in selected if _agent_classes(agent) & include_classes]
-        if policy.exclude_classes:
-            exclude_classes = set(policy.exclude_classes)
-            selected = [
-                agent for agent in selected if not (_agent_classes(agent) & exclude_classes)
-            ]
-        if policy.include_agents:
-            include = set(policy.include_agents)
-            selected = [agent for agent in selected if _agent_name(agent) in include]
-        if policy.exclude_agents:
-            exclude = set(policy.exclude_agents)
-            selected = [agent for agent in selected if _agent_name(agent) not in exclude]
-        if policy.include_flows:
-            include_flows = set(policy.include_flows)
-            selected = [agent for agent in selected if _agent_flow(agent) in include_flows]
-        if policy.exclude_flows:
-            exclude_flows = set(policy.exclude_flows)
-            selected = [agent for agent in selected if _agent_flow(agent) not in exclude_flows]
+        for include, exclude, labels_of in filters:
+            if include:
+                wanted = set(include)
+                selected = [agent for agent in selected if labels_of(agent) & wanted]
+            if exclude:
+                unwanted = set(exclude)
+                selected = [agent for agent in selected if not (labels_of(agent) & unwanted)]
         return self._sample_agents(selected, step=step, policy=policy, sample_salt=sample_salt)
 
     def _sample_agents(

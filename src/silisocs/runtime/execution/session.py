@@ -1,13 +1,11 @@
-"""Runtime entrypoint for experiments.
+"""Run assembly: compose, build, initialize or restore, and run a simulation.
 
-This module provides the CLI entrypoint used to compose experiment
-configurations with Hydra and launch simulations. It exposes :func:`main`,
-which is decorated with :func:`hydra.main` and expects the composed
-``experiment`` configuration group.
-
-The CLI accepts a ``--config-path`` allowing external scenario directories to
-override package defaults. Use repeated ``--overlay-config-path`` flags to
-layer additional override trees.
+:func:`run_simulation` is the single path every run takes, whether it comes
+from the ``silisocs`` CLI (see :mod:`silisocs.runtime.execution.cli`) or from
+a notebook/orchestrator via :func:`compose_config` + :func:`run_simulation`.
+It brings up the run environment, prepares the output directory (fresh start
+vs resume), builds the runtime, runs the episode loop, and records how the run
+ended.
 """
 
 import contextlib
@@ -24,7 +22,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
-import hydra
 import yaml
 
 # Environment
@@ -43,6 +40,7 @@ from silisocs.evaluations.probes.deployment import DefaultProbeRunner
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.exceptions import ConfigurationError
 from silisocs.initialization.agents import build_agent_initializer
+from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.game_masters import build_game_master_initializer_strategy
 from silisocs.initialization.simulation import build_simulation_initializer
 from silisocs.runtime.checkpointing import (
@@ -55,7 +53,6 @@ from silisocs.runtime.checkpointing import (
     should_save_checkpoint,
 )
 from silisocs.runtime.configuration.external import (
-    inject_external_config_path,
     merge_external_group_overrides,
     register_search_path_plugin,
 )
@@ -566,6 +563,25 @@ def run_simulation(cfg: DictConfig, *, output_dir: str | os.PathLike[str] | None
     return Path(run_dir)
 
 
+class _Initializers(NamedTuple):
+    """The ``sim.initialization`` phases, plus the context they all initialize from."""
+
+    agents: Any
+    game_masters: Any
+    simulation: Any
+    context: InitializationContext
+
+
+@dataclass
+class _Runtime:
+    """The constructed runtime, plus what a checkpoint restore rebuilds it with."""
+
+    objects: Any
+    models: dict[str, Any]
+    object_to_model: dict[str, str]
+    memory_factory: Any
+
+
 def _build_and_run(
     cfg: DictConfig,
     run: _RunRecord,
@@ -579,59 +595,19 @@ def _build_and_run(
     controller) is registered on ``teardown`` as soon as it exists.
     """
     metrics, output_dir, start_step = run.metrics, run.output_dir, resume.start_step
-
-    # build gamemasters (world agnostic)
-    t0 = time.time()
-    with metrics.phase("build_game_masters"):
-        game_masters = build_game_masters(cfg)
-    run.log_startup_phase("build_game_masters", time.time() - t0, f"count={len(game_masters)}")
-
-    # Build agent specs with agents.builder.class_path, or the default
-    # persona-pipeline builder when that slot is unset.
-    t0 = time.time()
-    with metrics.phase("build_agents"):
-        agent_configs = build_agent_configs(cfg)
-    run.log_startup_phase("build_agents", time.time() - t0, f"count={len(agent_configs)}")
+    game_masters, agent_configs = _build_specs(cfg, run)
 
     t0 = time.time()
-    populate_agent_data(cfg, agent_configs, game_masters)
-    run.log_startup_phase(
-        "populate_agent_data", time.time() - t0, f"updated_game_masters={len(game_masters)}"
-    )
-
-    t0 = time.time()
-    initializer_context = resume.initializer_context(build_initializer_context(cfg, agent_configs))
-    initialization_node = OmegaConf.select(cfg, "sim.initialization")
-    initialization_view = cast(
-        dict[str, Any],
-        OmegaConf.to_container(initialization_node, resolve=True)
-        if isinstance(initialization_node, DictConfig)
-        else {},
-    )
-    agent_initializer = build_agent_initializer(initialization_view.get("agents"))
-    game_master_initializer = build_game_master_initializer_strategy(
-        initialization_view.get("game_masters")
-    )
-    simulation_initializer = build_simulation_initializer(initialization_view.get("simulation"))
+    initializers = _build_initializers(cfg, resume, agent_configs)
     run.log_startup_phase(
         "build_initializers", time.time() - t0, "phases=agents,game_masters,simulation"
     )
 
-    seed = cfg.seed
-    random.seed(seed)
-    print(f"\n✓ Random seed set to: {seed}")
+    random.seed(cfg.seed)
+    print(f"\n✓ Random seed set to: {cfg.seed}")
+    _record_run_meta(cfg, metrics, agent_configs, game_masters, output_dir)
 
     instances = agent_configs + game_masters
-    metrics.set_meta("num_agents", len(agent_configs))
-    metrics.set_meta("num_game_masters", len(game_masters))
-    metrics.set_meta("num_steps", cfg.num_steps)
-    metrics.set_meta("seed", seed)
-    metrics.set_meta("scenario", cfg.scenario_name)
-    metrics.set_meta("llm_name", cfg.sim.llm.name)
-    metrics.set_meta("llm_provider", _resolved_llm_provider(cfg))
-    metrics.set_meta("output_dir", output_dir)
-    metrics.set_meta("agent_names", [inst.params["name"] for inst in agent_configs])
-
     prompts_file = os.path.join(output_dir, "prompts_and_responses.jsonl")
     # Global sim.llm block is the universal baseline; per-instance `model` dicts
     # (scalar names already arrive as {'name': ...}) override it field-by-field.
@@ -650,8 +626,120 @@ def _build_and_run(
     # state): the step strategy routes by it and the checkpoint replay router needs
     # it. Resolve once from config and hand it to both consumers.
     flow_chains = resolve_flow_chains(cfg)
-    sim_engine = build_engine(cfg, flow_chains=flow_chains, sim_roles=initializer_context.sim_roles)
+    sim_engine = build_engine(
+        cfg, flow_chains=flow_chains, sim_roles=initializers.context.sim_roles
+    )
 
+    runtime = _construct_runtime(cfg, run, instances, object_to_model, teardown)
+    _attach_harness_proxy(runtime, prompts_file, teardown)
+    _attach_probe_runner(cfg, sim_engine, output_dir)
+    _attach_run_control(cfg, sim_engine, output_dir, teardown)
+
+    # Purpose-built live signal: the loop emits step boundaries here and
+    # observers tail this one file (see runtime/execution/run_events.py).
+    # A fresh (non-resumed) run truncates a previous run's stale feed.
+    run.run_events = RunEventLog(output_dir, fresh_start=start_step <= 0)
+    sim_engine.run_event_log = run.run_events
+    run.run_events.emit("status", status="running")
+
+    t0 = time.time()
+    with metrics.phase("engine_initialize"):
+        _initialize_engine(sim_engine, runtime, resume, initializers, initializer_model=model)
+        if resume.checkpoint_data is not None:
+            _restore_checkpoint(cfg, resume, runtime, flow_chains=flow_chains)
+            if resume.in_place:
+                discard_abandoned_timeline(output_dir, step=start_step)
+            if branch_seed is not None:
+                random.seed(branch_seed)
+    run.log_startup_phase("engine_initialize", time.time() - t0)
+
+    # Provisional manifest: the run becomes loadable (Studio run page, live
+    # Watch panels) while it executes. Status "running" tells consumers the
+    # index is live — RunArtifact re-resolves event files on each load
+    # instead of trusting this snapshot's artifact list — and the final
+    # write at teardown overwrites it with the completed record.
+    run.game_masters = runtime.objects.game_masters_by_sequence()
+    run.write_manifest("running")
+
+    _run_episode_loop(cfg, run, sim_engine, runtime.objects, start_step=start_step)
+
+
+def _build_specs(cfg: DictConfig, run: _RunRecord) -> tuple[list[Any], list[Any]]:
+    """Build the game-master and agent construction specs, then fill in agent data."""
+    # build gamemasters (world agnostic)
+    t0 = time.time()
+    with run.metrics.phase("build_game_masters"):
+        game_masters = build_game_masters(cfg)
+    run.log_startup_phase("build_game_masters", time.time() - t0, f"count={len(game_masters)}")
+
+    # Build agent specs with agents.builder.class_path, or the default
+    # persona-pipeline builder when that slot is unset.
+    t0 = time.time()
+    with run.metrics.phase("build_agents"):
+        agent_configs = build_agent_configs(cfg)
+    run.log_startup_phase("build_agents", time.time() - t0, f"count={len(agent_configs)}")
+
+    t0 = time.time()
+    populate_agent_data(cfg, agent_configs, game_masters)
+    run.log_startup_phase(
+        "populate_agent_data", time.time() - t0, f"updated_game_masters={len(game_masters)}"
+    )
+    return game_masters, agent_configs
+
+
+def _build_initializers(
+    cfg: DictConfig, resume: ResumePlan, agent_configs: list[Any]
+) -> _Initializers:
+    """Build the agent, game-master, and simulation initializers from ``sim.initialization``.
+
+    The shared initialization context carries the checkpoint metadata when the
+    run resumes (see :meth:`ResumePlan.initializer_context`).
+    """
+    context = resume.initializer_context(build_initializer_context(cfg, agent_configs))
+    initialization_node = OmegaConf.select(cfg, "sim.initialization")
+    initialization_view = cast(
+        dict[str, Any],
+        OmegaConf.to_container(initialization_node, resolve=True)
+        if isinstance(initialization_node, DictConfig)
+        else {},
+    )
+    return _Initializers(
+        agents=build_agent_initializer(initialization_view.get("agents")),
+        game_masters=build_game_master_initializer_strategy(
+            initialization_view.get("game_masters")
+        ),
+        simulation=build_simulation_initializer(initialization_view.get("simulation")),
+        context=context,
+    )
+
+
+def _record_run_meta(
+    cfg: DictConfig,
+    metrics: SimMetricsCollector,
+    agent_configs: Sequence[Any],
+    game_masters: Sequence[Any],
+    output_dir: str,
+) -> None:
+    """Record the run's identifying metadata (sizes, seed, scenario, model) to sim_metrics."""
+    metrics.set_meta("num_agents", len(agent_configs))
+    metrics.set_meta("num_game_masters", len(game_masters))
+    metrics.set_meta("num_steps", cfg.num_steps)
+    metrics.set_meta("seed", cfg.seed)
+    metrics.set_meta("scenario", cfg.scenario_name)
+    metrics.set_meta("llm_name", cfg.sim.llm.name)
+    metrics.set_meta("llm_provider", _resolved_llm_provider(cfg))
+    metrics.set_meta("output_dir", output_dir)
+    metrics.set_meta("agent_names", [inst.params["name"] for inst in agent_configs])
+
+
+def _construct_runtime(
+    cfg: DictConfig,
+    run: _RunRecord,
+    instances: list[Any],
+    object_to_model: dict[str, str],
+    teardown: contextlib.ExitStack,
+) -> _Runtime:
+    """Instantiate the agents and game masters, registering backend shutdown on ``teardown``."""
     t0 = time.time()
     memory_cfg = OmegaConf.select(cfg, "sim.memory")
     memory_factory = build_memory_policy(
@@ -661,32 +749,52 @@ def _build_and_run(
     )
     runtime_objects = construct_runtime_with_metrics(
         specs=instances,
-        models=models,
+        models=run.models,
         object_to_model=object_to_model,
         memory_factory=memory_factory,
     )
     teardown.callback(_shutdown_backends, runtime_objects.game_masters)
     run.game_masters = runtime_objects.game_masters_by_sequence()
-    all_agent_names = [agent.name for agent in runtime_objects.agents]
+    _share_agent_names(run.models, [agent.name for agent in runtime_objects.agents])
+    run.log_startup_phase("runtime_construction", time.time() - t0)
+    return _Runtime(
+        objects=runtime_objects,
+        models=run.models,
+        object_to_model=object_to_model,
+        memory_factory=memory_factory,
+    )
+
+
+def _share_agent_names(models: dict[str, Any], agent_names: list[str]) -> None:
+    """Tell each model that tracks agent names (e.g. scripted providers) the full roster."""
     for built_model in models.values():
         if hasattr(built_model, "agent_names"):
-            built_model.agent_names = list(all_agent_names)  # type: ignore[attr-defined]
+            built_model.agent_names = list(agent_names)
         rebuild_index = getattr(built_model, "_rebuild_agent_name_index", None)
         if callable(rebuild_index):
             rebuild_index()
-    run.log_startup_phase("runtime_construction", time.time() - t0)
 
-    # Harness Model Proxy: one telemetry plane for harness + native model calls. Starts
-    # only when the run has harness agents; binds each to a per-agent routing token; its
-    # usage accumulators fold into the unified llm_usage summary.
+
+def _attach_harness_proxy(
+    runtime: _Runtime, prompts_file: str, teardown: contextlib.ExitStack
+) -> None:
+    """Start the harness Model Proxy when the run has harness agents.
+
+    One telemetry plane for harness + native model calls: the proxy binds each
+    harness agent to a per-agent routing token, and its usage accumulators fold
+    into the unified ``llm_usage`` summary.
+    """
     harness_proxy = setup_harness_proxy(
-        runtime_objects.agents, prompt_logger=PromptProxyLogger(prompts_file)
+        runtime.objects.agents, prompt_logger=PromptProxyLogger(prompts_file)
     )
     if harness_proxy is not None:
         teardown.callback(harness_proxy.stop)
     for usage_model in harness_usage_models(harness_proxy):
-        models[f"harness::{getattr(usage_model, '_model_name', 'model')}"] = usage_model
+        runtime.models[f"harness::{getattr(usage_model, '_model_name', 'model')}"] = usage_model
 
+
+def _attach_probe_runner(cfg: DictConfig, sim_engine: Any, output_dir: str) -> None:
+    """Give the engine its probe runner, configured from ``eval.probes``."""
     probes_cfg = OmegaConf.select(cfg, "eval.probes") or OmegaConf.select(cfg, "evaluations.probes")
     probes_cfg_map = (
         cast(dict[str, Any], OmegaConf.to_container(probes_cfg, resolve=True))
@@ -697,9 +805,15 @@ def _build_and_run(
         probes_cfg_map, output_dir, seed=int(getattr(cfg, "seed", 0) or 0)
     )
 
-    # Optional interactive run control (play/pause/step). `none` returns
-    # (None, None) and the loop runs uninterrupted; stdin/control_file attach a
-    # gate the loop consults at each episode boundary.
+
+def _attach_run_control(
+    cfg: DictConfig, sim_engine: Any, output_dir: str, teardown: contextlib.ExitStack
+) -> None:
+    """Attach the optional interactive run control (play/pause/step).
+
+    ``none`` builds nothing and the loop runs uninterrupted; ``stdin`` /
+    ``control_file`` attach a gate the loop consults at each episode boundary.
+    """
     control_node = OmegaConf.select(cfg, "sim.engine.control")
     control_cfg = (
         OmegaConf.to_container(control_node, resolve=True)
@@ -713,61 +827,46 @@ def _build_and_run(
         run_controller.start()
         teardown.callback(run_controller.close)
 
-    # Purpose-built live signal: the loop emits step boundaries here and
-    # observers tail this one file (see runtime/execution/run_events.py).
-    # A fresh (non-resumed) run truncates a previous run's stale feed.
-    run.run_events = RunEventLog(output_dir, fresh_start=start_step <= 0)
-    sim_engine.run_event_log = run.run_events
-    run.run_events.emit("status", status="running")
 
-    all_game_masters = runtime_objects.game_masters_by_sequence()
-    t0 = time.time()
-    with metrics.phase("engine_initialize"):
-        sim_engine.initialize(
-            agents=runtime_objects.agents,
-            # A resume re-initializes only the game masters a restore strategy
-            # replays; a snapshot-restored GM gets its whole state from the
-            # checkpoint, and re-running its setup would log phantom init rows.
-            game_masters=[
-                gm for gm in all_game_masters if gm.name not in resume.authoritative_gm_names
-            ],
-            agent_initializer=agent_initializer if start_step <= 0 else None,
-            game_master_initializer=game_master_initializer,
-            simulation_initializer=simulation_initializer if start_step <= 0 else None,
-            initialization_context=initializer_context,
-            # Use the GLOBAL (no-override) model for runtime initialization, not
-            # whichever model the first-declared class happens to resolve to (a
-            # per-class block could disable it / change provider).
-            initializer_model=model,
-        )
-        if resume.checkpoint_data is not None:
-            _restore_checkpoint(
-                cfg,
-                resume,
-                runtime_objects,
-                models=models,
-                object_to_model=object_to_model,
-                memory_factory=memory_factory,
-                flow_chains=flow_chains,
-            )
-            if resume.in_place:
-                discard_abandoned_timeline(output_dir, step=start_step)
-            if branch_seed is not None:
-                random.seed(branch_seed)
-    run.log_startup_phase("engine_initialize", time.time() - t0)
+def _initialize_engine(
+    sim_engine: Any,
+    runtime: _Runtime,
+    resume: ResumePlan,
+    initializers: _Initializers,
+    *,
+    initializer_model: Any,
+) -> None:
+    """Run the engine's startup; a resume skips the one-time agent/simulation setup."""
+    fresh_start = resume.start_step <= 0
+    sim_engine.initialize(
+        agents=runtime.objects.agents,
+        # A resume re-initializes only the game masters a restore strategy
+        # replays; a snapshot-restored GM gets its whole state from the
+        # checkpoint, and re-running its setup would log phantom init rows.
+        game_masters=[
+            gm
+            for gm in runtime.objects.game_masters_by_sequence()
+            if gm.name not in resume.authoritative_gm_names
+        ],
+        agent_initializer=initializers.agents if fresh_start else None,
+        game_master_initializer=initializers.game_masters,
+        simulation_initializer=initializers.simulation if fresh_start else None,
+        initialization_context=initializers.context,
+        # Use the GLOBAL (no-override) model for runtime initialization, not
+        # whichever model the first-declared class happens to resolve to (a
+        # per-class block could disable it / change provider).
+        initializer_model=initializer_model,
+    )
 
-    # Provisional manifest: the run becomes loadable (Studio run page, live
-    # Watch panels) while it executes. Status "running" tells consumers the
-    # index is live — RunArtifact re-resolves event files on each load
-    # instead of trusting this snapshot's artifact list — and the final
-    # write at teardown overwrites it with the completed record.
-    run.game_masters = runtime_objects.game_masters_by_sequence()
-    run.write_manifest("running")
 
+def _run_episode_loop(
+    cfg: DictConfig, run: _RunRecord, sim_engine: Any, runtime_objects: Any, *, start_step: int
+) -> None:
+    """Run the episode loop, saving checkpoints at the steps ``sim.checkpoint`` selects."""
     checkpoint_cfg = OmegaConf.select(cfg, "sim.checkpoint")
-    checkpoint_output_dir = os.path.join(output_dir, "checkpoints")
+    checkpoint_output_dir = os.path.join(run.output_dir, "checkpoints")
     t0 = time.time()
-    with metrics.phase("engine_run_loop"):
+    with run.metrics.phase("engine_run_loop"):
         checkpoint_save_strategy = build_checkpoint_save_strategy(
             getattr(checkpoint_cfg, "save", None)
         )
@@ -793,30 +892,23 @@ def _build_and_run(
 
 
 def _restore_checkpoint(
-    cfg: DictConfig,
-    resume: ResumePlan,
-    runtime_objects: Any,
-    *,
-    models: dict[str, Any],
-    object_to_model: dict[str, str],
-    memory_factory: Any,
-    flow_chains: Any,
+    cfg: DictConfig, resume: ResumePlan, runtime: _Runtime, *, flow_chains: Any
 ) -> None:
     """Apply the resume plan's checkpoint: object state, replay, then RNG state."""
     checkpoint_data = cast(dict[str, Any], resume.checkpoint_data)
     if _branch_lineage(cfg) is not None:
         try:
-            validate_branch_child(cfg, runtime_objects, checkpoint_data)
+            validate_branch_child(cfg, runtime.objects, checkpoint_data)
         except ValueError as exc:
             raise ConfigValidationError(str(exc)) from exc
     load_checkpoint_into_runtime(
-        runtime_objects,
+        runtime.objects,
         checkpoint_data,
-        models=models,
-        object_to_model=object_to_model,
-        memory_factory=memory_factory,
+        models=runtime.models,
+        object_to_model=runtime.object_to_model,
+        memory_factory=runtime.memory_factory,
     )
-    restore_gms = runtime_objects.game_masters_by_sequence()
+    restore_gms = runtime.objects.game_masters_by_sequence()
     all_gm_names = frozenset(str(getattr(gm, "name", "")) for gm in restore_gms)
     # Replay only the game masters that lack an authoritative snapshot;
     # snapshot-restored GMs were already applied by set_state above. Each
@@ -879,176 +971,3 @@ def compose_config(
         # run_simulation (or another compose_config) can never merge THIS
         # call's scenario files into a different config.
         set_external_config_dirs([])
-
-
-@hydra.main(version_base=None, config_path=str(CONF_DIR), config_name="experiment")
-def main(cfg: DictConfig):
-    """Hydra entrypoint for running an experiment (see :func:`run_simulation`)."""
-    try:
-        run_simulation(cfg)
-    except ConfigurationError as exc:  # incl. ConfigValidationError and strict-param errors
-        if os.environ.get("HYDRA_FULL_ERROR") == "1":
-            raise
-        # Rejected user input, not a crash: Hydra would bury the (deliberately
-        # actionable) message under a stack trace. SystemExit passes through
-        # Hydra's error reporting untouched.
-        print(str(exc), file=sys.stderr)
-        sys.exit(1)
-
-
-def _inject_external_config_path() -> None:
-    """Run external config preprocessing before Hydra composes config."""
-    inject_external_config_path()
-
-
-def _register_search_path_plugin() -> None:
-    """Register the Hydra search-path plugin."""
-    register_search_path_plugin()
-
-
-class _Subcommand(NamedTuple):
-    """One ``silisocs <name>`` subcommand as the help screens describe it."""
-
-    usage: str
-    summary: str
-    details: str
-    # Name of the single optional positional argument, "" when the subcommand
-    # takes flags instead (those are parsed by Typer, not here).
-    positional: str = ""
-
-
-_SUBCOMMANDS: dict[str, _Subcommand] = {
-    "doctor": _Subcommand(
-        usage="silisocs doctor [OUTPUT_DIR]",
-        summary="environment health checks (no API key needed)",
-        details=(
-            "Reports Python/silisocs versions, which optional extras are installed,\n"
-            "which provider credentials are set, and whether runs can be written to\n"
-            "disk. OUTPUT_DIR is the directory to test for writability (default: a\n"
-            "temporary directory). Exits non-zero when a required check fails."
-        ),
-        positional="OUTPUT_DIR",
-    ),
-    "tutorial": _Subcommand(
-        usage="silisocs tutorial [OUTPUT_DIR]",
-        summary="guided scripted demo run + artifact tour",
-        details=(
-            "Runs a small deterministic simulation on the scripted model provider (no\n"
-            "API key needed), then walks through the artifacts it produced.\n"
-            "OUTPUT_DIR is where the demo run is written\n"
-            "(default: ./outputs/tutorial/<timestamp>)."
-        ),
-        positional="OUTPUT_DIR",
-    ),
-    "new-scenario": _Subcommand(
-        usage="silisocs new-scenario --from-spec-json JSON [--output-dir DIR]",
-        summary="scaffold a scenario config directory",
-        details="Writes and validates scenarios/<name>/conf/ from a ScenarioSpec JSON blob.",
-    ),
-    "new-study": _Subcommand(
-        usage="silisocs new-study --from-spec-json JSON [--output-dir DIR]",
-        summary="scaffold a study directory",
-        details="Writes and validates a study.yaml plan from a StudySpec JSON blob.",
-    ),
-}
-
-_HELP_FLAGS = ("-h", "--help")
-
-
-def _print_help() -> None:
-    """Print the top-level help screen (subcommands + companion commands)."""
-    subcommands = "\n".join(f"  {name:<13} {spec.summary}" for name, spec in _SUBCOMMANDS.items())
-    print(
-        f"""\
-silisocs — native social simulation framework
-
-Usage:
-  silisocs [key=value ...]        run a simulation (Hydra config overrides)
-  silisocs <subcommand> [args]    run a helper command
-
-First run (no API key needed):
-  silisocs tutorial
-
-Subcommands:
-{subcommands}
-  help          print this screen
-
-Companion commands installed alongside silisocs:
-  silisocs-studio           visual workspace: build, launch, inspect, analyse runs
-  silisocs-study            run and manage multi-run studies
-  silisocs-report           render an analysis report from a finished run
-  silisocs-config-dry-run   compose a config and report problems without running
-
-Seeing the composed config:
-  silisocs --cfg job [key=value ...]        print the fully composed config
-  silisocs --config-path <dir> --cfg job    ...for an external scenario directory
-
-Run `silisocs <subcommand> --help` for one subcommand, or `silisocs --hydra-help`
-for Hydra's own flags (multirun, sweeps, launchers)."""
-    )
-
-
-def _print_subcommand_help(name: str) -> None:
-    """Print usage + description for a single subcommand."""
-    spec = _SUBCOMMANDS[name]
-    headline = spec.summary[:1].upper() + spec.summary[1:]
-    print(f"usage: {spec.usage}\n\n{headline}.\n\n{spec.details}")
-
-
-def _optional_path_argument(name: str, args: Sequence[str]) -> str | None:
-    """Return the lone optional positional for ``name``, rejecting flag-shaped input."""
-    spec = _SUBCOMMANDS[name]
-    if not args:
-        return None
-    if args[0].startswith("-"):
-        raise SystemExit(
-            f"silisocs {name}: unrecognised option {args[0]!r}; this subcommand takes "
-            f"an optional {spec.positional} path.\nusage: {spec.usage}"
-        )
-    if len(args) > 1:
-        raise SystemExit(
-            f"silisocs {name}: unexpected extra argument {args[1]!r}.\nusage: {spec.usage}"
-        )
-    return args[0]
-
-
-def cli_main() -> None:
-    """CLI entry point: dispatch subcommands, else preprocess flags and run Hydra main."""
-    args = sys.argv[1:]
-    command = args[0] if args else ""
-    rest = args[1:]
-
-    # Hydra owns --help, which would otherwise hide everything below it.
-    if command in (*_HELP_FLAGS, "help"):
-        _print_help()
-        return
-
-    if command in ("doctor", "tutorial"):
-        if any(arg in _HELP_FLAGS for arg in rest):
-            _print_subcommand_help(command)
-            return
-        target = _optional_path_argument(command, rest)
-        if command == "doctor":
-            from silisocs.runtime.doctor import run_doctor
-
-            sys.exit(run_doctor(target))
-        from silisocs.runtime.tutorial import run_tutorial
-
-        sys.exit(run_tutorial(target))
-
-    if command in ("new-scenario", "new-study"):
-        # Typer owns these subcommands' help (it lists their options); only the
-        # short flag it does not accept is normalised here.
-        sys.argv = [sys.argv[0], *("--help" if arg == "-h" else arg for arg in args)]
-        from silisocs.scenario_gen.cli import scenario_gen_cli
-
-        scenario_gen_cli()
-        return
-
-    _inject_external_config_path()
-    _register_search_path_plugin()
-    main()
-
-
-if __name__ == "__main__":
-    cli_main()

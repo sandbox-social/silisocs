@@ -440,12 +440,12 @@ class _GmApp(_FakeBackend):
 def test_multiflow_gm_resolve_action_enforces_per_flow_filter(tmp_path, monkeypatch) -> None:
     # End-to-end through the GM per-flow component-routing seam: the filter on the
     # resolve slot params must be enforced by gm.resolve_action.
-    from silisocs.environments.gm import game_master as gm_module
+    from silisocs.environments.backends import factory as backend_factory
     from silisocs.environments.gm.game_master import MultiFlowGameMaster
 
     SimMetricsCollector.reset()
     app = _GmApp()
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: app)
 
     gm = MultiFlowGameMaster(
         model=object(),

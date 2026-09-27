@@ -47,27 +47,48 @@ def _provider_key_envs() -> dict[str, str]:
 
 def run_doctor(output_dir: str | Path | None = None) -> int:
     """Print environment health checks; return 0 unless a required check fails."""
-    failures = 0
-
-    def _line(ok: bool | None, text: str) -> None:
-        symbol = "✓" if ok else ("!" if ok is None else "✗")
-        print(f"  {symbol} {text}")
-
     print("silisocs doctor\n")
+    failures = _check_core()
+    _check_extras()
+    _check_harnesses()
+    _check_provider_keys()
+    failures += _check_output_dir(output_dir)
 
+    print("\nNext steps:")
+    print("  - validate a config without running: silisocs-config-dry-run")
+    print("  - launch Studio: silisocs-studio")
+
+    if failures:
+        print(f"\n{failures} required check(s) failed.")
+    else:
+        print("\nAll required checks passed.")
+    return 1 if failures else 0
+
+
+def _line(ok: bool | None, text: str) -> None:
+    """Print one check result: ``True`` passed, ``None`` a warning, ``False`` failed."""
+    symbol = "✓" if ok else ("!" if ok is None else "✗")
+    print(f"  {symbol} {text}")
+
+
+def _check_core() -> int:
+    """Report the Python and silisocs versions; return the number of failed checks."""
     print("Core:")
     python_ok = sys.version_info >= _MIN_PYTHON
     _line(
         python_ok,
         f"Python {sys.version.split()[0]} (requires >= {'.'.join(map(str, _MIN_PYTHON))})",
     )
-    failures += 0 if python_ok else 1
     try:
         version = importlib.metadata.version("silisocs")
         _line(True, f"silisocs {version}")
     except Exception:
         _line(None, "silisocs version unknown (not installed as a package?)")
+    return 0 if python_ok else 1
 
+
+def _check_extras() -> None:
+    """Report which optional extras are installed (warnings only)."""
     print("\nOptional extras:")
     for extra, (modules, unlocks) in _EXTRAS.items():
         installed = all(_importable(module) for module in modules)
@@ -76,6 +97,9 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
         else:
             _line(None, f'{extra}: not installed — {unlocks}. pip install "silisocs[{extra}]"')
 
+
+def _check_harnesses() -> None:
+    """Report which agent harnesses are available (warnings only)."""
     print("\nHarness agents (real agent harnesses as silisocs agents):")
     hermes_ok = _importable("run_agent")
     if hermes_ok:
@@ -95,6 +119,9 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
         "(only needed for OpenClaw harness agents)",
     )
 
+
+def _check_provider_keys() -> None:
+    """Report which provider API keys are set, never their values (warnings only)."""
     print("\nModel provider API keys (set/unset only; values never shown):")
     any_key = False
     for provider, env_name in _provider_key_envs().items():
@@ -110,6 +137,9 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
             "(offline deterministic model) / a local api_base"
         )
 
+
+def _check_output_dir(output_dir: str | Path | None) -> int:
+    """Check runs can be written under ``output_dir``; return the number of failed checks."""
     print("\nOutput directory:")
     target = Path(output_dir) if output_dir else Path.cwd() / "outputs"
     probe_dir = (
@@ -121,14 +151,5 @@ def run_doctor(output_dir: str | Path | None = None) -> int:
         _line(True, f"writable: {probe_dir}")
     except OSError as error:
         _line(False, f"not writable: {probe_dir} ({error})")
-        failures += 1
-
-    print("\nNext steps:")
-    print("  - validate a config without running: silisocs-config-dry-run")
-    print("  - launch Studio: silisocs-studio")
-
-    if failures:
-        print(f"\n{failures} required check(s) failed.")
-    else:
-        print("\nAll required checks passed.")
-    return 1 if failures else 0
+        return 1
+    return 0

@@ -20,10 +20,9 @@ from silisocs.environments.backends.event_semantics import (
     event_semantics_for,
     register_event_semantics,
 )
-from silisocs.environments.backends.factory import create_backend_app
+from silisocs.environments.backends.factory import build_game_master_backend, create_backend_app
 from silisocs.environments.gm.components.factory import build_observe_component
 from silisocs.environments.gm.context import GameMasterContext
-from silisocs.environments.gm.game_master import _create_backend
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.runtime.io.jsonl import flush_jsonl_writers
 from silisocs.runtime.telemetry import SimMetricsCollector
@@ -95,7 +94,7 @@ def _path(cls: type) -> str:
 
 
 def _build(cls: type, tmp_path, **cfg: Any) -> Any:
-    return _create_backend(
+    return build_game_master_backend(
         {
             "backend_type": "custom_demo",
             "class_path": _path(cls),

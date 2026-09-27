@@ -16,8 +16,9 @@ compatibility bridge for legacy scenarios. It has:
 
 The runtime entrypoint is:
 
-- `src/silisocs/runtime/execution/session.py` (`runner.py` is a thin re-export
-  shim kept for the `python -m silisocs.runtime.runner` invocation)
+- `src/silisocs/runtime/execution/cli.py` (`cli_main`/`main`: subcommand dispatch
+  and the Hydra app), which runs `session.py::run_simulation` (`runner.py` is a
+  thin re-export shim kept for the `python -m silisocs.runtime.runner` invocation)
 
 ## 2) High-Level Architecture
 
@@ -91,9 +92,11 @@ Core runtime layers:
 - To add custom backend: subclass `BackendApp` (or `SocialBackendApp` / `PlatformBackedSocialApp` for the social capability surface), implement action methods, and select it with `env.gm.backend.type: custom` + `class_path` — no factory edit
 
 ### 6. Runtime Orchestration
-- `src/silisocs/runtime/execution/session.py` — CLI entrypoint, Hydra config
-  composition, runtime assembly, model creation, initialization, simulation
-  execution, checkpoint save/resume, and artifact writing
+- `src/silisocs/runtime/execution/cli.py` — CLI entrypoint: subcommand dispatch,
+  help screens, and the `@hydra.main` app
+- `src/silisocs/runtime/execution/session.py` — `compose_config`/`run_simulation`:
+  runtime assembly, model creation, initialization, simulation execution,
+  checkpoint save/resume, and artifact writing
 - `src/silisocs/runtime/configuration/` — Config projection, external config
   loading, and validation
 - **Failure policy**: prefer failing loudly. A condition the run cannot
@@ -779,7 +782,7 @@ contracts, invariants, and workflows that the user docs do not cover.
 
 Start from these files to understand the flow:
 
-1. **Config composition**: `src/silisocs/runtime/execution/session.py` (`cli_main`/`main`) — How Hydra merges configs
+1. **Config composition**: `src/silisocs/runtime/execution/cli.py` (`cli_main`/`main`) and `session.py` (`compose_config`) — How Hydra merges configs
 2. **Simulation orchestration**: `src/silisocs/runtime/execution/session.py` — Full workflow
 3. **Engine execution**: `src/silisocs/simulation_engines/base_engines.py` — Episode loop
 4. **Game master**: `src/silisocs/environments/gm/game_master.py` — Simple preset

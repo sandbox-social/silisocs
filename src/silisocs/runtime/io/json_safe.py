@@ -38,6 +38,11 @@ def json_safe(obj: Any) -> Any:
         return json_safe(to_dict())
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         return json_safe(dataclasses.asdict(obj))
+    return _json_safe_collection(obj)
+
+
+def _json_safe_collection(obj: Any) -> Any:
+    """Recurse a mapping or sequence element-wise; stringify anything else."""
     if isinstance(obj, Mapping):
         return {str(k): json_safe(v) for k, v in obj.items()}
     if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):

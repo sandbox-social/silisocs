@@ -5,12 +5,8 @@ from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
 DB_PATH = "test_reddit_like.db"
 
 
-def test_reddit_flow():
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-
-    rp = RedditLikePlatform(DB_PATH, use_queue=True)
-
+def _populate(rp):
+    """Create users, subreddits, posts, comments, and votes; return Alice's post id."""
     # 1. Create Users
     print("Creating users...")
     u1 = rp.create_user("alice", "I love AI")
@@ -59,7 +55,10 @@ def test_reddit_flow():
 
     # Every write above is synchronous, so each has already committed
     # via its resolved write future — no queue-drain wait needed before reading.
+    return p1
 
+
+def _verify_feeds(rp, p1):
     # 6. Verify Feeds
     print("\nChecking Feeds...")
 
@@ -91,6 +90,15 @@ def test_reddit_flow():
     assert alice_profile is not None
     print(f"Alice Karma: {alice_profile['karma']}")
     assert alice_profile["karma"] > 0  # Two upvotes on her post
+
+
+def test_reddit_flow():
+    if os.path.exists(DB_PATH):
+        os.remove(DB_PATH)
+
+    rp = RedditLikePlatform(DB_PATH, use_queue=True)
+
+    _verify_feeds(rp, _populate(rp))
 
     print("\nReddit-like Verification Successful!")
 

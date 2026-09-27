@@ -70,9 +70,47 @@ def _policy_estimate(
         return default
 
 
-def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
-    """Validate composer documents and estimate scale without executing a run."""
-    findings: list[dict[str, str]] = []
+def _integer(value: Any, path: str, findings: list[dict[str, str]], default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        findings.append({"severity": "error", "path": path, "message": "Must be an integer"})
+        return default
+
+
+def _number(value: Any, path: str, findings: list[dict[str, str]], default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        findings.append({"severity": "error", "path": path, "message": "Must be numeric"})
+        return default
+
+
+def _section(value: Any, path: str, findings: list[dict[str, str]]) -> dict[str, Any]:
+    """Read a config section as a mapping, reporting a scalar instead of crashing.
+
+    A section typed as a scalar (``llm: gpt-4o-mini``) is the most ordinary
+    YAML typo there is, and preflight exists to report shape mistakes —
+    reading one as an attribute error failed the whole report.
+    """
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    findings.append(
+        {
+            "severity": "error",
+            "path": path,
+            "message": f"Expected a YAML mapping, got {type(value).__name__}",
+        }
+    )
+    return {}
+
+
+def _parse_documents(
+    files: dict[str, str], findings: list[dict[str, str]]
+) -> dict[str, dict[str, Any]]:
+    """Parse each document as a YAML mapping, reporting the ones that are not."""
     parsed: dict[str, dict[str, Any]] = {}
     for relative, text in files.items():
         try:
@@ -86,6 +124,144 @@ def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
             )
             continue
         parsed[relative] = value
+    return parsed
+
+
+def _check_backend(backend: dict[str, Any], findings: list[dict[str, str]]) -> None:
+    """Report a backend that does not resolve, or action filters it does not declare."""
+    from silisocs.environments.backends.factory import resolve_backend_class  # noqa: PLC0415
+
+    try:
+        backend_class = resolve_backend_class(
+            str(backend.get("type") or ""),
+            class_path=str(backend.get("class_path") or "") or None,
+        )
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        findings.append({"severity": "error", "path": "env.gm.backend", "message": str(exc)})
+        return
+    known_actions = {
+        name
+        for action in backend_class.declared_action_catalog()
+        for name in (action["name"], action["selectable_name"])
+    }
+    configured_actions = {
+        str(name)
+        for key in ("enabled_actions", "excluded_actions")
+        for name in (backend.get(key) or [])
+    }
+    unknown_actions = sorted(configured_actions - known_actions)
+    if unknown_actions:
+        findings.append(
+            {
+                "severity": "error",
+                "path": "env.gm.backend.enabled_actions",
+                "message": f"Unknown backend actions: {', '.join(unknown_actions)}",
+            }
+        )
+
+
+def _check_llm_key(llm: dict[str, Any], findings: list[dict[str, str]]) -> None:
+    """Warn when the provider's API key is neither configured nor in the environment."""
+    provider = str(llm.get("provider") or "")
+    if not provider or llm.get("disabled") or llm.get("api_key"):
+        return
+    from silisocs.runtime.language_models.catalog import (  # noqa: PLC0415
+        OPENAI_COMPATIBLE_PRESETS,
+    )
+
+    key_env = (
+        "OPENAI_API_KEY"
+        if provider == "openai"
+        else OPENAI_COMPATIBLE_PRESETS.get(provider, ("", None))[1]
+    )
+    if key_env and not os.environ.get(key_env):
+        findings.append(
+            {
+                "severity": "warning",
+                "path": "sim.llm.provider",
+                "message": f"{key_env} is not set in the Studio process",
+            }
+        )
+
+
+def _run_size(world: dict[str, Any], findings: list[dict[str, str]]) -> tuple[int, int]:
+    """Read ``world.num_agents``/``world.num_steps``, reporting any that is not positive."""
+    agents = _integer(world.get("num_agents", 0), "world.num_agents", findings)
+    steps = _integer(world.get("num_steps", 0), "world.num_steps", findings)
+    if agents <= 0:
+        findings.append(
+            {"severity": "error", "path": "world.num_agents", "message": "Must be positive"}
+        )
+    if steps <= 0:
+        findings.append(
+            {"severity": "error", "path": "world.num_steps", "message": "Must be positive"}
+        )
+    return agents, steps
+
+
+def _scale_estimate(
+    agents: int,
+    steps: int,
+    sim: dict[str, Any],
+    llm: dict[str, Any],
+    findings: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Estimate calls, tokens, and cost from the real turn/participation policies."""
+    engine = _section(sim.get("engine"), "sim.engine", findings)
+    actions_per_turn = _policy_estimate(
+        build_turn_policy,
+        _section(engine.get("turn_policy"), "sim.engine.turn_policy", findings),
+        "expected_actions_per_turn",
+        path="sim.engine.turn_policy",
+        findings=findings,
+    )
+    active_fraction = _policy_estimate(
+        build_participation_policy,
+        _section(engine.get("participation"), "sim.engine.participation", findings),
+        "expected_active_share",
+        path="sim.engine.participation",
+        findings=findings,
+    )
+    active_fraction = min(1.0, max(0.0, active_fraction))
+    calls = round(agents * steps * active_fraction * actions_per_turn)
+    estimate_cfg = _section(sim.get("preflight"), "sim.preflight", findings)
+    prompt_tokens = _integer(
+        estimate_cfg.get("prompt_tokens_per_call", 1200),
+        "sim.preflight.prompt_tokens_per_call",
+        findings,
+        1200,
+    )
+    completion_tokens = _integer(
+        estimate_cfg.get("completion_tokens_per_call", 180),
+        "sim.preflight.completion_tokens_per_call",
+        findings,
+        180,
+    )
+    pricing = _section(llm.get("pricing"), "sim.llm.pricing", findings)
+    input_price = _number(
+        pricing.get("input_per_1m", 0), "sim.llm.pricing.input_per_1m", findings, 0.0
+    )
+    output_price = _number(
+        pricing.get("output_per_1m", 0), "sim.llm.pricing.output_per_1m", findings, 0.0
+    )
+    estimated_cost = (
+        calls * prompt_tokens / 1_000_000 * input_price
+        + calls * completion_tokens / 1_000_000 * output_price
+    )
+    return {
+        "agent_steps": round(agents * steps * active_fraction),
+        "actions": calls,
+        "llm_calls": calls,
+        "prompt_tokens": calls * prompt_tokens,
+        "completion_tokens": calls * completion_tokens,
+        "cost_usd": round(estimated_cost, 4) if pricing else None,
+    }
+
+
+def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
+    """Validate composer documents and estimate scale without executing a run."""
+    findings: list[dict[str, str]] = []
+    parsed = _parse_documents(files, findings)
 
     # Scenarios may ship world/<name>.yaml (resource_market, virtual_space) instead
     # of the default variant, so resolve the actual group files rather than assume
@@ -96,147 +272,16 @@ def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
     sim = parsed.get(_group_file("sim", names) or "sim.yaml", {})
     env = parsed.get(_group_file("env", names) or "env.yaml", {})
 
-    def integer(value: Any, path: str, default: int = 0) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            findings.append({"severity": "error", "path": path, "message": "Must be an integer"})
-            return default
-
-    def number(value: Any, path: str, default: float) -> float:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            findings.append({"severity": "error", "path": path, "message": "Must be numeric"})
-            return default
-
-    def section(value: Any, path: str) -> dict[str, Any]:
-        """Read a config section as a mapping, reporting a scalar instead of crashing.
-
-        A section typed as a scalar (``llm: gpt-4o-mini``) is the most ordinary
-        YAML typo there is, and preflight exists to report shape mistakes —
-        reading one as an attribute error failed the whole report.
-        """
-        if value is None:
-            return {}
-        if isinstance(value, dict):
-            return value
-        findings.append(
-            {
-                "severity": "error",
-                "path": path,
-                "message": f"Expected a YAML mapping, got {type(value).__name__}",
-            }
-        )
-        return {}
-
-    agents = integer(world.get("num_agents", 0), "world.num_agents")
-    steps = integer(world.get("num_steps", 0), "world.num_steps")
-    if agents <= 0:
-        findings.append(
-            {"severity": "error", "path": "world.num_agents", "message": "Must be positive"}
-        )
-    if steps <= 0:
-        findings.append(
-            {"severity": "error", "path": "world.num_steps", "message": "Must be positive"}
-        )
-    backend = section(section(env.get("gm"), "env.gm").get("backend"), "env.gm.backend")
+    agents, steps = _run_size(world, findings)
+    gm = _section(env.get("gm"), "env.gm", findings)
+    backend = _section(gm.get("backend"), "env.gm.backend", findings)
     if backend:
-        from silisocs.environments.backends.factory import resolve_backend_class  # noqa: PLC0415
-
-        try:
-            backend_class = resolve_backend_class(
-                str(backend.get("type") or ""),
-                class_path=str(backend.get("class_path") or "") or None,
-            )
-        except (ImportError, AttributeError, TypeError, ValueError) as exc:
-            findings.append({"severity": "error", "path": "env.gm.backend", "message": str(exc)})
-        else:
-            known_actions = {
-                name
-                for action in backend_class.declared_action_catalog()
-                for name in (action["name"], action["selectable_name"])
-            }
-            configured_actions = {
-                str(name)
-                for key in ("enabled_actions", "excluded_actions")
-                for name in (backend.get(key) or [])
-            }
-            unknown_actions = sorted(configured_actions - known_actions)
-            if unknown_actions:
-                findings.append(
-                    {
-                        "severity": "error",
-                        "path": "env.gm.backend.enabled_actions",
-                        "message": f"Unknown backend actions: {', '.join(unknown_actions)}",
-                    }
-                )
-
-    llm = section(sim.get("llm"), "sim.llm")
-    provider = str(llm.get("provider") or "")
-    if provider and not llm.get("disabled") and not llm.get("api_key"):
-        from silisocs.runtime.language_models.catalog import (  # noqa: PLC0415
-            OPENAI_COMPATIBLE_PRESETS,
-        )
-
-        key_env = (
-            "OPENAI_API_KEY"
-            if provider == "openai"
-            else OPENAI_COMPATIBLE_PRESETS.get(provider, ("", None))[1]
-        )
-        if key_env and not os.environ.get(key_env):
-            findings.append(
-                {
-                    "severity": "warning",
-                    "path": "sim.llm.provider",
-                    "message": f"{key_env} is not set in the Studio process",
-                }
-            )
-
-    engine = section(sim.get("engine"), "sim.engine")
-    actions_per_turn = _policy_estimate(
-        build_turn_policy,
-        section(engine.get("turn_policy"), "sim.engine.turn_policy"),
-        "expected_actions_per_turn",
-        path="sim.engine.turn_policy",
-        findings=findings,
-    )
-    active_fraction = _policy_estimate(
-        build_participation_policy,
-        section(engine.get("participation"), "sim.engine.participation"),
-        "expected_active_share",
-        path="sim.engine.participation",
-        findings=findings,
-    )
-    active_fraction = min(1.0, max(0.0, active_fraction))
-    calls = round(agents * steps * active_fraction * actions_per_turn)
-    estimate_cfg = section(sim.get("preflight"), "sim.preflight")
-    prompt_tokens = integer(
-        estimate_cfg.get("prompt_tokens_per_call", 1200),
-        "sim.preflight.prompt_tokens_per_call",
-        1200,
-    )
-    completion_tokens = integer(
-        estimate_cfg.get("completion_tokens_per_call", 180),
-        "sim.preflight.completion_tokens_per_call",
-        180,
-    )
-    pricing = section(llm.get("pricing"), "sim.llm.pricing")
-    input_price = number(pricing.get("input_per_1m", 0), "sim.llm.pricing.input_per_1m", 0.0)
-    output_price = number(pricing.get("output_per_1m", 0), "sim.llm.pricing.output_per_1m", 0.0)
-    estimated_cost = (
-        calls * prompt_tokens / 1_000_000 * input_price
-        + calls * completion_tokens / 1_000_000 * output_price
-    )
+        _check_backend(backend, findings)
+    llm = _section(sim.get("llm"), "sim.llm", findings)
+    _check_llm_key(llm, findings)
+    estimate = _scale_estimate(agents, steps, sim, llm, findings)
     return {
         "ok": not any(item["severity"] == "error" for item in findings),
         "findings": findings,
-        "estimate": {
-            "agent_steps": round(agents * steps * active_fraction),
-            "actions": calls,
-            "llm_calls": calls,
-            "prompt_tokens": calls * prompt_tokens,
-            "completion_tokens": calls * completion_tokens,
-            "cost_usd": round(estimated_cost, 4) if pricing else None,
-        },
+        "estimate": estimate,
     }

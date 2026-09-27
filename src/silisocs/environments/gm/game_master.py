@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
 from silisocs.environments.backends.base import SocialBackendApp
-from silisocs.environments.backends.factory import create_backend_app
+from silisocs.environments.backends.factory import (
+    backend_config_type,
+    build_game_master_backend,
+)
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.environments.gm.components.base import (
     HOT_SWAPPABLE_ROLES,
@@ -37,7 +39,6 @@ from silisocs.environments.gm.components.factory import (
     build_update_components,
 )
 from silisocs.environments.gm.context import GameMasterContext
-from silisocs.runtime.io import EventLogger
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
 from silisocs.runtime.types import ActionOutput, ActionSpec
 
@@ -149,8 +150,8 @@ class ComponentGameMaster(BaseGameMaster):
         if backend is None:
             if backend_config is None:
                 raise ValueError("ComponentGameMaster requires backend_config or backend.")
-            self.backend_type = _backend_type(backend_config)
-            self.backend = _create_backend(backend_config, gm_name=self._name)
+            self.backend_type = backend_config_type(backend_config)
+            self.backend = build_game_master_backend(backend_config, gm_name=self._name)
         else:
             self.backend = backend
             self.backend_type = str(backend_type or getattr(backend, "backend_type", "") or "")
@@ -435,26 +436,7 @@ class ComponentGameMaster(BaseGameMaster):
         self._initialized = bool(data.get("initialized", self._initialized))
         backend_payload = data.get("backend")
         if backend_payload is not None:
-            if not isinstance(backend_payload, Mapping):
-                raise TypeError("Game master checkpoint backend state must be a mapping.")
-            backend_type = str(backend_payload.get("backend_type") or "")
-            if backend_type and backend_type != self.backend_type:
-                raise ValueError(
-                    f"Checkpoint backend type {backend_type!r} does not match "
-                    f"game master backend type {self.backend_type!r}."
-                )
-            # Compared only when present, like backend_type: checkpoints written
-            # before the class was recorded must still resume.
-            backend_class = str(backend_payload.get("backend_class") or "")
-            if backend_class and backend_class != _class_id(self.backend):
-                raise ValueError(
-                    f"Checkpoint backend class {backend_class!r} does not match "
-                    f"game master backend class {_class_id(self.backend)!r}."
-                )
-            backend_state = backend_payload.get("state")
-            if not isinstance(backend_state, Mapping):
-                raise TypeError("Game master checkpoint backend.state must be a mapping.")
-            self.backend.set_state(dict(backend_state))
+            self._restore_backend_state(backend_payload)
         scheduling = data.get("scheduling")
         if isinstance(scheduling, Mapping):
             self._warn_on_scheduling_drift(scheduling)
@@ -465,27 +447,52 @@ class ComponentGameMaster(BaseGameMaster):
         saved_classes = saved_classes if isinstance(saved_classes, Mapping) else {}
         for key, value in component_states.items():
             component = self._component_registry.get(str(key))
-            if component is None:
-                continue
-            expected = saved_classes.get(str(key))
-            if expected and _class_id(component) != str(expected):
-                _LOGGER.warning(
-                    "Skipping checkpoint state for component %r on game master %r: the "
-                    "checkpoint saved %s but the live component is %s (a mid-run "
-                    "swap_component changed it). The live component keeps its fresh state.",
-                    key,
-                    self.name,
-                    expected,
-                    _class_id(component),
-                )
-                continue
-            if value and getattr(type(component), "set_state", None) is BaseComponent.set_state:
-                raise ValueError(
-                    f"Component {key!r} on game master {self.name!r} saved non-empty state, "
-                    f"but {type(component).__name__} only inherits the no-op set_state(); "
-                    "implement set_state() so a resume restores it."
-                )
-            component.set_state(value)
+            if component is not None:
+                self._restore_component_state(key, component, value, saved_classes.get(str(key)))
+
+    def _restore_backend_state(self, backend_payload: Any) -> None:
+        """Apply a checkpoint's authoritative backend snapshot after checking it fits."""
+        if not isinstance(backend_payload, Mapping):
+            raise TypeError("Game master checkpoint backend state must be a mapping.")
+        backend_type = str(backend_payload.get("backend_type") or "")
+        if backend_type and backend_type != self.backend_type:
+            raise ValueError(
+                f"Checkpoint backend type {backend_type!r} does not match "
+                f"game master backend type {self.backend_type!r}."
+            )
+        # Compared only when present, like backend_type: checkpoints written
+        # before the class was recorded must still resume.
+        backend_class = str(backend_payload.get("backend_class") or "")
+        if backend_class and backend_class != _class_id(self.backend):
+            raise ValueError(
+                f"Checkpoint backend class {backend_class!r} does not match "
+                f"game master backend class {_class_id(self.backend)!r}."
+            )
+        backend_state = backend_payload.get("state")
+        if not isinstance(backend_state, Mapping):
+            raise TypeError("Game master checkpoint backend.state must be a mapping.")
+        self.backend.set_state(dict(backend_state))
+
+    def _restore_component_state(self, key: Any, component: Any, value: Any, expected: Any) -> None:
+        """Restore one component's checkpoint state (``expected``: its saved class id)."""
+        if expected and _class_id(component) != str(expected):
+            _LOGGER.warning(
+                "Skipping checkpoint state for component %r on game master %r: the "
+                "checkpoint saved %s but the live component is %s (a mid-run "
+                "swap_component changed it). The live component keeps its fresh state.",
+                key,
+                self.name,
+                expected,
+                _class_id(component),
+            )
+            return
+        if value and getattr(type(component), "set_state", None) is BaseComponent.set_state:
+            raise ValueError(
+                f"Component {key!r} on game master {self.name!r} saved non-empty state, "
+                f"but {type(component).__name__} only inherits the no-op set_state(); "
+                "implement set_state() so a resume restores it."
+            )
+        component.set_state(value)
 
     def _warn_on_scheduling_drift(self, checkpointed: Mapping[str, Any]) -> None:
         """Warn loudly if resume-time agent->flow tags diverge from the checkpoint.
@@ -724,157 +731,6 @@ class MultiFlowGameMaster(ComponentGameMaster):
             cast(UpdateComponent, registry[default["update"]]),
         )
         return slots, registry, flow_map
-
-
-def _backend_type(backend_config: Mapping[str, Any]) -> str:
-    backend_type = str(dict(backend_config or {}).get("backend_type") or "").strip()
-    if not backend_type:
-        raise ValueError("backend_config.backend_type is required.")
-    return backend_type
-
-
-def _create_backend(backend_config: Mapping[str, Any], *, gm_name: str) -> Any:
-    cfg = dict(backend_config or {})
-    backend_type = _backend_type(cfg)
-    output_dir = str(cfg.get("output_dir") or "")
-    static_fields = {"gm_name": gm_name, "backend_type": backend_type}
-    action_logger = EventLogger(
-        "action",
-        os.path.join(output_dir, "action_events.jsonl"),
-        static_fields=static_fields,
-    )
-    action_logger.episode_idx = 0
-    backend = create_backend_app(
-        backend_type=backend_type,
-        action_logger=action_logger,
-        perform_operations=bool(cfg.get("perform_operations", False)),
-        app_description=str(cfg.get("app_description") or ""),
-        db_path=os.path.join(output_dir, f"{backend_type}.db"),
-        class_path=cfg.get("class_path"),
-        params=dict(cfg.get("params") or {}),
-    )
-    # The factory can only pass action_logger to a constructor that names it (the
-    # shipped dataclass backends declare the field). A hand-written __init__ that
-    # omits it — or swallows it in **kwargs — would otherwise leave the class
-    # default None and silently write no action_events.jsonl, so guarantee it here
-    # the same way exposure/harness loggers are wired. The guard keeps a logger a
-    # custom constructor installed itself.
-    if getattr(backend, "action_logger", None) is None:
-        backend.action_logger = action_logger
-    # Exposure logger (what each agent SAW): a sibling of action_events.jsonl in
-    # the same per-GM directory. Written only when an observe component logs to
-    # it, so the file/writer-thread never materialize for runs that don't.
-    exposure_logger = EventLogger(
-        "exposure",
-        os.path.join(output_dir, "exposure_events.jsonl"),
-        static_fields=static_fields,
-    )
-    exposure_logger.episode_idx = 0
-    backend.exposure_logger = exposure_logger
-    # Harness-event logger (per-call detail of harness-agent tool loops): a sibling of
-    # action_events.jsonl in the same per-GM directory. Written only when a harness
-    # agent's Tool Bridge logs to it, so the file/writer never materialize otherwise.
-    harness_logger = EventLogger(
-        "harness",
-        os.path.join(output_dir, "harness_events.jsonl"),
-        static_fields=static_fields,
-    )
-    harness_logger.episode_idx = 0
-    backend.harness_logger = harness_logger
-    # Apply config-driven agent-facing action renames/aliases before filters so
-    # enabled/excluded lists may reference either canonical or aliased names.
-    action_aliases = cfg.get("action_aliases")
-    if action_aliases and hasattr(backend, "set_action_aliases"):
-        backend.set_action_aliases(action_aliases)
-    enabled_actions = cfg.get("enabled_actions")
-    excluded_actions = cfg.get("excluded_actions")
-    excluded = (
-        [str(action).strip() for action in excluded_actions]
-        if isinstance(excluded_actions, Sequence) and not isinstance(excluded_actions, (str, bytes))
-        else [str(excluded_actions).strip()]
-        if excluded_actions is not None
-        else None
-    )
-    # ``keep_finished`` (resolved by the construction layer from every turn policy
-    # that can drive this GM) keeps the FINISHED control action callable.
-    keep_finished = bool(cfg.get("keep_finished"))
-    if keep_finished and excluded and any(name.upper() == "FINISHED" for name in excluded):
-        raise ValueError("open_ended turn policy requires FINISHED; do not exclude it.")
-    if enabled_actions is not None:
-        actions = (
-            [str(action).strip() for action in enabled_actions]
-            if isinstance(enabled_actions, Sequence)
-            and not isinstance(enabled_actions, (str, bytes))
-            else [str(enabled_actions).strip()]
-        )
-        if keep_finished and "FINISHED" not in {name.upper() for name in actions}:
-            actions.append("FINISHED")
-        backend.set_action_filters(enabled_actions=actions, excluded_actions=excluded)
-    elif excluded is not None:
-        backend.set_action_filters(enabled_actions=None, excluded_actions=excluded)
-    _validate_action_surface(
-        backend,
-        gm_name=gm_name,
-        backend_type=backend_type,
-        filtered=enabled_actions is not None or excluded is not None,
-        enabled_actions=enabled_actions,
-        excluded_actions=excluded_actions,
-    )
-    return backend
-
-
-def _callable_actions(actions: Iterable[Any]) -> list[str]:
-    """Action names an agent can actually act with (FINISHED only ends a turn)."""
-    return sorted(
-        action.selectable_name
-        for action in actions
-        if str(action.selectable_name).upper() != "FINISHED"
-    )
-
-
-def _validate_action_surface(
-    backend: Any,
-    *,
-    gm_name: str,
-    backend_type: str,
-    filtered: bool,
-    enabled_actions: Any,
-    excluded_actions: Any,
-) -> None:
-    """Fail fast when a game master's agents would have nothing to call.
-
-    FINISHED is a control token rather than a capability, so a catalog holding
-    only it leaves agents unable to do anything. Reaching that through filters is
-    always a config bug — most often ``enabled_actions: []``, which reads like "no
-    filter" but is an empty allow-list. A backend that simply declares no actions
-    is only a warning: an update-only world backend is a legitimate (if unusual)
-    shape.
-    """
-    # Every configured backend is a BackendApp (the factory enforces it), so the
-    # catalog reader is always there; a duck-typed stub injected past the factory
-    # has no catalog to judge.
-    catalog = getattr(backend, "actions", None)
-    if not callable(catalog):
-        return
-    if _callable_actions(catalog()):
-        return
-    declared = sorted(_callable_actions(backend._all_actions()))
-    if not filtered:
-        _LOGGER.warning(
-            "Game master %r: backend %r declares no @app_action methods, so agents on this "
-            "game master cannot act. Ignore this if the backend is update-only.",
-            gm_name,
-            backend_type,
-        )
-        return
-    raise ValueError(
-        f"Game master {gm_name!r}: backend {backend_type!r} exposes no callable actions after "
-        f"applying action filters (enabled_actions={enabled_actions!r}, "
-        f"excluded_actions={excluded_actions!r}), so agents on this game master would have nothing "
-        "to do. Note that 'enabled_actions: []' is an empty allow-list meaning 'expose no "
-        "actions'; use 'enabled_actions: null' to expose every action. Declared actions: "
-        f"{declared}."
-    )
 
 
 def _resolve_action_prompt_template(

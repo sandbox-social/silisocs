@@ -281,6 +281,44 @@ def runs_page(request: Request, q: str = "", status: str = "", sort: str = "rece
     )
 
 
+def _checkpoint_listing(run_dir: Path) -> tuple[list[int], str | None]:
+    """Return the run's checkpoint steps, plus the error a malformed listing raised."""
+    from silisocs.runtime.checkpointing import list_checkpoint_steps  # noqa: PLC0415
+
+    try:
+        return list_checkpoint_steps(run_dir), None
+    except FileNotFoundError:
+        return [], None
+    except ValueError as exc:  # a malformed checkpoint file name: say so, don't 500
+        return [], str(exc)
+
+
+def _parent_study(studies: Any, run_dir: Path) -> Any:
+    """Return the study a run under the studies root belongs to, else ``None``.
+
+    Surfacing it gives the way back, so study -> run -> study navigation
+    closes the loop.
+    """
+    run_path = run_dir.resolve()
+    if not run_path.is_relative_to(studies.root.resolve()):
+        return None
+    segments = run_path.relative_to(studies.root.resolve()).parts
+    if not segments:
+        return None
+    try:
+        return studies.load(segments[0], include_definition=False, include_board=False)
+    except (KeyError, ValueError):
+        return None
+
+
+def _reproduce_command(repo_root: Path, record: Any) -> str:
+    """Return the shell command that reruns a run's scenario, else reports on it."""
+    scenario_path = repo_root / "scenarios" / str(record.artifact.scenario) / "conf"
+    if record.artifact.scenario and scenario_path.is_dir():
+        return f"uv run silisocs --config-path {shlex.quote(str(scenario_path))}"
+    return f"uv run silisocs-report {shlex.quote(str(record.path))}"
+
+
 @router.get("/runs/{run_id:path}", response_class=HTMLResponse)
 def run_page(
     request: Request,
@@ -288,20 +326,11 @@ def run_page(
     view: str = "overview",
     tab: str | None = None,
 ):
-    from silisocs.runtime.checkpointing import list_checkpoint_steps  # noqa: PLC0415
-
     state = studio_state(request)
-    studies = state.studies
     record = record_or_404(state, run_id)
     lineage_graph = _lineage_graph(record, _lineage_records(state, record))
     related_job = state.jobs.store.for_output(record.path)
-    checkpoint_error = None
-    try:
-        checkpoint_steps = list_checkpoint_steps(record.path)
-    except FileNotFoundError:
-        checkpoint_steps = []
-    except ValueError as exc:  # a malformed checkpoint file name: say so, don't 500
-        checkpoint_steps, checkpoint_error = [], str(exc)
+    checkpoint_steps, checkpoint_error = _checkpoint_listing(record.path)
     game_masters = record.artifact.game_masters
     backend_branchable = bool(game_masters) and all(
         item.get("supports_checkpoint_branching") for item in game_masters
@@ -331,19 +360,7 @@ def run_page(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         facets = _run_facets(record.artifact)
 
-    # A run under the studies root belongs to that study; surface the way
-    # back so study -> run -> study navigation closes the loop.
-    parent_study = None
-    run_path = record.path.resolve()
-    if run_path.is_relative_to(studies.root.resolve()):
-        segments = run_path.relative_to(studies.root.resolve()).parts
-        if segments:
-            try:
-                parent_study = studies.load(
-                    segments[0], include_definition=False, include_board=False
-                )
-            except (KeyError, ValueError):
-                parent_study = None
+    parent_study = _parent_study(state.studies, record.path)
 
     effective_config = baseline_config = ""
     manifest_text = ""
@@ -357,12 +374,6 @@ def run_page(
     if active_tab in {"logs", "watch"} and related_job:
         log_lines, log_offset = tail_text(related_job.log_path)
 
-    scenario_path = state.repo_root / "scenarios" / str(record.artifact.scenario) / "conf"
-    reproduce_command = (
-        f"uv run silisocs --config-path {shlex.quote(str(scenario_path))}"
-        if record.artifact.scenario and scenario_path.is_dir()
-        else f"uv run silisocs-report {shlex.quote(str(record.path))}"
-    )
     return state.templates.TemplateResponse(
         request,
         "run.html",
@@ -400,7 +411,7 @@ def run_page(
             "baseline_config": baseline_config,
             "baseline_available": bool(baseline_config),
             "config_diff": _config_diff_lines(baseline_config, effective_config),
-            "reproduce_command": reproduce_command,
+            "reproduce_command": _reproduce_command(state.repo_root, record),
             "manifest_text": manifest_text,
             "log_lines": log_lines,
             "log_offset": log_offset,

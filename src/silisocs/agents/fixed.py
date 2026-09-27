@@ -285,6 +285,29 @@ class FixedAgent(Agent):
 
         return raw
 
+    def _tool_call_arguments(
+        self,
+        action_name: str,
+        target_id: str,
+        content: str,
+        tool_kwargs: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build tool-call arguments: explicit ``tool_kwargs``, else content/target.
+
+        The finished action takes no arguments.
+        """
+        if action_name.upper() == self._finished_action_name.upper():
+            return {}
+        payload: dict[str, Any] = {}
+        if isinstance(tool_kwargs, Mapping):
+            payload = {str(key): value for key, value in tool_kwargs.items() if str(key).strip()}
+        if not payload:
+            if content:
+                payload["status"] = content
+            if target_id:
+                payload["post_id"] = target_id
+        return payload
+
     def _format_action(
         self,
         *,
@@ -297,18 +320,8 @@ class FixedAgent(Agent):
     ) -> ActionOutput:
         """Format an action into the output payload for the given mode."""
         if mode == "tool_calling":
-            payload: dict[str, Any] = {}
             normalized_name = str(action_name).strip()
-            if normalized_name.upper() != self._finished_action_name.upper():
-                if isinstance(tool_kwargs, Mapping):
-                    payload = {
-                        str(key): value for key, value in tool_kwargs.items() if str(key).strip()
-                    }
-                if not payload:
-                    if content:
-                        payload["status"] = content
-                    if target_id:
-                        payload["post_id"] = target_id
+            payload = self._tool_call_arguments(normalized_name, target_id, content, tool_kwargs)
             return ActionOutput.from_tool_calls([ToolCall(normalized_name, payload)])
 
         if mode == "generic_action":

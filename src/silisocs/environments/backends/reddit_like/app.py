@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.environments.backends.base import (
@@ -344,33 +344,34 @@ class RedditLikeApp(PlatformBackedSocialApp):
             return record_invalid_action_target(action_type, target_id)
         numeric_target = int(numeric_target or 0)
 
-        try:
-            if action_type in {"finished", "finish", "finish_action_episode"}:
-                return self.finish_action_episode()
-            if action_type in {"post", "create_reddit_post"}:
-                # Posts go to the scenario's default subreddit; content is title and body.
-                return self.create_reddit_post(
+        # Verb -> the call it performs (synonyms share one entry).
+        handlers: dict[str, Callable[[], str | ActionResult]] = {
+            **dict.fromkeys(
+                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
+            ),
+            # Posts go to the scenario's default subreddit; content is title and body.
+            **dict.fromkeys(
+                ("post", "create_reddit_post"),
+                lambda: self.create_reddit_post(
                     user_name, self._default_subreddit, content[:100], content
-                )
-            if action_type == "comment":
-                return self.create_comment(user_name, numeric_target, content)
-            if action_type == "create_comment":
-                # Explicit action name for comment creation
-                return self.create_comment(user_name, numeric_target, content)
-            if action_type == "upvote":
-                return self.upvote(user_name, numeric_target, "post")
-            if action_type == "downvote":
-                return self.downvote(user_name, numeric_target, "post")
-            if action_type == "upvote_comment":
-                # Upvote a comment (data-driven voting)
-                return self.upvote(user_name, numeric_target, "comment")
-            if action_type == "downvote_comment":
-                # Downvote a comment (data-driven voting)
-                return self.downvote(user_name, numeric_target, "comment")
-            if action_type == "reply":
-                # Treat reply as a comment on a post
-                return self.create_comment(user_name, numeric_target, content)
+                ),
+            ),
+            # A reply is a comment on the target post.
+            **dict.fromkeys(
+                ("comment", "create_comment", "reply"),
+                lambda: self.create_comment(user_name, numeric_target, content),
+            ),
+            "upvote": lambda: self.upvote(user_name, numeric_target, "post"),
+            "downvote": lambda: self.downvote(user_name, numeric_target, "post"),
+            "upvote_comment": lambda: self.upvote(user_name, numeric_target, "comment"),
+            "downvote_comment": lambda: self.downvote(user_name, numeric_target, "comment"),
+        }
+        handler = handlers.get(action_type)
+        if handler is None:
             return f"Unknown action type: {action_type}"
+
+        try:
+            return handler()
         except Exception as e:
             if is_action_rejection(e):
                 # A legitimate rejection (unknown user, missing post/comment): the

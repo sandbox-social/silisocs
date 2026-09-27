@@ -13,7 +13,7 @@ from typing import Any, cast
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.runtime.execution import session
+from silisocs.runtime.execution import cli, session
 
 
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
@@ -22,9 +22,9 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
     def _explode() -> None:
         raise AssertionError("Hydra main must not run for this invocation")
 
-    monkeypatch.setattr(session, "main", _explode)
+    monkeypatch.setattr(cli, "main", _explode)
     monkeypatch.setattr(sys, "argv", ["silisocs", *args])
-    session.cli_main()
+    cli.cli_main()
 
 
 def _forbid_subcommand(monkeypatch: pytest.MonkeyPatch, command: str) -> None:
@@ -143,12 +143,12 @@ def test_scenario_gen_help_exits_cleanly(
 
 def test_hydra_overrides_still_reach_hydra_main(monkeypatch: pytest.MonkeyPatch) -> None:
     called: list[bool] = []
-    monkeypatch.setattr(session, "main", lambda: called.append(True))
-    monkeypatch.setattr(session, "_inject_external_config_path", lambda: None)
-    monkeypatch.setattr(session, "_register_search_path_plugin", lambda: None)
+    monkeypatch.setattr(cli, "main", lambda: called.append(True))
+    monkeypatch.setattr(cli, "_inject_external_config_path", lambda: None)
+    monkeypatch.setattr(cli, "_register_search_path_plugin", lambda: None)
     monkeypatch.setattr(sys, "argv", ["silisocs", "num_steps=1", "--cfg", "job"])
 
-    session.cli_main()
+    cli.cli_main()
 
     assert called == [True]
 
@@ -162,10 +162,10 @@ def _raise_config_error(*_args: Any, **_kwargs: Any) -> None:
 
 def test_config_validation_error_exits_cleanly(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HYDRA_FULL_ERROR", raising=False)
-    monkeypatch.setattr(session, "run_simulation", _raise_config_error)
+    monkeypatch.setattr(cli, "run_simulation", _raise_config_error)
 
     with pytest.raises(SystemExit) as excinfo:
-        session.main.__wrapped__(None)
+        cli.main.__wrapped__(None)
 
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
@@ -177,10 +177,10 @@ def test_config_validation_error_full_traceback_escape_hatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HYDRA_FULL_ERROR", "1")
-    monkeypatch.setattr(session, "run_simulation", _raise_config_error)
+    monkeypatch.setattr(cli, "run_simulation", _raise_config_error)
 
     with pytest.raises(session.ConfigValidationError, match=r"Unsupported sim\.llm\.provider"):
-        session.main.__wrapped__(None)
+        cli.main.__wrapped__(None)
 
 
 def test_strict_param_errors_from_construction_exit_cleanly(
@@ -194,7 +194,7 @@ def test_strict_param_errors_from_construction_exit_cleanly(
 
     monkeypatch.delenv("HYDRA_FULL_ERROR", raising=False)
     monkeypatch.setattr(
-        session,
+        cli,
         "run_simulation",
         lambda *_a, **_k: instantiate_with_supported_kwargs(
             _Strict, {"golas": 1}, config_path="agents.x.params"
@@ -202,7 +202,7 @@ def test_strict_param_errors_from_construction_exit_cleanly(
     )
 
     with pytest.raises(SystemExit) as excinfo:
-        session.main.__wrapped__(None)
+        cli.main.__wrapped__(None)
 
     assert excinfo.value.code == 1
     captured = capsys.readouterr()
@@ -214,10 +214,10 @@ def test_internal_errors_are_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> N
     def _raise(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError("a genuine bug")
 
-    monkeypatch.setattr(session, "run_simulation", _raise)
+    monkeypatch.setattr(cli, "run_simulation", _raise)
 
     with pytest.raises(ValueError, match="a genuine bug"):
-        session.main.__wrapped__(None)
+        cli.main.__wrapped__(None)
 
 
 class _StubMetrics:

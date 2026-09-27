@@ -105,6 +105,170 @@ def _is_page_load(request) -> bool:
     )
 
 
+def _unhandled_error_handler():
+    """Build the app-wide handler for an exception no route turned into a response."""
+    from fastapi.responses import JSONResponse
+
+    async def unhandled_error(request, exc: Exception):
+        """Answer an unhandled failure with the error, not with a blank wall.
+
+        Starlette's default is the bare string "Internal Server Error", which
+        tells a user nothing and a client nothing it can display. This surfaces
+        the failure in the same ``{"detail": ...}`` envelope every deliberate
+        HTTPException uses (so the browser's toast renders it like any other
+        error) and logs the traceback server-side. It classifies nothing and
+        recovers nothing: a 500 stays a 500.
+
+        The body carries the exception TYPE and points at the log, not
+        ``str(exc)``: an unhandled message is arbitrary text (absolute paths,
+        config values, a provider's response) and a token-holding reader is not
+        necessarily the operator. The full message stays in the server log,
+        which the operator already has.
+        """
+        _log.exception("Unhandled Studio error: %s %s", request.method, request.url.path)
+        return JSONResponse(
+            {"detail": f"{type(exc).__name__} — see the Studio server log for the traceback"},
+            status_code=500,
+        )
+
+    return unhandled_error
+
+
+def _build_assets(package: Path) -> dict[str, CachedAsset]:
+    """Read the static bodies Studio serves, once at startup.
+
+    These bodies only change when the package does. Brand custom properties
+    (light + dark) come from silisocs.design — Python stays the single source of
+    truth; studio.css holds layout only.
+    """
+    return {
+        "tokens.css": CachedAsset.build(
+            css_variables() + (package / "static" / "studio.css").read_text(encoding="utf-8"),
+            "text/css",
+        ),
+        "plotly.js": CachedAsset.build(
+            (package / "static" / "plotly.min.js").read_text(encoding="utf-8"),
+            "text/javascript",
+        ),
+        "cytoscape.js": CachedAsset.build(
+            (package / "static" / "cytoscape.min.js").read_text(encoding="utf-8"),
+            "text/javascript",
+        ),
+        # Studio's own scripts: boot/shell/panels plus one module per page area.
+        # The vendored ``*.min.js`` bundles are served above under stable names.
+        **{
+            path.name: CachedAsset.build(path.read_text(encoding="utf-8"), "text/javascript")
+            for path in sorted((package / "static").glob("*.js"))
+            if not path.name.endswith(".min.js")
+        },
+        "manrope.woff2": CachedAsset.build_bytes(
+            (package.parent / "design" / "fonts" / "manrope-latin-variable.woff2").read_bytes(),
+            "font/woff2",
+        ),
+    }
+
+
+def _install_warmup_gate(app, warmup: StudioWarmup, templates) -> None:
+    """Answer page loads with the warming screen until the warm-up finishes."""
+
+    @app.middleware("http")
+    async def hold_pages_until_warm(request, call_next):
+        if warmup.ready or not _is_page_load(request):
+            return await call_next(request)
+        if await asyncio.to_thread(warmup.wait, _WARMUP_GRACE_SECONDS):
+            return await call_next(request)
+        return templates.TemplateResponse(
+            request,
+            "warming.html",
+            {"phase": warmup.phase},
+            status_code=503,
+            headers={"Retry-After": "1", "Cache-Control": "no-store"},
+        )
+
+
+def _token_cookie_redirect(request, cookie: str, token: str):
+    """Trade a ``?token=`` query for the session cookie, redirecting without it.
+
+    The redirect targets the same URL WITHOUT the token so the secret never
+    lands in history or copied links. One leading slash keeps the target on
+    this origin (`//x` would not).
+    """
+    from fastapi.responses import RedirectResponse, Response
+
+    stripped = urlencode([(k, v) for k, v in request.query_params.multi_items() if k != "token"])
+    target = "/" + request.url.path.lstrip("/") + (f"?{stripped}" if stripped else "")
+    response: Response = RedirectResponse(target, status_code=303)
+    response.set_cookie(cookie, token, httponly=True, samesite="lax")
+    return response
+
+
+def _install_control_plane_guard(app, hosts: frozenset[str], token: str) -> None:
+    """Require an allowed Host, a same-origin caller, and the control-plane token."""
+    from fastapi.responses import Response
+
+    @app.middleware("http")
+    async def protect_control_plane(request, call_next):
+        # Nothing here trusts the client's address: on a shared host every other
+        # user is "localhost" too, so reads and writes alike need the token.
+        host = request.headers.get("host", "")
+        if _host_name(host) not in hosts:
+            return Response(
+                f"Studio does not answer to host {host!r}; start it with "
+                f"--allow-host {_host_name(host) or '<name>'} to allow it",
+                status_code=400,
+            )
+        if request.url.path.startswith("/viewers/") and request.method in ("GET", "HEAD"):
+            # A viewer page runs in a sandboxed iframe: opaque origin (it sends
+            # `Origin: null`) and no Studio cookie. The dispatcher authorizes it
+            # by its capability path, minted by the token-gated start route.
+            return await call_next(request)
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).netloc != host:
+            # A browser attaches Origin to cross-origin requests (another site,
+            # or another port on this host); only Studio's own pages may call it.
+            return Response("Cross-origin Studio request rejected", status_code=403)
+        # Cookies are shared across ports, so each Studio names its own.
+        cookie = f"{TOKEN_COOKIE}_{request.url.port or 80}"
+        scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+        via_query = request.query_params.get("token", "")
+        supplied = (
+            bearer if scheme.lower() == "bearer" else "",
+            request.cookies.get(cookie, ""),
+            via_query,
+        )
+        if not any(_token_matches(value, token) for value in supplied):
+            return Response(
+                "Studio authorization required: open the tokenized URL silisocs-studio "
+                "printed at startup (…/?token=…).",
+                status_code=401,
+            )
+        if _token_matches(via_query, token) and request.method == "GET":
+            return _token_cookie_redirect(request, cookie, token)
+        return await call_next(request)
+
+
+def _include_domain_routers(app) -> None:
+    """Register one router per Studio domain, in matching order."""
+    # Imported here, not at module scope: every router module imports FastAPI.
+    from silisocs.studio.routes import analysis, forms_api, pages, repositories, runs
+    from silisocs.studio.routes import jobs as job_routes
+    from silisocs.studio.routes import scenarios as scenario_routes
+    from silisocs.studio.routes import studies as study_routes
+    from silisocs.studio.routes import viewers as viewer_routes
+
+    # `runs` is last because its /api/runs/{run_id:path} catch-all would
+    # otherwise shadow the run-scoped analysis routes.
+    app.include_router(pages.router)
+    app.include_router(scenario_routes.router)
+    app.include_router(repositories.router)
+    app.include_router(forms_api.router)
+    app.include_router(study_routes.router)
+    app.include_router(analysis.router)
+    app.include_router(job_routes.router)
+    app.include_router(viewer_routes.router)
+    app.include_router(runs.router)
+
+
 def create_app(
     output_root: str | Path = "outputs",
     *,
@@ -123,19 +287,11 @@ def create_app(
     Studio by a local host name or one of ``allowed_hosts``.
     """
     try:
-        from fastapi import FastAPI, Request
+        from fastapi import FastAPI
         from fastapi.middleware.gzip import GZipMiddleware
-        from fastapi.responses import JSONResponse, RedirectResponse, Response
         from fastapi.templating import Jinja2Templates
     except ImportError as exc:
         raise RuntimeError('Silisocs Studio requires: pip install "silisocs[studio]"') from exc
-
-    # Imported here, not at module scope: every router module imports FastAPI.
-    from silisocs.studio.routes import analysis, forms_api, pages, repositories, runs
-    from silisocs.studio.routes import jobs as job_routes
-    from silisocs.studio.routes import scenarios as scenario_routes
-    from silisocs.studio.routes import studies as study_routes
-    from silisocs.studio.routes import viewers as viewer_routes
 
     root = Path(output_root).resolve()
     repository = Path(repo_root).resolve()
@@ -179,59 +335,9 @@ def create_app(
         redoc_url=None,
         lifespan=lifespan,
     )
+    app.add_exception_handler(Exception, _unhandled_error_handler())
 
-    @app.exception_handler(Exception)
-    async def unhandled_error(request: Request, exc: Exception) -> Response:
-        """Answer an unhandled failure with the error, not with a blank wall.
-
-        Starlette's default is the bare string "Internal Server Error", which
-        tells a user nothing and a client nothing it can display. This surfaces
-        the failure in the same ``{"detail": ...}`` envelope every deliberate
-        HTTPException uses (so the browser's toast renders it like any other
-        error) and logs the traceback server-side. It classifies nothing and
-        recovers nothing: a 500 stays a 500.
-
-        The body carries the exception TYPE and points at the log, not
-        ``str(exc)``: an unhandled message is arbitrary text (absolute paths,
-        config values, a provider's response) and a token-holding reader is not
-        necessarily the operator. The full message stays in the server log,
-        which the operator already has.
-        """
-        _log.exception("Unhandled Studio error: %s %s", request.method, request.url.path)
-        return JSONResponse(
-            {"detail": f"{type(exc).__name__} — see the Studio server log for the traceback"},
-            status_code=500,
-        )
-
-    # Read once at startup: these bodies only change when the package does.
-    # Brand custom properties (light + dark) come from silisocs.design — Python
-    # stays the single source of truth; studio.css holds layout only.
-    assets = {
-        "tokens.css": CachedAsset.build(
-            css_variables() + (package / "static" / "studio.css").read_text(encoding="utf-8"),
-            "text/css",
-        ),
-        "plotly.js": CachedAsset.build(
-            (package / "static" / "plotly.min.js").read_text(encoding="utf-8"),
-            "text/javascript",
-        ),
-        "cytoscape.js": CachedAsset.build(
-            (package / "static" / "cytoscape.min.js").read_text(encoding="utf-8"),
-            "text/javascript",
-        ),
-        # Studio's own scripts: boot/shell/panels plus one module per page area.
-        # The vendored ``*.min.js`` bundles are served above under stable names.
-        **{
-            path.name: CachedAsset.build(path.read_text(encoding="utf-8"), "text/javascript")
-            for path in sorted((package / "static").glob("*.js"))
-            if not path.name.endswith(".min.js")
-        },
-        "manrope.woff2": CachedAsset.build_bytes(
-            (package.parent / "design" / "fonts" / "manrope-latin-variable.woff2").read_bytes(),
-            "font/woff2",
-        ),
-    }
-
+    assets = _build_assets(package)
     # Pages reference assets by content version, so a browser holding an old
     # copy under its long-lived cache header fetches the new one after an upgrade.
     versions = {name: asset.etag.strip('"')[:12] for name, asset in assets.items()}
@@ -262,86 +368,16 @@ def create_app(
     # Registered BEFORE the auth middleware on purpose: Starlette runs the
     # last-registered middleware outermost, so the warming screen is served
     # behind `protect_control_plane`, never in front of it.
-    @app.middleware("http")
-    async def hold_pages_until_warm(request: Request, call_next):
-        if warmup.ready or not _is_page_load(request):
-            return await call_next(request)
-        if await asyncio.to_thread(warmup.wait, _WARMUP_GRACE_SECONDS):
-            return await call_next(request)
-        return templates.TemplateResponse(
-            request,
-            "warming.html",
-            {"phase": warmup.phase},
-            status_code=503,
-            headers={"Retry-After": "1", "Cache-Control": "no-store"},
-        )
-
-    @app.middleware("http")
-    async def protect_control_plane(request: Request, call_next):
-        # Nothing here trusts the client's address: on a shared host every other
-        # user is "localhost" too, so reads and writes alike need the token.
-        host = request.headers.get("host", "")
-        if _host_name(host) not in hosts:
-            return Response(
-                f"Studio does not answer to host {host!r}; start it with "
-                f"--allow-host {_host_name(host) or '<name>'} to allow it",
-                status_code=400,
-            )
-        if request.url.path.startswith("/viewers/") and request.method in ("GET", "HEAD"):
-            # A viewer page runs in a sandboxed iframe: opaque origin (it sends
-            # `Origin: null`) and no Studio cookie. The dispatcher authorizes it
-            # by its capability path, minted by the token-gated start route.
-            return await call_next(request)
-        origin = request.headers.get("origin")
-        if origin and urlsplit(origin).netloc != host:
-            # A browser attaches Origin to cross-origin requests (another site,
-            # or another port on this host); only Studio's own pages may call it.
-            return Response("Cross-origin Studio request rejected", status_code=403)
-        # Cookies are shared across ports, so each Studio names its own.
-        cookie = f"{TOKEN_COOKIE}_{request.url.port or 80}"
-        scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
-        via_query = request.query_params.get("token", "")
-        supplied = (
-            bearer if scheme.lower() == "bearer" else "",
-            request.cookies.get(cookie, ""),
-            via_query,
-        )
-        if not any(_token_matches(value, token) for value in supplied):
-            return Response(
-                "Studio authorization required: open the tokenized URL silisocs-studio "
-                "printed at startup (…/?token=…).",
-                status_code=401,
-            )
-        if _token_matches(via_query, token) and request.method == "GET":
-            # Trade the token for the session cookie, then redirect to the same
-            # URL WITHOUT it so the secret never lands in history or copied links.
-            # One leading slash keeps the target on this origin (`//x` would not).
-            stripped = urlencode(
-                [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
-            )
-            target = "/" + request.url.path.lstrip("/") + (f"?{stripped}" if stripped else "")
-            response: Response = RedirectResponse(target, status_code=303)
-            response.set_cookie(cookie, token, httponly=True, samesite="lax")
-            return response
-        return await call_next(request)
+    _install_warmup_gate(app, warmup, templates)
+    _install_control_plane_guard(app, hosts, token)
 
     # Outermost: compresses pages and the vendored bundles (plotly alone is
     # 1.3 MB); Starlette never buffers a text/event-stream response.
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     # Registration order is the matching order: plugin pages first (a plugin may
-    # own a path Studio also serves), then one router per domain. `runs` is last
-    # because its /api/runs/{run_id:path} catch-all would otherwise shadow the
-    # run-scoped analysis routes.
-    app.include_router(pages.router)
-    app.include_router(scenario_routes.router)
-    app.include_router(repositories.router)
-    app.include_router(forms_api.router)
-    app.include_router(study_routes.router)
-    app.include_router(analysis.router)
-    app.include_router(job_routes.router)
-    app.include_router(viewer_routes.router)
-    app.include_router(runs.router)
+    # own a path Studio also serves), then one router per domain.
+    _include_domain_routers(app)
 
     # Mounted last: a mount matches by prefix, so it must not shadow the routes
     # above. Viewer apps are built on first request, not here — runs are

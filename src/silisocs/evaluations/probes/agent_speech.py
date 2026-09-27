@@ -38,8 +38,8 @@ def _build_questionnaire_prompt(agent, probes):
     return "\n".join(lines)
 
 
-def _parse_questionnaire_answers(raw_response: str, expected_count: int) -> dict[str, str]:
-    """Parse ``Q0: ..., Q1: ...`` formatted answers from model output."""
+def _parse_q_prefixed_answers(raw_response: str, expected_count: int) -> dict[str, str]:
+    """Parse ``Q0: ...`` lines (first occurrence wins); re-index a one-based ``Q1..Qn`` set."""
     parsed: dict[str, str] = {}
     line_pattern = re.compile(r"(?im)(?:^|\s)q(?P<idx>\d+)\s*[:\-]\s*(?P<answer>.+?)\s*$")
     for match in line_pattern.finditer(raw_response):
@@ -52,24 +52,44 @@ def _parse_questionnaire_answers(raw_response: str, expected_count: int) -> dict
         one_based_keys = [f"q{i}" for i in range(1, expected_count + 1)]
         if all(k in parsed for k in one_based_keys):
             parsed = {f"q{i - 1}": parsed[f"q{i}"] for i in range(1, expected_count + 1)}
+    return parsed
 
-    if parsed:
-        return parsed
 
+def _parse_numbered_answers(raw_response: str, expected_count: int) -> dict[str, str]:
+    """Parse ``1. ...`` / ``1) ...`` numbered lines as one-based answers."""
+    del expected_count
+    parsed: dict[str, str] = {}
     numbered_pattern = re.compile(r"(?im)^\s*(?P<num>\d+)[\)\.\:\-]\s*(?P<answer>.+?)\s*$")
     for match in numbered_pattern.finditer(raw_response):
         idx = int(match.group("num")) - 1
         if idx >= 0:
             parsed[f"q{idx}"] = match.group("answer").strip()
-    if parsed:
-        return parsed
+    return parsed
 
+
+def _parse_line_answers(raw_response: str, expected_count: int) -> dict[str, str]:
+    """Fall back to taking the first ``expected_count`` non-empty lines in order."""
     fallback_lines = [line.strip() for line in raw_response.splitlines() if line.strip()]
-    for idx, line in enumerate(fallback_lines[:expected_count]):
-        parsed[f"q{idx}"] = line
-    if parsed:
-        return parsed
+    return {f"q{idx}": line for idx, line in enumerate(fallback_lines[:expected_count])}
 
+
+# Tried in order; the first parser that yields any answers wins.
+_QUESTIONNAIRE_PARSERS = (
+    _parse_q_prefixed_answers,
+    _parse_numbered_answers,
+    _parse_line_answers,
+)
+
+
+def _parse_questionnaire_answers(raw_response: str, expected_count: int) -> dict[str, str]:
+    """Parse ``Q0: ..., Q1: ...`` formatted answers from model output.
+
+    Falls back to numbered lines, then to plain lines, when the model ignores the format.
+    """
+    for parse in _QUESTIONNAIRE_PARSERS:
+        parsed = parse(raw_response, expected_count)
+        if parsed:
+            return parsed
     raise ValueError("Could not parse questionnaire answers from response.")
 
 

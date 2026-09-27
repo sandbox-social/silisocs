@@ -66,20 +66,14 @@ def _render_default(value: Any) -> str:
     return f"`{rendered}`"
 
 
+# Checked in order: ``bool`` before ``int``, because ``bool`` subclasses ``int``.
+_TYPE_NAMES = ((bool, "bool"), (int, "int"), (float, "float"), (str, "str"), (list, "list"))
+
+
 def _type_name(value: Any) -> str:
     if value is None:
         return "null"
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, int):
-        return "int"
-    if isinstance(value, float):
-        return "float"
-    if isinstance(value, str):
-        return "str"
-    if isinstance(value, list):
-        return "list"
-    return "dict"
+    return next((name for kind, name in _TYPE_NAMES if isinstance(value, kind)), "dict")
 
 
 def generate_config_reference() -> str:

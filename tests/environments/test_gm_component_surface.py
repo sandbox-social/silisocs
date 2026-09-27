@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
+from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
-from silisocs.environments.gm import game_master as gm_module
 from silisocs.environments.gm.components.base import (
     BaseComponent,
     NextActingComponent,
@@ -71,7 +71,7 @@ class _Ent:
 
 
 def _make_gm(tmp_path: Any, monkeypatch: Any, **component_overrides: Any) -> ComponentGameMaster:
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _App())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _App())
     components: dict[str, Any] = {
         "initialize": {"built_in": "app_initialize"},
         "next_acting": {"built_in": "all_agents"},
@@ -203,7 +203,7 @@ def test_rebuild_component_targets_default_flow_key_on_multiflow(tmp_path, monke
     # A MultiFlowGameMaster whose default flow is remapped to a flow-specialized
     # observe instance: the swap must re-point the key the default flow ACTUALLY
     # routes through, not the bare 'observe' key (which no agent reads).
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _App())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _App())
     gm = MultiFlowGameMaster(
         model=object(),
         agents=[_Ent("Alice"), _Ent("Bob")],

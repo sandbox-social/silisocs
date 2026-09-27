@@ -372,6 +372,50 @@ def _build_per_label_probe_output(
     return per_label_out
 
 
+def _response_count_metrics(acc: ProbeAccumulation) -> dict[str, float]:
+    """Observed / imputed / missing response totals and the observed response rate."""
+
+    def total(outcome: str) -> int:
+        return sum(int(counts.get(outcome, 0)) for counts in acc.per_label_counts.values())
+
+    present, imputed, missing = (
+        total("responses_present"),
+        total("responses_imputed"),
+        total("responses_missing"),
+    )
+    metrics: dict[str, float] = {
+        "total_probe_events": float(acc.kept_rows),
+        "probe_responses_present": float(present),
+        "probe_responses_imputed": float(imputed),
+        "probe_responses_missing": float(missing),
+    }
+    # A run with no observed probe rows has no response rate: missing, not 0.
+    if present + missing:
+        metrics["probe_response_rate"] = present / (present + missing)
+    return metrics
+
+
+def _answer_share_metrics(
+    acc: ProbeAccumulation, slug: dict[str, str], choices: dict[str, list[str]]
+) -> dict[str, float]:
+    """Binary/choice answer shares over the full answer vocabulary (unseen answers read 0)."""
+    metrics: dict[str, float] = {}
+    binary_vocabulary = {label: ["Yes", "No"] for label in acc.binary_values}
+    for source, vocabulary in (
+        (acc.binary_values, binary_vocabulary),
+        (acc.choice_values, choices),
+    ):
+        for label, counter in source.items():
+            answered = sum(counter.values())
+            if not answered:
+                continue
+            answers = metric_slugs([*vocabulary.get(label, []), *counter])
+            for value, answer_slug in answers.items():
+                share = counter.get(value, 0) / answered
+                metrics[f"probe_{slug[label]}_share_{answer_slug}"] = share
+    return metrics
+
+
 def aggregated_probe_metrics(
     acc: ProbeAccumulation, choices: dict[str, list[str]] | None = None
 ) -> dict[str, float]:
@@ -384,24 +428,7 @@ def aggregated_probe_metrics(
     Observed and carry-forward-imputed responses are counted separately; the
     response rate covers observed rows only.
     """
-
-    def total(outcome: str) -> int:
-        return sum(int(counts.get(outcome, 0)) for counts in acc.per_label_counts.values())
-
-    present, imputed, missing = (
-        total("responses_present"),
-        total("responses_imputed"),
-        total("responses_missing"),
-    )
-    aggregated: dict[str, float] = {
-        "total_probe_events": float(acc.kept_rows),
-        "probe_responses_present": float(present),
-        "probe_responses_imputed": float(imputed),
-        "probe_responses_missing": float(missing),
-    }
-    # A run with no observed probe rows has no response rate: missing, not 0.
-    if present + missing:
-        aggregated["probe_response_rate"] = present / (present + missing)
+    aggregated = _response_count_metrics(acc)
 
     slug = metric_slugs(acc.per_label_counts)
     for label, values in acc.numeric_values.items():
@@ -409,19 +436,7 @@ def aggregated_probe_metrics(
             aggregated[f"probe_{slug[label]}_mean"] = statistics.fmean(values)
             aggregated[f"probe_{slug[label]}_n"] = float(len(values))
 
-    binary_vocabulary = {label: ["Yes", "No"] for label in acc.binary_values}
-    for source, vocabulary in (
-        (acc.binary_values, binary_vocabulary),
-        (acc.choice_values, choices or {}),
-    ):
-        for label, counter in source.items():
-            answered = sum(counter.values())
-            if not answered:
-                continue
-            answers = metric_slugs([*vocabulary.get(label, []), *counter])
-            for value, answer_slug in answers.items():
-                share = counter.get(value, 0) / answered
-                aggregated[f"probe_{slug[label]}_share_{answer_slug}"] = share
+    aggregated.update(_answer_share_metrics(acc, slug, choices or {}))
 
     for label, counts in acc.free_text_word_counts.items():
         if counts:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.environments.backends.base import (
@@ -265,19 +265,28 @@ class TwitterLikeApp(PlatformBackedSocialApp):
         post_id = _coerce_post_id(target_id)
         if action_type in _TARGET_REQUIRED_ACTIONS and post_id is None:
             return record_invalid_action_target(action_type, target_id)
+        tweet_id = int(post_id or 0)
+
+        # Verb -> the call it performs (synonyms share one entry).
+        handlers: dict[str, Callable[[], str | ActionResult]] = {
+            **dict.fromkeys(
+                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
+            ),
+            **dict.fromkeys(
+                ("post", "create_tweet"), lambda: self.create_tweet(user_name, content)
+            ),
+            "reply": lambda: self.reply_to_tweet(user_name, content, tweet_id),
+            "like": lambda: self.like_tweet(user_name, tweet_id),
+            **dict.fromkeys(
+                ("repost", "retweet", "boost"), lambda: self.repost_tweet(user_name, tweet_id)
+            ),
+        }
+        handler = handlers.get(action_type)
+        if handler is None:
+            return f"Unknown action type: {action_type}"
 
         try:
-            if action_type in {"finished", "finish", "finish_action_episode"}:
-                return self.finish_action_episode()
-            if action_type in {"post", "create_tweet"}:
-                return self.create_tweet(user_name, content)
-            if action_type == "reply":
-                return self.reply_to_tweet(user_name, content, int(post_id or 0))
-            if action_type == "like":
-                return self.like_tweet(user_name, int(post_id or 0))
-            if action_type in ("repost", "retweet", "boost"):
-                return self.repost_tweet(user_name, int(post_id or 0))
-            return f"Unknown action type: {action_type}"
+            return handler()
         except Exception as e:
             if is_action_rejection(e):
                 # A legitimate rejection (unknown user, missing post): the agent

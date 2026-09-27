@@ -113,6 +113,27 @@ def _empty_payload(run_dir: Path) -> dict[str, Any]:
     }
 
 
+def _payoff_totals(
+    round_pool: dict[int, float],
+    *,
+    n_rounds: int,
+    endowment: float,
+    multiplier: float,
+    roster: int,
+) -> tuple[float, float, float]:
+    """Sum ``(collective, floor, optimal)`` payoffs over every round, missing rounds = pool 0."""
+    total_collective = 0.0
+    total_floor = 0.0
+    total_optimal = 0.0
+    for rnd in range(n_rounds):
+        pool = round_pool.get(rnd, 0.0)
+        floor = endowment * roster
+        total_floor += floor
+        total_optimal += multiplier * endowment * roster
+        total_collective += floor + (multiplier - 1.0) * pool
+    return total_collective, total_floor, total_optimal
+
+
 def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
     """Compute cooperation/payoff scalars from a run's committed contribution events.
 
@@ -182,15 +203,9 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
 
     # Collective payoff over the full round set (missing rounds resolve to pool 0):
     #   collective_r = N*E + (multiplier-1)*pool_r ;  floor_r = N*E ;  optimal_r = multiplier*N*E
-    total_collective = 0.0
-    total_floor = 0.0
-    total_optimal = 0.0
-    for rnd in range(n_rounds):
-        pool = round_pool.get(rnd, 0.0)
-        floor = endowment * roster
-        total_floor += floor
-        total_optimal += multiplier * endowment * roster
-        total_collective += floor + (multiplier - 1.0) * pool
+    total_collective, total_floor, total_optimal = _payoff_totals(
+        round_pool, n_rounds=n_rounds, endowment=endowment, multiplier=multiplier, roster=roster
+    )
     span = total_optimal - total_floor
     efficiency = ((total_collective - total_floor) / span) if span > 0 else None
     pct_of_optimal = (total_collective / total_optimal) if total_optimal > 0 else None

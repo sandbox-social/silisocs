@@ -309,7 +309,64 @@ def _run_one_original(
     print(f"[done] original graph={graph_type} rep={rep}", flush=True)
 
 
-def main() -> None:
+def _reexec_in_original_venv(original_root: Path) -> None:
+    """Re-exec this script through ``<original-root>/.venv/bin/python`` once, if it exists."""
+    original_python = original_root / ".venv" / "bin" / "python"
+    if (
+        original_python.exists()
+        and Path(sys.executable).resolve() != original_python.resolve()
+        and os.environ.get("ECHO_CHAMBER_ORIGINAL_VENV") != "1"
+    ):
+        env = dict(os.environ)
+        env["ECHO_CHAMBER_ORIGINAL_VENV"] = "1"
+        _set_thread_env(env)
+        os.execve(
+            str(original_python),
+            [str(original_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+            env,
+        )
+
+
+def _single_run_command(
+    args: argparse.Namespace, original_root: Path, output_root: Path, graph_type: str, rep: int
+) -> list[str]:
+    """Command line that runs one ``(graph_type, rep)`` job as a ``--single-run`` child."""
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--single-run",
+        "--no-original-venv",
+        "--original-root",
+        str(original_root),
+        "--output-root",
+        str(output_root),
+        "--single-graph-type",
+        graph_type,
+        "--single-rep",
+        str(rep),
+        "--network-seed",
+        str(args.network_seed),
+        "--replicate-seed-base",
+        str(args.replicate_seed_base),
+        "--step-count",
+        str(args.step_count),
+        "--num-agents",
+        str(args.num_agents),
+        "--recommendation",
+        args.recommendation,
+        "--max-interactions",
+        str(args.max_interactions),
+        "--temperature",
+        str(args.temperature),
+        "--topic",
+        args.topic,
+        "--model",
+        args.model,
+        *(["--skip-existing"] if args.skip_existing else []),
+    ]
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--original-root", default="/home/sneheel/EchoChamberSim")
     parser.add_argument(
@@ -338,24 +395,15 @@ def main() -> None:
     parser.add_argument("--single-rep", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
 
     original_root = Path(args.original_root).resolve()
-    original_python = original_root / ".venv" / "bin" / "python"
-    if (
-        not args.no_original_venv
-        and original_python.exists()
-        and Path(sys.executable).resolve() != original_python.resolve()
-        and os.environ.get("ECHO_CHAMBER_ORIGINAL_VENV") != "1"
-    ):
-        env = dict(os.environ)
-        env["ECHO_CHAMBER_ORIGINAL_VENV"] = "1"
-        _set_thread_env(env)
-        os.execve(
-            str(original_python),
-            [str(original_python), str(Path(__file__).resolve()), *sys.argv[1:]],
-            env,
-        )
+    if not args.no_original_venv:
+        _reexec_in_original_venv(original_root)
 
     repo_root = Path("/home/sneheel/mastodon-sim")
     load_dotenv(repo_root / ".env")
@@ -402,48 +450,13 @@ def main() -> None:
     max_workers = max(1, min(args.parallel, len(jobs)))
     print(f"Running {len(jobs)} original-code jobs with parallel={max_workers}", flush=True)
 
-    def _command(graph_type: str, rep: int) -> list[str]:
-        return [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--single-run",
-            "--no-original-venv",
-            "--original-root",
-            str(original_root),
-            "--output-root",
-            str(output_root),
-            "--single-graph-type",
-            graph_type,
-            "--single-rep",
-            str(rep),
-            "--network-seed",
-            str(args.network_seed),
-            "--replicate-seed-base",
-            str(args.replicate_seed_base),
-            "--step-count",
-            str(args.step_count),
-            "--num-agents",
-            str(args.num_agents),
-            "--recommendation",
-            args.recommendation,
-            "--max-interactions",
-            str(args.max_interactions),
-            "--temperature",
-            str(args.temperature),
-            "--topic",
-            args.topic,
-            "--model",
-            args.model,
-            *(["--skip-existing"] if args.skip_existing else []),
-        ]
-
     child_env = dict(os.environ)
     _set_thread_env(child_env)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(
                 subprocess.run,
-                _command(graph_type, rep),
+                _single_run_command(args, original_root, output_root, graph_type, rep),
                 cwd=original_root,
                 check=True,
                 env=child_env,

@@ -14,8 +14,8 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
+from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
-from silisocs.environments.gm import game_master as gm_module
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.checkpointing import CheckpointRestoreStrategy, run_checkpoint_restores
 from silisocs.runtime.construction.engines import _build_step_strategy, build_engine
@@ -177,7 +177,7 @@ class _Entity:
 
 
 def _build_gm(tmp_path: Any, monkeypatch: Any, *, flow_tags: dict[str, str]) -> ComponentGameMaster:
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _GenericApp())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
     return ComponentGameMaster(
         model=object(),
         agents=[_Entity("Alice"), _Entity("Bob")],

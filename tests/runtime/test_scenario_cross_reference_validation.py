@@ -16,10 +16,10 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.runtime.configuration.validation import (
-    _UNIVERSAL_WORLD_PARAMS,
     validate_cross_references,
     validate_data_files,
 )
+from silisocs.runtime.configuration.validation.run_dir import _UNIVERSAL_WORLD_PARAMS
 
 
 def _cfg(**overrides: object) -> DictConfig:

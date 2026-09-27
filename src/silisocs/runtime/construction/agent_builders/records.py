@@ -41,24 +41,24 @@ class RecordLoader:
         *,
         max_records: int | None = None,
     ) -> list[dict[str, Any]]:
+        records = to_plain(self._load_source_records(data_cfg, max_records=max_records))
+        if isinstance(records, dict):
+            records = list(records.values()) if data_cfg.get("expand_values") else [records]
+        if not isinstance(records, list):
+            raise ValueError(f"Expected list of records, got {type(records).__name__}")
+        return [record if isinstance(record, dict) else {"value": record} for record in records]
+
+    def _load_source_records(self, data_cfg: dict[str, Any], *, max_records: int | None) -> Any:
+        """Load the raw records ``data_cfg.source`` names, before list normalization."""
         source = data_cfg.get("source", "local_json")
         if source == "inline":
             records = data_cfg.get("records", [])
         elif source == "config_path":
-            path = data_cfg.get("path")
-            if not path:
-                raise ValueError("config_path source requires a `path` field")
-            records = extract_path(to_plain(self.config), path)
+            records = extract_path(to_plain(self.config), _required_path(data_cfg, source))
         elif source == "csv":
-            path = data_cfg.get("path")
-            if not path:
-                raise ValueError("csv source requires a `path` field")
-            records = self.load_csv(path, max_records=max_records)
+            records = self.load_csv(_required_path(data_cfg, source), max_records=max_records)
         elif source == "jsonl":
-            path = data_cfg.get("path")
-            if not path:
-                raise ValueError("jsonl source requires a `path` field")
-            records = self.load_jsonl(path, max_records=max_records)
+            records = self.load_jsonl(_required_path(data_cfg, source), max_records=max_records)
         elif source == "hf_dataset":
             records = self.load_hf_dataset(data_cfg, max_records=max_records)
         elif source == "local_json":
@@ -68,33 +68,14 @@ class RecordLoader:
             with open(self.resolve_file_path(str(path))) as f:
                 records = json.load(f)
         elif "." in str(source):
-            # Custom source: a dotted path to a callable
-            # ``(data_cfg, max_records=None) -> records`` — the same plain-
-            # callable seam as branch routers, no base class to subclass.
-            from silisocs.runtime.class_loading import load_attr
-
-            try:
-                loader = load_attr(str(source))
-            except (ImportError, AttributeError) as exc:
-                raise ValueError(
-                    f"Persona data source {source!r} was interpreted as a dotted "
-                    f"import path but did not resolve ({exc}). For a data FILE, "
-                    "use source: local_json/csv/jsonl with a `path` field."
-                ) from exc
-            records = loader(data_cfg, max_records=max_records)
+            records = _load_custom_source(source, data_cfg, max_records=max_records)
         else:
             raise ValueError(
                 f"Unknown persona data source {source!r}. Built-ins: inline, "
                 "config_path, csv, jsonl, hf_dataset, local_json; or a dotted "
                 "path to a callable (data_cfg, max_records=None) -> records."
             )
-
-        records = to_plain(records)
-        if isinstance(records, dict):
-            records = list(records.values()) if data_cfg.get("expand_values") else [records]
-        if not isinstance(records, list):
-            raise ValueError(f"Expected list of records, got {type(records).__name__}")
-        return [record if isinstance(record, dict) else {"value": record} for record in records]
+        return records
 
     def load_hf_dataset(
         self,
@@ -202,14 +183,13 @@ class RecordLoader:
             return normalize_memories(value.get("text"))
         if not isinstance(value, str):
             return normalize_memories(value)
+        return self._load_memory_string(value)
 
+    def _load_memory_string(self, value: str) -> list[str]:
+        """Memories from a string: a resolvable file's contents, else the text itself."""
         for candidate in self.scenario_paths(value):
             if safe_path_exists(candidate):
-                if str(candidate).endswith(".json"):
-                    with open(candidate) as f:
-                        return normalize_memories(json.load(f))
-                with open(candidate) as f:
-                    return [line.strip() for line in f if line.strip()]
+                return _read_memory_file(candidate)
         text = value.strip()
         if not any(ch.isspace() for ch in text) and Path(text).suffix.lower() in (
             _MEMORY_FILE_SUFFIXES
@@ -218,3 +198,38 @@ class RecordLoader:
             # misspelled path must not silently become the literal memory "memorys.txt".
             raise FileNotFoundError(f"Unable to resolve memory file: {value}")
         return normalize_memories(value)
+
+
+def _required_path(data_cfg: dict[str, Any], source: str) -> Any:
+    """Return the ``path`` a file-backed persona data ``source`` requires."""
+    path = data_cfg.get("path")
+    if not path:
+        raise ValueError(f"{source} source requires a `path` field")
+    return path
+
+
+def _load_custom_source(source: Any, data_cfg: dict[str, Any], *, max_records: int | None) -> Any:
+    """Call a custom source: a dotted path to ``(data_cfg, max_records=None) -> records``.
+
+    The same plain-callable seam as branch routers, no base class to subclass.
+    """
+    from silisocs.runtime.class_loading import load_attr
+
+    try:
+        loader = load_attr(str(source))
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(
+            f"Persona data source {source!r} was interpreted as a dotted "
+            f"import path but did not resolve ({exc}). For a data FILE, "
+            "use source: local_json/csv/jsonl with a `path` field."
+        ) from exc
+    return loader(data_cfg, max_records=max_records)
+
+
+def _read_memory_file(path: Path) -> list[str]:
+    """Memories from a file: a JSON document, or one memory per non-blank line."""
+    if str(path).endswith(".json"):
+        with open(path) as f:
+            return normalize_memories(json.load(f))
+    with open(path) as f:
+        return [line.strip() for line in f if line.strip()]

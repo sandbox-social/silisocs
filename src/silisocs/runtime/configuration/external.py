@@ -28,6 +28,15 @@ def _hydra_task_overrides() -> list[str]:
     return [str(item) for item in hydra_cfg.overrides.task]
 
 
+# Scenario flat group files (``<conf>/<group>.yaml``), merged under their group key.
+_FLAT_GROUP_FILES: tuple[str, ...] = ("agents", "env", "eval", "sim")
+# Groups whose ``<conf>/<group>/<world variant>.yaml`` follows a ``world=`` selection.
+_WORLD_VARIANT_GROUPS: tuple[str, ...] = ("env", "sim", "eval")
+# Group-selection overrides (``env=messaging``): Hydra already applied them at compose
+# time, and they are not ``key=value`` assignments, so they are never re-applied.
+_GROUP_SELECTION_KEYS: frozenset[str] = frozenset({"world", "agents", "env", "eval", "sim"})
+
+
 def merge_external_group_overrides(
     cfg: DictConfig, *, value_overrides: Sequence[str] | None = None
 ) -> DictConfig:
@@ -46,50 +55,62 @@ def merge_external_group_overrides(
     task_overrides = (
         list(value_overrides) if value_overrides is not None else _hydra_task_overrides()
     )
-    world_variant = ""
-    for item in task_overrides:
-        if item.startswith("world="):
-            world_variant = item.split("=", 1)[1].strip()
-            break
+    world_variant = _world_variant(task_overrides)
 
     OmegaConf.set_struct(cfg, False)
     merged_cfg: DictConfig = cfg
     for raw_dir in [p for p in paths_csv.split(os.pathsep) if p]:
-        conf_dir = Path(raw_dir)
-
-        for group in ("agents", "env", "eval", "sim"):
-            file_path = conf_dir / f"{group}.yaml"
-            if not file_path.is_file():
-                continue
-            loaded = yaml.safe_load(file_path.read_text(encoding="utf-8")) or {}
-            if not isinstance(loaded, dict):
-                raise ValueError(f"Expected mapping in {file_path}, got {type(loaded).__name__}")
-            merged_cfg = cast(
-                DictConfig,
-                OmegaConf.merge(merged_cfg, OmegaConf.create({group: loaded})),
-            )
-
-        if world_variant:
-            for group in ("env", "sim", "eval"):
-                variant_path = conf_dir / group / f"{world_variant}.yaml"
-                if not variant_path.is_file():
-                    continue
-                loaded = yaml.safe_load(variant_path.read_text(encoding="utf-8")) or {}
-                if not isinstance(loaded, dict):
-                    raise ValueError(
-                        f"Expected mapping in {variant_path}, got {type(loaded).__name__}"
-                    )
-                merged_cfg = cast(
-                    DictConfig,
-                    OmegaConf.merge(merged_cfg, OmegaConf.create({group: loaded})),
-                )
+        merged_cfg = _merge_conf_dir(merged_cfg, Path(raw_dir), world_variant)
 
     # Re-apply the user's CLI value overrides on top of the external merges so
     # `--config-path ... sim.llm.temperature=0.9` keeps winning. A malformed
     # override must fail the run here, not be silently dropped.
-    external_group_overrides = {"world", "agents", "env", "eval", "sim"}
-    value_overrides = []
-    deletions = []
+    assignments, deletions = _split_task_overrides(task_overrides)
+    if assignments:
+        override_cfg = OmegaConf.from_dotlist(assignments)
+        merged_cfg = cast(DictConfig, OmegaConf.merge(merged_cfg, override_cfg))
+    _apply_deletions(merged_cfg, deletions)
+    return merged_cfg
+
+
+def _world_variant(task_overrides: Sequence[str]) -> str:
+    """Return the first ``world=<variant>`` selection in ``task_overrides``, or ``""``."""
+    for item in task_overrides:
+        if item.startswith("world="):
+            return item.split("=", 1)[1].strip()
+    return ""
+
+
+def _merge_conf_dir(cfg: DictConfig, conf_dir: Path, world_variant: str) -> DictConfig:
+    """Merge one config dir's flat group files, then its world-variant group files."""
+    group_files = [(group, conf_dir / f"{group}.yaml") for group in _FLAT_GROUP_FILES]
+    if world_variant:
+        group_files += [
+            (group, conf_dir / group / f"{world_variant}.yaml") for group in _WORLD_VARIANT_GROUPS
+        ]
+    for group, file_path in group_files:
+        if not file_path.is_file():
+            continue
+        loaded = _load_group_mapping(file_path)
+        cfg = cast(DictConfig, OmegaConf.merge(cfg, OmegaConf.create({group: loaded})))
+    return cfg
+
+
+def _load_group_mapping(file_path: Path) -> dict[str, Any]:
+    """Load one group YAML file, which must hold a mapping (an empty file is ``{}``)."""
+    loaded = yaml.safe_load(file_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected mapping in {file_path}, got {type(loaded).__name__}")
+    return loaded
+
+
+def _split_task_overrides(task_overrides: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split CLI overrides into ``(key=value assignments, deleted keys)`` to re-apply.
+
+    Group selections are skipped; a non-deletion without ``=`` raises.
+    """
+    assignments: list[str] = []
+    deletions: list[str] = []
     for text in task_overrides:
         if text.startswith("~"):
             # A Hydra deletion (applied at compose time) must survive a flat group
@@ -105,19 +126,19 @@ def merge_external_group_overrides(
                 "files, so dropping it would silently run with the scenario's value."
             )
         key = assignment.split("=", 1)[0].strip()
-        if key in external_group_overrides:
+        if key in _GROUP_SELECTION_KEYS:
             continue
-        value_overrides.append(assignment)
-    if value_overrides:
-        override_cfg = OmegaConf.from_dotlist(value_overrides)
-        merged_cfg = cast(DictConfig, OmegaConf.merge(merged_cfg, override_cfg))
+        assignments.append(assignment)
+    return assignments, deletions
+
+
+def _apply_deletions(cfg: DictConfig, deletions: Sequence[str]) -> None:
+    """Delete each dotted key from ``cfg`` in place; an absent key is a no-op."""
     for key in deletions:
         parent_key, _, leaf = key.rpartition(".")
-        parent = OmegaConf.select(merged_cfg, parent_key) if parent_key else merged_cfg
+        parent = OmegaConf.select(cfg, parent_key) if parent_key else cfg
         if isinstance(parent, DictConfig) and leaf in parent:
             del parent[leaf]
-
-    return merged_cfg
 
 
 def _resolve_config_dir_argument(raw: str) -> Path | None:
@@ -161,6 +182,29 @@ def set_external_config_dirs(dirs: Sequence[str | Path]) -> None:
     os.environ["SILISOCS_EXTERNAL_CONFIG_DIRS"] = os.pathsep.join(str(path) for path in resolved)
 
 
+def _flag_directory_or_exit(flag: str, value: str | None) -> Path:
+    """Resolve the directory argument ``value`` of a ``--config-path``-style CLI ``flag``.
+
+    A missing (``None``) or unresolvable argument prints a CLI error and exits
+    with status 1.
+    """
+    if value is None:
+        print(f"ERROR: {flag} requires a directory argument.")
+        sys.exit(1)
+    directory = _resolve_config_dir_argument(value)
+    if directory is None:
+        from silisocs.scenario_library import list_scenarios
+
+        available = ", ".join(list_scenarios()) or "<none>"
+        print(
+            f"ERROR: {flag} '{value}' is neither an existing "
+            f"directory nor a known repository scenario. "
+            f"Available scenarios: {available}"
+        )
+        sys.exit(1)
+    return directory
+
+
 def inject_external_config_path() -> None:
     primary_flag = "--config-path"
     overlay_flag = "--overlay-config-path"
@@ -174,20 +218,8 @@ def inject_external_config_path() -> None:
     while i < len(sys.argv):
         token = sys.argv[i]
         if token in {primary_flag, overlay_flag}:
-            if i + 1 >= len(sys.argv):
-                print(f"ERROR: {token} requires a directory argument.")
-                sys.exit(1)
-            directory = _resolve_config_dir_argument(sys.argv[i + 1])
-            if directory is None:
-                from silisocs.scenario_library import list_scenarios
-
-                available = ", ".join(list_scenarios()) or "<none>"
-                print(
-                    f"ERROR: {token} '{sys.argv[i + 1]}' is neither an existing "
-                    f"directory nor a known repository scenario. "
-                    f"Available scenarios: {available}"
-                )
-                sys.exit(1)
+            value = sys.argv[i + 1] if i + 1 < len(sys.argv) else None
+            directory = _flag_directory_or_exit(token, value)
             if token == primary_flag:
                 external_dir = directory
             else:

@@ -46,6 +46,44 @@ def _json_prompt(task: str, system_prompt: str, user_prompt: str, schema_hint: s
     )
 
 
+def _complete_json(
+    client: Any,
+    *,
+    model_name: str,
+    messages: list[dict[str, str]],
+    temperature: Any,
+    response_type: type[BaseModel] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """One OpenAI-client call: structured parse when ``response_type`` is set, else JSON mode."""
+    if response_type is not None:
+        response = client.beta.chat.completions.parse(
+            model=model_name,
+            messages=messages,
+            temperature=temperature,
+            response_format=response_type,
+            timeout=120,
+        )
+        parsed_object = response.choices[0].message.parsed
+        parsed = parsed_object.model_dump() if parsed_object else None
+        return parsed, json.dumps(parsed, ensure_ascii=True) if parsed else ""
+    response = client.chat.completions.create(
+        model=model_name,
+        messages=messages,
+        temperature=temperature,
+        max_tokens=900,
+        timeout=120,
+        response_format={"type": "json_object"},
+    )
+    raw = response.choices[0].message.content or ""
+    return _extract_json_object(raw), raw
+
+
+def _record_retry_outcome(model: Any, attempt: int, ok: bool) -> None:
+    recorder = getattr(model, "_record_retry_outcome", None)
+    if callable(recorder):
+        recorder(attempt, ok)
+
+
 class UpdateOpinionResponse(BaseModel):
     opinion: str
     belief: int
@@ -129,31 +167,14 @@ class EchoChamberAgentRuntime(Agent):
                         if self._temperature is not None
                         else getattr(self._model, "_temperature", 1.0)
                     )
-                    if use_structured_parse:
-                        response = client.beta.chat.completions.parse(
-                            model=model_name,
-                            messages=messages,
-                            temperature=temperature,
-                            response_format=response_type,
-                            timeout=120,
-                        )
-                        parsed_object = response.choices[0].message.parsed
-                        parsed = parsed_object.model_dump() if parsed_object else None
-                        raw = json.dumps(parsed, ensure_ascii=True) if parsed else ""
-                    else:
-                        response = client.chat.completions.create(
-                            model=model_name,
-                            messages=messages,
-                            temperature=temperature,
-                            max_tokens=900,
-                            timeout=120,
-                            response_format={"type": "json_object"},
-                        )
-                        raw = response.choices[0].message.content or ""
-                        parsed = _extract_json_object(raw)
-                    recorder = getattr(self._model, "_record_retry_outcome", None)
-                    if callable(recorder):
-                        recorder(attempt, True)
+                    parsed, raw = _complete_json(
+                        client,
+                        model_name=model_name,
+                        messages=messages,
+                        temperature=temperature,
+                        response_type=response_type if use_structured_parse else None,
+                    )
+                    _record_retry_outcome(self._model, attempt, True)
                     logger = getattr(self._model, "_log", None)
                     if callable(logger):
                         logger(
@@ -163,9 +184,7 @@ class EchoChamberAgentRuntime(Agent):
                     return parsed if parsed is not None else dict(fallback)
                 except Exception:
                     if attempt >= max_retries:
-                        recorder = getattr(self._model, "_record_retry_outcome", None)
-                        if callable(recorder):
-                            recorder(attempt, False)
+                        _record_retry_outcome(self._model, attempt, False)
                         return dict(fallback)
                     time.sleep(min(4.0, 1.0 + attempt))
 

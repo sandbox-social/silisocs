@@ -9,7 +9,7 @@ exposes ``@app_action`` methods to the game master.
 import dataclasses
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -476,18 +476,30 @@ class SocialNetworkApp(SocialBackendApp):
         content = action_data.get("content", "")
         if action_type in _TARGET_REQUIRED_ACTIONS and not target_id.isdigit():
             return record_invalid_action_target(action_type, target_id)
-        try:
-            if action_type in {"finished", "finish", "finish_action_episode"}:
-                return self.finish_action_episode()
-            if action_type in {"post", "post_toot"}:
-                return self.post_toot(user_name, content)
-            if action_type in {"reply", "reply_to_toot"}:
-                return self.reply_to_toot(user_name, status=content, in_reply_to_id=int(target_id))
-            if action_type in {"like", "like_toot"}:
-                return self.like_toot(user_name, target_id)
-            if action_type in {"boost", "repost", "boost_toot"}:
-                return self.boost_toot(user_name, target_id)
+
+        # Verb -> the call it performs (synonyms share one entry).
+        handlers: dict[str, Callable[[], str | ActionResult]] = {
+            **dict.fromkeys(
+                ("finished", "finish", "finish_action_episode"), self.finish_action_episode
+            ),
+            **dict.fromkeys(("post", "post_toot"), lambda: self.post_toot(user_name, content)),
+            **dict.fromkeys(
+                ("reply", "reply_to_toot"),
+                lambda: self.reply_to_toot(
+                    user_name, status=content, in_reply_to_id=int(target_id)
+                ),
+            ),
+            **dict.fromkeys(("like", "like_toot"), lambda: self.like_toot(user_name, target_id)),
+            **dict.fromkeys(
+                ("boost", "repost", "boost_toot"), lambda: self.boost_toot(user_name, target_id)
+            ),
+        }
+        handler = handlers.get(action_type)
+        if handler is None:
             return f"Unknown action type: {action_type}"
+
+        try:
+            return handler()
         except Exception as e:
             if is_action_rejection(e):
                 # A legitimate rejection (unknown user, refused request): the agent

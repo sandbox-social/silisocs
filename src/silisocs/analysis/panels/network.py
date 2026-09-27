@@ -139,6 +139,145 @@ def _layout(
         return _circle_layout(nodes)
 
 
+_Edge = tuple[str, str]
+_ColoredEdge = tuple[str, str, str]  # (source, target, color)
+
+
+def _record_owner(owner: _OwnerMap, event: Event, source: str | None) -> None:
+    """Remember who created the root post or reply an event committed."""
+    if source is None:
+        return
+    if "content.root" in event.tags:
+        created = event.field("content.id")
+        if created is not None:
+            owner[(event.backend_type, "root", str(created))] = source
+    elif "content.reply" in event.tags:
+        created = event.field("content.response_id")
+        if created is not None:
+            owner[(event.backend_type, "reply", str(created))] = source
+
+
+def _directed_edge(event: Event, source: str, episode: int | None) -> _ColoredEdge | None:
+    """Edge for a directed interaction, which names its target actor outright.
+
+    It needs no content to resolve through — the seam a non-social backend uses
+    to put its agent-to-agent interactions on this graph.
+    """
+    if episode is not None and event.episode != episode:
+        return None
+    target = _str_or_none(event.field("network.target_actor"))
+    if target is None:
+        return None
+    return (source, target, action_color(event.label))
+
+
+def _content_edge(
+    event: Event, source: str | None, owner: _OwnerMap, episode: int | None
+) -> _ColoredEdge | None:
+    """Edge for a reply or reaction, pointing at the owner of the content it targets."""
+    is_reaction = "interaction.reaction" in event.tags
+    if source is None or not ("content.reply" in event.tags or is_reaction):
+        return None
+    if episode is not None and event.episode != episode:
+        return None
+    target = _interaction_target(event, owner, is_reaction=is_reaction)
+    if target is None:  # unresolved target -> skip (self-loops otherwise allowed)
+        return None
+    return (source, target, action_color(event.label))
+
+
+def _collect_graph(
+    artifact: RunArtifact, wanted_backend: str, episode: int | None
+) -> tuple[set[str], list[_Edge], list[_ColoredEdge]]:
+    """Read the run's events into actor nodes, follow edges, and interaction edges."""
+    nodes: set[str] = set()
+    owner: _OwnerMap = {}
+    follow_edges: list[_Edge] = []
+    interaction_edges: list[_ColoredEdge] = []
+
+    for event in event_frame(artifact):
+        if wanted_backend and event.backend_type != wanted_backend:
+            continue
+        source = _str_or_none(event.actor)
+        if source is not None:
+            nodes.add(source)
+        _record_owner(owner, event, source)
+
+        if "network.follow" in event.tags:
+            target = _str_or_none(event.field("network.target_actor"))
+            if source is not None and target is not None:
+                nodes.add(target)
+                follow_edges.append((source, target))
+            continue
+
+        if "interaction.directed" in event.tags and source is not None:
+            edge = _directed_edge(event, source, episode)
+            if edge is not None:
+                nodes.add(edge[1])
+                interaction_edges.append(edge)
+            continue
+
+        edge = _content_edge(event, source, owner, episode)
+        if edge is not None:
+            interaction_edges.append(edge)
+    return nodes, follow_edges, interaction_edges
+
+
+def _degrees(
+    node_list: list[str], follow_edges: list[_Edge], interaction_edges: list[_ColoredEdge]
+) -> dict[str, int]:
+    degree: dict[str, int] = dict.fromkeys(node_list, 0)
+    for source, target in follow_edges:
+        degree[source] = degree.get(source, 0) + 1
+        degree[target] = degree.get(target, 0) + 1
+    for source, target, _ in interaction_edges:
+        degree[source] = degree.get(source, 0) + 1
+        degree[target] = degree.get(target, 0) + 1
+    return degree
+
+
+def _elements(
+    node_list: list[str],
+    positions: dict[str, tuple[float, float]],
+    highlight: str,
+    follow_edges: list[_Edge],
+    interaction_edges: list[_ColoredEdge],
+) -> list[dict[str, Any]]:
+    """Cytoscape elements: positioned nodes, then follow edges, then interaction edges."""
+    degree = _degrees(node_list, follow_edges, interaction_edges)
+    elements: list[dict[str, Any]] = []
+    for name in node_list:
+        x, y = positions.get(name, (_CANVAS / 2, _CANVAS / 2))
+        size = min(48, 18 + 3 * degree.get(name, 0))  # modest degree scaling
+        elements.append(
+            {
+                "data": {"id": name, "label": name, "size": size},
+                "position": {"x": x, "y": y},
+                "classes": "highlighted" if name == highlight else "",
+            }
+        )
+    for index, (source, target) in enumerate(follow_edges):
+        elements.append(
+            {
+                "data": {"id": f"follow-{index}", "source": source, "target": target},
+                "classes": "follow",
+            }
+        )
+    for index, (source, target, color) in enumerate(interaction_edges):
+        elements.append(
+            {
+                "data": {
+                    "id": f"int-{index}",
+                    "source": source,
+                    "target": target,
+                    "color": color,
+                },
+                "classes": "interaction",
+            }
+        )
+    return elements
+
+
 @register_panel
 class InteractionNetworkPanel(Panel):
     name = "interaction_network"
@@ -164,103 +303,20 @@ class InteractionNetworkPanel(Panel):
         highlight = str(params.get("highlight") or "")
         wanted_backend = str(params.get("backend_type") or "")
 
-        nodes: set[str] = set()
-        owner: _OwnerMap = {}
-        follow_edges: list[tuple[str, str]] = []
-        interaction_edges: list[tuple[str, str, str]] = []  # (source, target, color)
-
-        for event in event_frame(artifact):
-            if wanted_backend and event.backend_type != wanted_backend:
-                continue
-            label = event.label
-            source = _str_or_none(event.actor)
-            if source is not None:
-                nodes.add(source)
-
-            if "content.root" in event.tags and source is not None:
-                created = event.field("content.id")
-                if created is not None:
-                    owner[(event.backend_type, "root", str(created))] = source
-            elif "content.reply" in event.tags and source is not None:
-                created = event.field("content.response_id")
-                if created is not None:
-                    owner[(event.backend_type, "reply", str(created))] = source
-
-            if "network.follow" in event.tags:
-                target = _str_or_none(event.field("network.target_actor"))
-                if source is not None and target is not None:
-                    nodes.add(target)
-                    follow_edges.append((source, target))
-                continue
-
-            # A directed interaction names its target actor outright, so it needs
-            # no content to resolve through — the seam a non-social backend uses
-            # to put its agent-to-agent interactions on this graph.
-            if "interaction.directed" in event.tags and source is not None:
-                if episode is not None and event.episode != episode:
-                    continue
-                target = _str_or_none(event.field("network.target_actor"))
-                if target is not None:
-                    nodes.add(target)
-                    interaction_edges.append((source, target, action_color(label)))
-                continue
-
-            is_reply = "content.reply" in event.tags
-            is_reaction = "interaction.reaction" in event.tags
-            if (is_reply or is_reaction) and source is not None:
-                if episode is not None and event.episode != episode:
-                    continue
-                target = _interaction_target(event, owner, is_reaction=is_reaction)
-                if target is None:  # unresolved target -> skip (self-loops otherwise allowed)
-                    continue
-                color = action_color(label)
-                interaction_edges.append((source, target, color))
-
+        nodes, follow_edges, interaction_edges = _collect_graph(artifact, wanted_backend, episode)
         node_list = sorted(nodes)
-        degree: dict[str, int] = dict.fromkeys(node_list, 0)
-        for source, target in follow_edges:
-            degree[source] = degree.get(source, 0) + 1
-            degree[target] = degree.get(target, 0) + 1
-        for source, target, _ in interaction_edges:
-            degree[source] = degree.get(source, 0) + 1
-            degree[target] = degree.get(target, 0) + 1
-
         positions = _layout(
             node_list,
             [(s, t) for s, t in follow_edges] + [(s, t) for s, t, _ in interaction_edges],
             layout_name,
         )
-
-        elements: list[dict[str, Any]] = []
-        for name in node_list:
-            x, y = positions.get(name, (_CANVAS / 2, _CANVAS / 2))
-            size = min(48, 18 + 3 * degree.get(name, 0))  # modest degree scaling
-            elements.append(
-                {
-                    "data": {"id": name, "label": name, "size": size},
-                    "position": {"x": x, "y": y},
-                    "classes": "highlighted" if name == highlight else "",
-                }
-            )
-        for index, (source, target) in enumerate(follow_edges):
-            elements.append(
-                {
-                    "data": {"id": f"follow-{index}", "source": source, "target": target},
-                    "classes": "follow",
-                }
-            )
-        for index, (source, target, color) in enumerate(interaction_edges):
-            elements.append(
-                {
-                    "data": {
-                        "id": f"int-{index}",
-                        "source": source,
-                        "target": target,
-                        "color": color,
-                    },
-                    "classes": "interaction",
-                }
-            )
+        elements = _elements(
+            node_list,
+            positions,
+            highlight,
+            follow_edges,
+            interaction_edges,
+        )
 
         payload = {"elements": elements, "style": _stylesheet()}
         # html.escape(quote=True) both attribute-escapes the JSON and turns every

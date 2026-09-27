@@ -394,6 +394,84 @@ def _run_payloads(
     return payloads
 
 
+def _organize_run(
+    record: dict[str, Any],
+    *,
+    repo_root: Path,
+    organized_root: Path,
+    study_id: str,
+    study_name: str,
+    hyp_id: str,
+    cond_id: str,
+    dry_run: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Lay out one run's matrix cell; return its ``runs.json`` row and combined evals."""
+    scenario = str(record.get("scenario", "")).strip() or "scenario"
+    seed = record.get("seed")
+    seed_dir = organized_root / matrix_cell(
+        hyp_id, cond_id, scenario, seed if seed is not None else "default"
+    )
+
+    run_dir_raw = record.get("run_dir") or record.get("simulation_output_path")
+    run_dir = (repo_root / str(run_dir_raw)).resolve() if run_dir_raw else None
+
+    if not dry_run:
+        seed_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata: dict[str, Any] = {
+        "run_id": record.get("run_id"),
+        "study_id": study_id,
+        "study": study_name,
+        "hypothesis": hyp_id,
+        "condition": cond_id,
+        "scenario": scenario,
+        "seed": seed,
+        "status": record.get("status"),
+        "execution_mode": record.get("execution_mode"),
+        "started_at": record.get("started_at"),
+        "finished_at": record.get("finished_at"),
+        "run_dir": str(run_dir) if run_dir is not None else None,
+        "evaluations": record.get("evaluations", []),
+        "eval_paths": record.get("eval_paths", {}),
+    }
+    if run_dir is not None:
+        metadata.update(extract_run_metadata(run_dir, record.get("command")))
+    write_yaml(seed_dir / "config.yaml", metadata, dry_run=dry_run)
+
+    if run_dir is not None and run_dir.exists():
+        create_relative_symlink(run_dir, seed_dir / "run", dry_run=dry_run)
+
+    eval_dir = seed_dir / "eval"
+    if not dry_run:
+        eval_dir.mkdir(parents=True, exist_ok=True)
+
+    combined = _combine_eval_payloads(
+        _run_payloads(record, repo_root, eval_dir, seed_dir, dry_run=dry_run)
+    )
+    combined["_meta"] = {
+        "hypothesis": hyp_id,
+        "condition": cond_id,
+        "scenario": scenario,
+        # Without these, replicate entries in summary.json are
+        # byte-identical and cannot be told apart.
+        "seed": seed,
+        "run_id": record.get("run_id"),
+    }
+    row = {
+        "condition": cond_id,
+        "scenario": scenario,
+        "seed": seed,
+        "run_id": record.get("run_id"),
+        "status": record.get("status"),
+        "run_dir": str(run_dir) if run_dir is not None else None,
+        "eval_paths": record.get("eval_paths", {}),
+        "agents": combined["agents"],
+        "aggregated": combined["aggregated"],
+        "summary": combined["summary"],
+    }
+    return row, combined
+
+
 def organize_study_outputs(
     repo_root: Path,
     study_data: dict[str, Any],
@@ -449,71 +527,17 @@ def organize_study_outputs(
         for cond_id in cond_map:
             cond_records = [record for record in hyp_records if record.get("condition") == cond_id]
             for record in cond_records:
-                scenario = str(record.get("scenario", "")).strip() or "scenario"
-                seed = record.get("seed")
-                seed_dir = organized_root / matrix_cell(
-                    hyp_id, cond_id, scenario, seed if seed is not None else "default"
+                row, combined = _organize_run(
+                    record,
+                    repo_root=repo_root,
+                    organized_root=organized_root,
+                    study_id=study_id,
+                    study_name=study_name,
+                    hyp_id=hyp_id,
+                    cond_id=cond_id,
+                    dry_run=dry_run,
                 )
-
-                run_dir_raw = record.get("run_dir") or record.get("simulation_output_path")
-                run_dir = (repo_root / str(run_dir_raw)).resolve() if run_dir_raw else None
-
-                if not dry_run:
-                    seed_dir.mkdir(parents=True, exist_ok=True)
-
-                metadata: dict[str, Any] = {
-                    "run_id": record.get("run_id"),
-                    "study_id": study_id,
-                    "study": study_name,
-                    "hypothesis": hyp_id,
-                    "condition": cond_id,
-                    "scenario": scenario,
-                    "seed": seed,
-                    "status": record.get("status"),
-                    "execution_mode": record.get("execution_mode"),
-                    "started_at": record.get("started_at"),
-                    "finished_at": record.get("finished_at"),
-                    "run_dir": str(run_dir) if run_dir is not None else None,
-                    "evaluations": record.get("evaluations", []),
-                    "eval_paths": record.get("eval_paths", {}),
-                }
-                if run_dir is not None:
-                    metadata.update(extract_run_metadata(run_dir, record.get("command")))
-                write_yaml(seed_dir / "config.yaml", metadata, dry_run=dry_run)
-
-                if run_dir is not None and run_dir.exists():
-                    create_relative_symlink(run_dir, seed_dir / "run", dry_run=dry_run)
-
-                eval_dir = seed_dir / "eval"
-                if not dry_run:
-                    eval_dir.mkdir(parents=True, exist_ok=True)
-
-                combined = _combine_eval_payloads(
-                    _run_payloads(record, repo_root, eval_dir, seed_dir, dry_run=dry_run)
-                )
-                combined["_meta"] = {
-                    "hypothesis": hyp_id,
-                    "condition": cond_id,
-                    "scenario": scenario,
-                    # Without these, replicate entries in summary.json are
-                    # byte-identical and cannot be told apart.
-                    "seed": seed,
-                    "run_id": record.get("run_id"),
-                }
-                hyp_rows.append(
-                    {
-                        "condition": cond_id,
-                        "scenario": scenario,
-                        "seed": seed,
-                        "run_id": record.get("run_id"),
-                        "status": record.get("status"),
-                        "run_dir": str(run_dir) if run_dir is not None else None,
-                        "eval_paths": record.get("eval_paths", {}),
-                        "agents": combined["agents"],
-                        "aggregated": combined["aggregated"],
-                        "summary": combined["summary"],
-                    }
-                )
+                hyp_rows.append(row)
                 if combined["aggregated"] or combined["summary"]:
                     all_eval_payloads.append(combined)
 

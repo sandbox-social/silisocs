@@ -54,12 +54,7 @@ def build_agent_params(
     name_suffix_index: int = 0,
 ) -> dict[str, Any]:
     """Build one runtime agent params dict from one persona record."""
-    mapped: dict[str, Any] = {}
-    for target, source in field_map.items():
-        value = resolve_source(record, source)
-        if target in {"name", "context", "style", "goal", "bio", "seed_post"}:
-            value = coerce_text(value, joiner=" " if target == "name" else "\n")
-        mapped[target] = value
+    mapped = _map_record_fields(record, field_map)
 
     params: dict[str, Any] = {}
     params.update(default_params)
@@ -68,29 +63,20 @@ def build_agent_params(
 
     context = coerce_text(params.get("context"))
     if not context:
-        fields = (
-            ", ".join(sorted(str(k) for k in record))
-            if isinstance(record, Mapping)
-            else type(record).__name__
-        )
         raise ValueError(
             f"Class `{class_name}` record {idx} missing `context` "
-            f"(field_map.context={field_map.get('context')!r}). Fields: {fields}"
+            f"(field_map.context={field_map.get('context')!r}). "
+            f"Fields: {_record_fields(record)}"
         )
 
     name = coerce_text(params.get("name"), joiner=" ")
     if not name and derive_name_from_context:
         name = derive_name(context, words=name_words)
     if not name:
-        fields = (
-            ", ".join(sorted(str(k) for k in record))
-            if isinstance(record, Mapping)
-            else type(record).__name__
-        )
         raise ValueError(
             f"Class `{class_name}` record {idx} missing `name` "
             "(the builder must map or derive a unique Agent Name) "
-            f"(field_map.name={field_map.get('name')!r}). Fields: {fields}"
+            f"(field_map.name={field_map.get('name')!r}). Fields: {_record_fields(record)}"
         )
     if name_suffix_index > 0:
         # Recycled persona pass: disambiguate the repeated name (`Alex` -> `Alex 2`).
@@ -119,17 +105,46 @@ def build_agent_params(
     if shared:
         params["shared_memories"] = shared
 
-    # Per-class `model` may be a scalar name (today) or a full LLM block (dict).
-    # A per-agent field_map name (mapped['model']) wins for the name but keeps the
-    # class block's other override fields when present.
-    mapped_model = mapped.get("model")
-    if mapped_model and isinstance(class_model, dict):
-        params["model"] = {**class_model, "name": str(mapped_model)}
-    elif isinstance(class_model, dict) and not mapped_model:
-        params["model"] = dict(class_model)
-    else:
-        model_name = mapped_model or class_model
-        if model_name:
-            params["model"] = {"name": str(model_name)}
+    model = _agent_model(mapped.get("model"), class_model)
+    if model is not None:
+        params["model"] = model
 
     return params
+
+
+# Mapped fields coerced to text; ``name`` joins list parts with spaces, the rest
+# with newlines.
+_TEXT_FIELDS = frozenset({"name", "context", "style", "goal", "bio", "seed_post"})
+
+
+def _map_record_fields(record: dict, field_map: dict) -> dict[str, Any]:
+    """Resolve each ``field_map`` target from ``record``, coercing text fields."""
+    mapped: dict[str, Any] = {}
+    for target, source in field_map.items():
+        value = resolve_source(record, source)
+        if target in _TEXT_FIELDS:
+            value = coerce_text(value, joiner=" " if target == "name" else "\n")
+        mapped[target] = value
+    return mapped
+
+
+def _record_fields(record: Any) -> str:
+    """Name the record's fields for an error message (its type if not a mapping)."""
+    if isinstance(record, Mapping):
+        return ", ".join(sorted(str(k) for k in record))
+    return type(record).__name__
+
+
+def _agent_model(mapped_model: Any, class_model: Any) -> dict[str, Any] | None:
+    """Return the agent's ``model`` block, or ``None`` to leave an inherited one as is.
+
+    Per-class `model` may be a scalar name (today) or a full LLM block (dict).
+    A per-agent field_map name (``mapped_model``) wins for the name but keeps the
+    class block's other override fields when present.
+    """
+    if isinstance(class_model, dict):
+        if mapped_model:
+            return {**class_model, "name": str(mapped_model)}
+        return dict(class_model)
+    model_name = mapped_model or class_model
+    return {"name": str(model_name)} if model_name else None

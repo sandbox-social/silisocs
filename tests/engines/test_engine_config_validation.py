@@ -14,9 +14,11 @@ from omegaconf import DictConfig, OmegaConf
 
 from silisocs.runtime.configuration.validation import (
     RunDirInterpolationCheck,
+    validate_runtime_structure,
+)
+from silisocs.runtime.configuration.validation.runtime_structure import (
     _validate_control_config,
     _validate_engine_slots,
-    validate_runtime_structure,
 )
 from silisocs.runtime.language_models.catalog import (
     BUILT_IN_PROVIDERS,

@@ -182,7 +182,7 @@ def test_validate_flow_targets_preflight(kind: str) -> None:
 
 
 def test_declared_flow_names_collects_all_config_sources() -> None:
-    from silisocs.runtime.configuration.validation import _declared_flow_names
+    from silisocs.runtime.configuration.validation.runtime_structure import _declared_flow_names
 
     cfg = OmegaConf.create(
         {
@@ -929,7 +929,7 @@ def test_custom_handler_loads_and_fires() -> None:
 
 def test_validate_catches_bad_gm_on_gm_name_orchestration() -> None:
     """Regression: multi-GM validation must resolve names from the 'gm_name' key."""
-    from silisocs.runtime.configuration.validation import _declared_gm_names
+    from silisocs.runtime.configuration.validation.runtime_structure import _declared_gm_names
 
     cfg = OmegaConf.create(
         {"env": {"gm_orchestration": {"gms": [{"gm_name": "world"}, {"gm_name": "social"}]}}}

@@ -299,6 +299,31 @@ def _record_study(
     return records, organized_dir
 
 
+def _gpu_bindings(
+    pending_specs: list[RunSpec], gpu_ids: list[str], max_concurrent: int
+) -> dict[str, str]:
+    """Spread pending runs across GPUs round-robin, in shuffled order (parallel runs only)."""
+    gpu_bindings: dict[str, str] = {}
+    if gpu_ids and max_concurrent > 1:
+        shuffled = list(pending_specs)
+        random.shuffle(shuffled)
+        for idx, spec in enumerate(shuffled):
+            gpu_bindings[spec.run_id] = gpu_ids[idx % len(gpu_ids)]
+    return gpu_bindings
+
+
+def _gpu_distribution_line(gpu_ids: list[str], gpu_bindings: dict[str, str]) -> str:
+    """Describe how this invocation distributes runs over GPUs."""
+    if gpu_bindings:
+        return (
+            "GPU distribution: enabled (randomized round-robin) "
+            f"across CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}"
+        )
+    if gpu_ids:
+        return f"GPU distribution: single-worker mode; CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}"
+    return "GPU distribution: disabled (no RUN_STUDY_GPU_IDS/CUDA_VISIBLE_DEVICES set)"
+
+
 def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
     """Execute the expanded study plan and write reproducibility artifacts."""
     loaded = _load_study(args)
@@ -325,12 +350,7 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
         run_specs, repo_root, force=bool(args.force)
     )
 
-    gpu_bindings: dict[str, str] = {}
-    if gpu_ids and max_concurrent > 1:
-        shuffled = list(pending_specs)
-        random.shuffle(shuffled)
-        for idx, spec in enumerate(shuffled):
-            gpu_bindings[spec.run_id] = gpu_ids[idx % len(gpu_ids)]
+    gpu_bindings = _gpu_bindings(pending_specs, gpu_ids, max_concurrent)
 
     provenance = _environment_provenance(repo_root)
     print(f"Study: {loaded.study['name']}")
@@ -345,15 +365,7 @@ def cmd_run(args: argparse.Namespace) -> int:  # noqa: PLR0915
         print(line)
     print(f"Global evaluators: {[e.eval_id for e in loaded.eval_specs]}")
     print(f"Max concurrency: {max_concurrent}")
-    if gpu_bindings:
-        print(
-            "GPU distribution: enabled (randomized round-robin) "
-            f"across CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}"
-        )
-    elif gpu_ids:
-        print(f"GPU distribution: single-worker mode; CUDA_VISIBLE_DEVICES={','.join(gpu_ids)}")
-    else:
-        print("GPU distribution: disabled (no RUN_STUDY_GPU_IDS/CUDA_VISIBLE_DEVICES set)")
+    print(_gpu_distribution_line(gpu_ids, gpu_bindings))
     print(f"Generated artifacts directory: {generated_dir}")
     print(f"Plan JSON: {plan_json}")
 
@@ -657,22 +669,8 @@ def _add_array_mode_arg(parser: argparse.ArgumentParser, label: str) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build parser for planning, generation, and execution commands."""
-    parser = argparse.ArgumentParser(description="Structured study runner for silisocs")
-    parser.add_argument(
-        "--study",
-        required=True,
-        help="Path to a study directory or study.yaml file",
-    )
-    parser.add_argument(
-        "--repo-root",
-        default=".",
-        help="Repository root used as execution cwd (default: .)",
-    )
-
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_plan_parser(sub: Any) -> None:
+    """Register the ``plan`` subcommand."""
     p_plan = sub.add_parser("plan", help="Validate and expand study into concrete runs")
     p_plan.add_argument("--output", help="Optional output JSON path for expanded plan")
     _add_filter_args(p_plan)
@@ -686,11 +684,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_plan.set_defaults(func=cmd_plan)
 
+
+def _add_generate_bash_parser(sub: Any) -> None:
+    """Register the ``generate-bash`` subcommand."""
     p_bash = sub.add_parser("generate-bash", help="Generate runnable bash script")
     p_bash.add_argument("--output", required=True, help="Output path for generated bash script")
     _add_filter_args(p_bash)
     p_bash.set_defaults(func=cmd_generate_bash)
 
+
+def _add_run_parser(sub: Any) -> None:
+    """Register the ``run`` subcommand."""
     p_run = sub.add_parser("run", help="Execute study with optional eval hooks")
     p_run.add_argument("--max-concurrent", type=int, default=1, help="Maximum concurrent runs")
     p_run.add_argument(
@@ -720,6 +724,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_filter_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
+
+def _add_organize_parser(sub: Any) -> None:
+    """Register the ``organize`` subcommand."""
     p_org = sub.add_parser("organize", help="Rebuild organized study artifacts")
     p_org.add_argument(
         "--dry-run",
@@ -733,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_org.set_defaults(func=cmd_organize)
 
+
+def _add_slurm_array_parser(sub: Any) -> None:
+    """Register the ``slurm-array`` subcommand."""
     p_slurm = sub.add_parser(
         "slurm-array",
         help="Build Slurm sbatch command from study filters (optionally submit)",
@@ -763,6 +773,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_hook_args(p_slurm, "array task")
     p_slurm.set_defaults(func=cmd_slurm_array)
 
+
+def _add_submitit_parser(sub: Any) -> None:
+    """Register the ``submitit`` subcommand."""
     p_submitit = sub.add_parser(
         "submitit",
         help="Submit study run groups with optional hpc dependencies",
@@ -805,6 +818,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_submitit.set_defaults(func=cmd_submitit)
 
+
+def _add_summary_append_parser(sub: Any) -> None:
+    """Register the ``summary-append`` subcommand."""
     p_summary = sub.add_parser("summary-append", help="Append a study summary entry")
     p_summary.add_argument("--author", required=True, help="Author label for this summary entry")
     p_summary.add_argument("--note", required=True, help="Summary note text")
@@ -817,6 +833,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evidence path; can be provided multiple times",
     )
     p_summary.set_defaults(func=cmd_summary_append)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build parser for planning, generation, and execution commands."""
+    parser = argparse.ArgumentParser(description="Structured study runner for silisocs")
+    parser.add_argument(
+        "--study",
+        required=True,
+        help="Path to a study directory or study.yaml file",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=".",
+        help="Repository root used as execution cwd (default: .)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_plan_parser(sub)
+    _add_generate_bash_parser(sub)
+    _add_run_parser(sub)
+    _add_organize_parser(sub)
+    _add_slurm_array_parser(sub)
+    _add_submitit_parser(sub)
+    _add_summary_append_parser(sub)
 
     return parser
 

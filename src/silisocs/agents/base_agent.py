@@ -9,19 +9,27 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from silisocs.runtime.types import (
+    CHOICE_ACTION_TYPES,
+    FREE_ACTION_TYPES,
+    ActionOutput,
+    ActionSpec,
+    OutputType,
+)
 
+if TYPE_CHECKING:
     from silisocs.runtime.language_models import LanguageModel
-    from silisocs.runtime.types import ActionOutput, ActionSpec
 
 
 class _ModelCallPlan(NamedTuple):
-    """One planned model call: which sampling method to invoke and how to wrap
-    its result into an :class:`ActionOutput`. Shared by the sync and async
-    ``_call_model`` executors so the output-type dispatch exists exactly once.
+    """One planned model call: a sampling method, its arguments, and a result wrapper.
+
+    ``finish`` turns the method's raw result into an :class:`ActionOutput`. Shared
+    by the sync and async ``_call_model`` executors so the output-type dispatch
+    exists exactly once.
     """
 
     method: str
@@ -127,77 +135,19 @@ class Agent(ABC):
         plan synchronously and ``_call_model_async`` awaits the method's
         ``*_async`` twin, so both paths share this single dispatch.
         """
-        from silisocs.runtime.types import (
-            CHOICE_ACTION_TYPES,
-            FREE_ACTION_TYPES,
-            ActionOutput,
-            OutputType,
-        )
-
+        output_type = action_spec.output_type
+        if output_type == OutputType.SKIP:
+            return ActionOutput.skip()
+        planner = _MODEL_CALL_PLANNERS.get(output_type)
+        if planner is None:
+            raise NotImplementedError(f"Unsupported output type: {output_type}")
+        if output_type == OutputType.FLOAT and not callable(
+            getattr(self.model, "sample_float", None)
+        ):
+            raise NotImplementedError("Language model does not support sample_float().")
         prompt = _join_context_and_prompt(context, action_spec.prompt)
         model_kwargs = dict(action_spec.extra_args.get("model_kwargs") or {})
-
-        if action_spec.output_type == OutputType.SKIP:
-            return ActionOutput.skip()
-
-        if action_spec.output_type in FREE_ACTION_TYPES:
-            return _ModelCallPlan("sample_text", (prompt,), model_kwargs, ActionOutput.from_text)
-
-        if action_spec.output_type in CHOICE_ACTION_TYPES:
-
-            def finish_choice(result: Any) -> ActionOutput:
-                _idx, choice, raw = result
-                return ActionOutput.choice_response(choice, raw=raw)
-
-            return _ModelCallPlan(
-                "sample_choice", (prompt, action_spec.options), model_kwargs, finish_choice
-            )
-
-        if action_spec.output_type == OutputType.FLOAT:
-            if not callable(getattr(self.model, "sample_float", None)):
-                raise NotImplementedError("Language model does not support sample_float().")
-
-            def finish_float(value: Any) -> ActionOutput:
-                try:
-                    normalized = float(value)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"Model did not return a valid float: {value!r}") from exc
-                return ActionOutput.float_response(normalized, raw=value)
-
-            return _ModelCallPlan("sample_float", (prompt,), model_kwargs, finish_float)
-
-        if action_spec.output_type == OutputType.TOOL_CALLS:
-            tools = action_spec.extra_args.get("tools")
-            if not isinstance(tools, list) or not tools:
-                raise ValueError("TOOL_CALLS action spec requires extra_args['tools'].")
-
-            def finish_tool_calls(calls: Any) -> ActionOutput:
-                if not calls:
-                    raise ValueError("Model returned no tool calls for TOOL_CALLS action spec.")
-                return ActionOutput.from_tool_calls(calls, raw=calls)
-
-            return _ModelCallPlan(
-                "sample_tool_calls",
-                (prompt, tools),
-                {"mode": str(action_spec.extra_args.get("tool_mode") or "single"), **model_kwargs},
-                finish_tool_calls,
-            )
-
-        if action_spec.output_type == OutputType.STRUCTURED:
-            schema = action_spec.extra_args.get("schema")
-            if not isinstance(schema, dict) or not schema:
-                raise ValueError("STRUCTURED action spec requires extra_args['schema'].")
-
-            def finish_structured(payload: Any) -> ActionOutput:
-                if not isinstance(payload, dict):
-                    raise TypeError("sample_structured must return a dict.")
-                return ActionOutput.structured_response(payload, raw=payload)
-
-            return _ModelCallPlan(
-                "sample_structured", (prompt, schema), model_kwargs, finish_structured
-            )
-
-        raise NotImplementedError(f"Unsupported output type: {action_spec.output_type}")
+        return planner(prompt, action_spec, model_kwargs)
 
     def _call_model(self, context: str, action_spec: ActionSpec) -> ActionOutput:
         """Route one curated agent context and action spec to the bound model.
@@ -237,3 +187,94 @@ def _join_context_and_prompt(context: str, prompt: str) -> str:
     if context_text and prompt_text:
         return f"{context_text}\n\n{prompt_text}"
     return context_text or prompt_text
+
+
+# --- Output-type planners -------------------------------------------------
+# One small function per sampled ``OutputType``: each validates what it needs
+# from the action spec and names the sampling method plus the wrapper that turns
+# its raw result into an ``ActionOutput``. ``Agent._plan_model_call``
+# selects one through ``_MODEL_CALL_PLANNERS`` (``SKIP`` needs no model call).
+
+_Planner = Callable[[str, ActionSpec, dict[str, Any]], _ModelCallPlan]
+
+
+def _plan_text(
+    prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
+) -> _ModelCallPlan:
+    """Plan free text: ``sample_text(prompt)``."""
+    return _ModelCallPlan("sample_text", (prompt,), model_kwargs, ActionOutput.from_text)
+
+
+def _finish_choice(result: Any) -> ActionOutput:
+    _idx, choice, raw = result
+    return ActionOutput.choice_response(choice, raw=raw)
+
+
+def _plan_choice(
+    prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
+) -> _ModelCallPlan:
+    """Plan a multiple choice: ``sample_choice(prompt, options)``."""
+    return _ModelCallPlan(
+        "sample_choice", (prompt, action_spec.options), model_kwargs, _finish_choice
+    )
+
+
+def _finish_float(value: Any) -> ActionOutput:
+    try:
+        normalized = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Model did not return a valid float: {value!r}") from exc
+    return ActionOutput.float_response(normalized, raw=value)
+
+
+def _plan_float(
+    prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
+) -> _ModelCallPlan:
+    """Plan a number: ``sample_float(prompt)``."""
+    return _ModelCallPlan("sample_float", (prompt,), model_kwargs, _finish_float)
+
+
+def _finish_tool_calls(calls: Any) -> ActionOutput:
+    if not calls:
+        raise ValueError("Model returned no tool calls for TOOL_CALLS action spec.")
+    return ActionOutput.from_tool_calls(calls, raw=calls)
+
+
+def _plan_tool_calls(
+    prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
+) -> _ModelCallPlan:
+    """Plan tool calls: ``sample_tool_calls(prompt, tools, mode=...)``."""
+    tools = action_spec.extra_args.get("tools")
+    if not isinstance(tools, list) or not tools:
+        raise ValueError("TOOL_CALLS action spec requires extra_args['tools'].")
+    return _ModelCallPlan(
+        "sample_tool_calls",
+        (prompt, tools),
+        {"mode": str(action_spec.extra_args.get("tool_mode") or "single"), **model_kwargs},
+        _finish_tool_calls,
+    )
+
+
+def _finish_structured(payload: Any) -> ActionOutput:
+    if not isinstance(payload, dict):
+        raise TypeError("sample_structured must return a dict.")
+    return ActionOutput.structured_response(payload, raw=payload)
+
+
+def _plan_structured(
+    prompt: str, action_spec: ActionSpec, model_kwargs: dict[str, Any]
+) -> _ModelCallPlan:
+    """Plan a JSON object: ``sample_structured(prompt, schema)``."""
+    schema = action_spec.extra_args.get("schema")
+    if not isinstance(schema, dict) or not schema:
+        raise ValueError("STRUCTURED action spec requires extra_args['schema'].")
+    return _ModelCallPlan("sample_structured", (prompt, schema), model_kwargs, _finish_structured)
+
+
+_MODEL_CALL_PLANNERS: dict[OutputType, _Planner] = {
+    **dict.fromkeys(FREE_ACTION_TYPES, _plan_text),
+    **dict.fromkeys(CHOICE_ACTION_TYPES, _plan_choice),
+    OutputType.FLOAT: _plan_float,
+    OutputType.TOOL_CALLS: _plan_tool_calls,
+    OutputType.STRUCTURED: _plan_structured,
+}

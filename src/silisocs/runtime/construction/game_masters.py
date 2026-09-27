@@ -364,89 +364,118 @@ def _resolve_flow_chains(
     gm_sequences = {str(spec["gm_name"]): int(spec["sequence"]) for spec in gm_specs}
     default_gm = str(min(gm_specs, key=lambda item: int(item["sequence"]))["gm_name"])
 
-    chains: dict[str, list[str | None | BranchSpec]] = {}
-    gm_orchestration_cfg = getattr(cfg.env, "gm_orchestration", None)
-    bindings = getattr(gm_orchestration_cfg, "flow_bindings", None)
-    if isinstance(bindings, Mapping):
-        unsupported = sorted(str(key) for key in bindings if str(key) != "flow_to_gms")
-        if unsupported:
-            raise ValueError(
-                f"Unsupported config key(s) under env.gm_orchestration.flow_bindings: {unsupported}"
-            )
-        flow_to_gms = bindings.get("flow_to_gms", {})
-        if isinstance(flow_to_gms, Mapping):
-            for flow, gm_chain in flow_to_gms.items():
-                flow_name = str(flow).strip()
-                if not flow_name:
-                    continue
-                if isinstance(gm_chain, str):
-                    gm_chain_list: list[Any] = [gm_chain]
-                elif isinstance(gm_chain, Sequence) and not isinstance(gm_chain, (str, bytes)):
-                    gm_chain_list = list(gm_chain)
-                else:
-                    raise ValueError(
-                        f"flow_to_gms['{flow_name}'] must be a string or a list of GM names "
-                        "and/or {branch: ...} nodes."
-                    )
-                # An entry is a GM name, ``None``/empty (an "empty slot": the flow idles
-                # that stage — only meaningful under multi_gm_staged), or a {branch: ...}
-                # node that fans the flow's agents across several GMs at one stage.
-                resolved: list[str | None | BranchSpec] = []
-                branch_count = 0
-                for entry in gm_chain_list:
-                    if isinstance(entry, (Mapping, DictConfig)):
-                        resolved.append(_parse_branch(flow_name, entry, gm_names))
-                        branch_count += 1
-                    elif entry is None:
-                        resolved.append(None)
-                    else:
-                        resolved.append(str(entry).strip() or None)
-                if branch_count > 1:
-                    raise ValueError(
-                        f"flow_to_gms['{flow_name}'] has {branch_count} branch nodes; at most "
-                        "one branch per chain is supported."
-                    )
-                # Trailing empty slots have no effect, so trim them.
-                while resolved and resolved[-1] is None:
-                    resolved.pop()
-                if not any(isinstance(item, (str, BranchSpec)) for item in resolved):
-                    raise ValueError(f"flow_to_gms['{flow_name}'] cannot be empty.")
-                unknown = [gm for gm in resolved if isinstance(gm, str) and gm not in gm_names]
-                if unknown:
-                    raise ValueError(f"Unknown GMs in flow_to_gms['{flow_name}']: {unknown}")
-                chains[flow_name] = resolved
-        elif flow_to_gms:
-            raise ValueError("env.gm_orchestration.flow_bindings.flow_to_gms must be a mapping.")
-
+    chains = _configured_flow_chains(cfg, gm_names)
+    # Every other declared flow (and the implicit default flow) runs on the
+    # lowest-sequence GM alone.
     for flow in sorted(declared_flows):
         chains.setdefault(flow, [default_gm])
     chains.setdefault(DEFAULT_FLOW_TAG, [default_gm])
 
     for flow_name, gm_chain in chains.items():
-        # Each non-idle position contributes a sequence band: a single GM is a point band
-        # [seq, seq]; a branch spans [min, max] over its choices. Positions must be
-        # strictly increasing band-to-band, so a branch occupies one stage that sits
-        # cleanly between its neighbours (and the whole chain has no duplicate GM).
-        positions: list[tuple[int, int]] = []
-        all_names: list[str] = []
-        for entry in gm_chain:
-            names = flow_chain_gm_names([entry])
-            if not names:
-                continue
-            seqs = [gm_sequences[name] for name in names]
-            positions.append((min(seqs), max(seqs)))
-            all_names.extend(names)
-        if len(set(all_names)) != len(all_names):
-            raise ValueError(f"Flow '{flow_name}' has duplicate GMs in chain: {gm_chain}")
-        for (_, left_max), (right_min, _) in itertools.pairwise(positions):
-            if left_max >= right_min:
-                raise ValueError(
-                    "Flow chain must be strictly serial by sequence for multi-GM flows: "
-                    f"flow='{flow_name}' chain={gm_chain}. "
-                    "Ensure each subsequent GM (or branch) has a higher sequence number."
-                )
-
+        _validate_serial_chain(flow_name, gm_chain, gm_sequences)
     return chains
+
+
+def _configured_flow_chains(
+    cfg: DictConfig, gm_names: set[str]
+) -> dict[str, list[str | None | BranchSpec]]:
+    """Parse ``env.gm_orchestration.flow_bindings.flow_to_gms`` into per-flow chains."""
+    gm_orchestration_cfg = getattr(cfg.env, "gm_orchestration", None)
+    bindings = getattr(gm_orchestration_cfg, "flow_bindings", None)
+    if not isinstance(bindings, Mapping):
+        return {}
+    unsupported = sorted(str(key) for key in bindings if str(key) != "flow_to_gms")
+    if unsupported:
+        raise ValueError(
+            f"Unsupported config key(s) under env.gm_orchestration.flow_bindings: {unsupported}"
+        )
+    flow_to_gms = bindings.get("flow_to_gms", {})
+    if not isinstance(flow_to_gms, Mapping):
+        if flow_to_gms:
+            raise ValueError("env.gm_orchestration.flow_bindings.flow_to_gms must be a mapping.")
+        return {}
+    chains: dict[str, list[str | None | BranchSpec]] = {}
+    for flow, gm_chain in flow_to_gms.items():
+        flow_name = str(flow).strip()
+        if flow_name:
+            chains[flow_name] = _parse_flow_chain(flow_name, gm_chain, gm_names)
+    return chains
+
+
+def _parse_flow_chain(
+    flow_name: str, gm_chain: Any, gm_names: set[str]
+) -> list[str | None | BranchSpec]:
+    """Parse one flow's ``flow_to_gms`` value into its chain entries.
+
+    An entry is a GM name, ``None``/empty (an "empty slot": the flow idles that
+    stage — only meaningful under multi_gm_staged), or a {branch: ...} node that
+    fans the flow's agents across several GMs at one stage.
+    """
+    if isinstance(gm_chain, str):
+        gm_chain_list: list[Any] = [gm_chain]
+    elif isinstance(gm_chain, Sequence) and not isinstance(gm_chain, (str, bytes)):
+        gm_chain_list = list(gm_chain)
+    else:
+        raise ValueError(
+            f"flow_to_gms['{flow_name}'] must be a string or a list of GM names "
+            "and/or {branch: ...} nodes."
+        )
+    resolved: list[str | None | BranchSpec] = []
+    branch_count = 0
+    for entry in gm_chain_list:
+        if isinstance(entry, (Mapping, DictConfig)):
+            resolved.append(_parse_branch(flow_name, entry, gm_names))
+            branch_count += 1
+        elif entry is None:
+            resolved.append(None)
+        else:
+            resolved.append(str(entry).strip() or None)
+    if branch_count > 1:
+        raise ValueError(
+            f"flow_to_gms['{flow_name}'] has {branch_count} branch nodes; at most "
+            "one branch per chain is supported."
+        )
+    # Trailing empty slots have no effect, so trim them.
+    while resolved and resolved[-1] is None:
+        resolved.pop()
+    if not any(isinstance(item, (str, BranchSpec)) for item in resolved):
+        raise ValueError(f"flow_to_gms['{flow_name}'] cannot be empty.")
+    unknown = [gm for gm in resolved if isinstance(gm, str) and gm not in gm_names]
+    if unknown:
+        raise ValueError(f"Unknown GMs in flow_to_gms['{flow_name}']: {unknown}")
+    return resolved
+
+
+def _validate_serial_chain(
+    flow_name: str,
+    gm_chain: list[str | None | BranchSpec],
+    gm_sequences: dict[str, int],
+) -> None:
+    """Reject a chain whose GMs repeat or do not rise strictly by sequence.
+
+    Each non-idle position contributes a sequence band: a single GM is a point band
+    [seq, seq]; a branch spans [min, max] over its choices. Positions must be
+    strictly increasing band-to-band, so a branch occupies one stage that sits
+    cleanly between its neighbours (and the whole chain has no duplicate GM).
+    """
+    positions: list[tuple[int, int]] = []
+    all_names: list[str] = []
+    for entry in gm_chain:
+        names = flow_chain_gm_names([entry])
+        if not names:
+            continue
+        seqs = [gm_sequences[name] for name in names]
+        positions.append((min(seqs), max(seqs)))
+        all_names.extend(names)
+    if len(set(all_names)) != len(all_names):
+        raise ValueError(f"Flow '{flow_name}' has duplicate GMs in chain: {gm_chain}")
+    for (_, left_max), (right_min, _) in itertools.pairwise(positions):
+        if left_max >= right_min:
+            raise ValueError(
+                "Flow chain must be strictly serial by sequence for multi-GM flows: "
+                f"flow='{flow_name}' chain={gm_chain}. "
+                "Ensure each subsequent GM (or branch) has a higher sequence number."
+            )
 
 
 def resolve_flow_chains(cfg: DictConfig) -> dict[str, list[str | None | BranchSpec]]:

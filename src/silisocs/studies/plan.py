@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -225,30 +226,23 @@ def _checkpoint_cadence_overrides(run_defaults: dict[str, Any]) -> dict[str, Any
     return {"sim.checkpoint.every_n_steps": cadence}
 
 
-def _resolve_eval_spec(  # noqa: C901
-    study_root: Path,
-    item: dict[str, Any],
-    default_id: str,
-    source: str,
-) -> EvalSpec:
-    if not isinstance(item, dict):
-        raise StudyConfigError(f"{source} must be a mapping")
-
-    eval_item = copy.deepcopy(item)
+def _with_eval_preset(eval_item: dict[str, Any], source: str) -> dict[str, Any]:
+    """Layer an evaluator entry over its named built-in ``preset``, if any."""
     preset = eval_item.get("preset")
-    if preset:
-        preset_data = BUILTIN_EVAL_PRESETS.get(str(preset))
-        if preset_data is None:
-            raise StudyConfigError(f"Unknown evaluation preset '{preset}' in {source}")
-        merged = copy.deepcopy(preset_data)
-        merged.update(eval_item)
-        eval_item = merged
+    if not preset:
+        return eval_item
+    preset_data = BUILTIN_EVAL_PRESETS.get(str(preset))
+    if preset_data is None:
+        raise StudyConfigError(f"Unknown evaluation preset '{preset}' in {source}")
+    merged = copy.deepcopy(preset_data)
+    merged.update(eval_item)
+    return merged
 
-    eval_id = str(eval_item.get("id", default_id)).strip()
-    if not eval_id:
-        raise StudyConfigError(f"{source}.id must be non-empty")
 
-    command = resolve_command_tokens(eval_item.get("command"), f"{source}.command")
+def _resolve_eval_command(
+    study_root: Path, command: tuple[str, ...], source: str, preset: Any
+) -> list[str]:
+    """Substitute the runner interpreter and resolve ``./`` scripts against the study."""
     runner_python = resolve_runner_python()
     resolved_cmd: list[str] = []
     for raw_token in command:
@@ -266,11 +260,11 @@ def _resolve_eval_spec(  # noqa: C901
             resolved_cmd.append(str(resolved))
         else:
             resolved_cmd.append(token)
+    return resolved_cmd
 
-    input_mode = str(eval_item.get("input_mode", "run_dir")).strip()
-    if input_mode not in {"run_dir", "explicit_paths"}:
-        raise StudyConfigError(f"{source}.input_mode must be run_dir or explicit_paths")
 
+def _resolve_explicit_args(raw: Any, source: str) -> dict[str, str]:
+    """Merge an evaluator's ``explicit_args`` overrides onto the default flag names."""
     explicit_args = {
         "checkpoint": "--checkpoint-path",
         "effective_config": "--effective-config-path",
@@ -278,7 +272,7 @@ def _resolve_eval_spec(  # noqa: C901
         "prompts": "--prompts-path",
         "run_stats": "--run-stats-path",
     }
-    explicit_cfg = ensure_mapping(f"{source}.explicit_args", eval_item.get("explicit_args"))
+    explicit_cfg = ensure_mapping(f"{source}.explicit_args", raw)
     for key, value in explicit_cfg.items():
         if key not in explicit_args:
             raise StudyConfigError(
@@ -287,6 +281,33 @@ def _resolve_eval_spec(  # noqa: C901
         if not isinstance(value, str) or not value:
             raise StudyConfigError(f"{source}.explicit_args.{key} must be non-empty string")
         explicit_args[key] = value
+    return explicit_args
+
+
+def _resolve_eval_spec(
+    study_root: Path,
+    item: dict[str, Any],
+    default_id: str,
+    source: str,
+) -> EvalSpec:
+    if not isinstance(item, dict):
+        raise StudyConfigError(f"{source} must be a mapping")
+
+    eval_item = _with_eval_preset(copy.deepcopy(item), source)
+    preset = eval_item.get("preset")
+
+    eval_id = str(eval_item.get("id", default_id)).strip()
+    if not eval_id:
+        raise StudyConfigError(f"{source}.id must be non-empty")
+
+    command = resolve_command_tokens(eval_item.get("command"), f"{source}.command")
+    resolved_cmd = _resolve_eval_command(study_root, command, source, preset)
+
+    input_mode = str(eval_item.get("input_mode", "run_dir")).strip()
+    if input_mode not in {"run_dir", "explicit_paths"}:
+        raise StudyConfigError(f"{source}.input_mode must be run_dir or explicit_paths")
+
+    explicit_args = _resolve_explicit_args(eval_item.get("explicit_args"), source)
 
     output_subpath = str(eval_item.get("output_subpath", "eval.json")).strip()
     if not output_subpath:
@@ -962,40 +983,43 @@ def count_array_tasks(run_specs: list[RunSpec], array_mode: str) -> int:
     raise StudyConfigError(f"Unsupported array mode: {array_mode}")
 
 
+def _case_group(spec: RunSpec) -> dict[str, str]:
+    return {"only_hypothesis": spec.hypothesis_id, "only_condition": spec.condition_id}
+
+
+def _seed_group(spec: RunSpec) -> dict[str, str]:
+    return {
+        "only_hypothesis": spec.hypothesis_id,
+        "only_condition": spec.condition_id,
+        "only_seed": str(spec.seed),
+    }
+
+
+def _hypothesis_group(spec: RunSpec) -> dict[str, str]:
+    return {"only_hypothesis": spec.hypothesis_id}
+
+
+# The filters naming the submitted group a run belongs to, per grouped array mode.
+_GROUP_FILTERS: dict[str, Callable[[RunSpec], dict[str, str]]] = {
+    "case": _case_group,
+    "seed": _seed_group,
+    "hypothesis": _hypothesis_group,
+}
+
+
 def submitit_group_filters(run_specs: list[RunSpec], array_mode: str) -> list[dict[str, str]]:
     """Return study-runner filters for each submitted group."""
-    groups: list[dict[str, str]] = []
-    seen: set[tuple[str, ...]] = set()
     if array_mode == "run":
         return [{"only_run_id": spec.run_id} for spec in run_specs]
-    if array_mode == "case":
-        for spec in run_specs:
-            case_key = (spec.hypothesis_id, spec.condition_id)
-            if case_key not in seen:
-                seen.add(case_key)
-                groups.append({"only_hypothesis": case_key[0], "only_condition": case_key[1]})
-        return groups
-    if array_mode == "seed":
-        for spec in run_specs:
-            seed_key = (spec.hypothesis_id, spec.condition_id, str(spec.seed))
-            if seed_key not in seen:
-                seen.add(seed_key)
-                groups.append(
-                    {
-                        "only_hypothesis": seed_key[0],
-                        "only_condition": seed_key[1],
-                        "only_seed": seed_key[2],
-                    }
-                )
-        return groups
-    if array_mode == "hypothesis":
-        for spec in run_specs:
-            hypothesis_key = (spec.hypothesis_id,)
-            if hypothesis_key not in seen:
-                seen.add(hypothesis_key)
-                groups.append({"only_hypothesis": hypothesis_key[0]})
-        return groups
-    raise StudyConfigError(f"Unsupported array mode: {array_mode}")
+    group_filter = _GROUP_FILTERS.get(array_mode)
+    if group_filter is None:
+        raise StudyConfigError(f"Unsupported array mode: {array_mode}")
+    # One group per distinct filter set, in first-seen order.
+    groups: dict[tuple[str, ...], dict[str, str]] = {}
+    for spec in run_specs:
+        filters = group_filter(spec)
+        groups.setdefault(tuple(filters.values()), filters)
+    return list(groups.values())
 
 
 def _filter_args_from_mapping(filters: dict[str, str]) -> list[str]:

@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from silisocs.runtime.configuration.validation import (
+from silisocs.runtime.configuration.validation.runtime_structure import (
     _reject_no_op_model_under_tool_calling,
     _reject_root_probes_block,
 )

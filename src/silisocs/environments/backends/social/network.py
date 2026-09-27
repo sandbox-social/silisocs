@@ -38,6 +38,19 @@ def _coerce_predefined_node(
     return None
 
 
+# Graph-statistics keys some exporters put beside an adjacency map; not nodes.
+_GRAPH_METADATA_KEYS = frozenset(
+    {
+        "nodes",
+        "edges",
+        "clustering_coefficient",
+        "average_path_length",
+        "density",
+        "diameter",
+    }
+)
+
+
 def _normalize_predefined_graph_payload(
     payload: Any,
     agent_names: list[str],
@@ -50,8 +63,6 @@ def _normalize_predefined_graph_payload(
       * ``{"Agent_0": ["Agent_1"]}`` or ``{"0": [1]}`` adjacency maps.
       * Wrappers such as ``{"adjacency": {...}}`` or ``{"graph": {...}}``.
     """
-    following_sets: dict[str, set[str]] = {name: set() for name in agent_names}
-
     if not isinstance(payload, dict):
         raise ValueError("Predefined social graph payload must be a JSON object.")
 
@@ -60,45 +71,56 @@ def _normalize_predefined_graph_payload(
         if isinstance(wrapped, dict):
             return _normalize_predefined_graph_payload(wrapped, agent_names)
 
-    node_to_agent: dict[Any, str] = {}
-    nodes = payload.get("nodes")
-    if isinstance(nodes, list):
-        for idx, node in enumerate(nodes):
-            if idx >= len(agent_names):
-                break
-            node_to_agent[node] = agent_names[idx]
-            node_to_agent[str(node)] = agent_names[idx]
-
+    node_to_agent = _predefined_node_map(payload.get("nodes"), agent_names)
+    following_sets: dict[str, set[str]] = {name: set() for name in agent_names}
     edges = payload.get("edges")
     if isinstance(edges, list):
-        for edge in edges:
-            if not isinstance(edge, (list, tuple)) or len(edge) < 2:
-                raise ValueError(f"Malformed predefined graph edge: {edge!r}")
-            source = _coerce_predefined_node(
-                edge[0], agent_names=agent_names, node_to_agent=node_to_agent
-            )
-            target = _coerce_predefined_node(
-                edge[1], agent_names=agent_names, node_to_agent=node_to_agent
-            )
-            if source and target and source != target:
-                following_sets[source].add(target)
-                following_sets[target].add(source)
-        return {name: sorted(following_sets[name]) for name in agent_names}
+        _add_predefined_edges(following_sets, edges, agent_names, node_to_agent)
+    else:
+        adjacency = {k: v for k, v in payload.items() if k not in _GRAPH_METADATA_KEYS}
+        _add_predefined_adjacency(following_sets, adjacency, agent_names, node_to_agent)
+    return {name: sorted(following_sets[name]) for name in agent_names}
 
-    adjacency_like = {
-        key: value
-        for key, value in payload.items()
-        if key
-        not in {
-            "nodes",
-            "edges",
-            "clustering_coefficient",
-            "average_path_length",
-            "density",
-            "diameter",
-        }
-    }
-    for raw_source, raw_targets in adjacency_like.items():
+
+def _predefined_node_map(nodes: Any, agent_names: list[str]) -> dict[Any, str]:
+    """Map a ``nodes`` list's identifiers (and their strings) onto agents, in order."""
+    node_to_agent: dict[Any, str] = {}
+    if isinstance(nodes, list):
+        for node, agent_name in zip(nodes, agent_names, strict=False):
+            node_to_agent[node] = agent_name
+            node_to_agent[str(node)] = agent_name
+    return node_to_agent
+
+
+def _add_predefined_edges(
+    following_sets: dict[str, set[str]],
+    edges: list[Any],
+    agent_names: list[str],
+    node_to_agent: dict[Any, str],
+) -> None:
+    """Add each ``[u, v]`` edge as a mutual follow tie."""
+    for edge in edges:
+        if not isinstance(edge, (list, tuple)) or len(edge) < 2:
+            raise ValueError(f"Malformed predefined graph edge: {edge!r}")
+        source = _coerce_predefined_node(
+            edge[0], agent_names=agent_names, node_to_agent=node_to_agent
+        )
+        target = _coerce_predefined_node(
+            edge[1], agent_names=agent_names, node_to_agent=node_to_agent
+        )
+        if source and target and source != target:
+            following_sets[source].add(target)
+            following_sets[target].add(source)
+
+
+def _add_predefined_adjacency(
+    following_sets: dict[str, set[str]],
+    adjacency: dict[Any, Any],
+    agent_names: list[str],
+    node_to_agent: dict[Any, str],
+) -> None:
+    """Add each ``source -> [targets]`` (or ``source -> {target: ...}``) follow."""
+    for raw_source, raw_targets in adjacency.items():
         source = _coerce_predefined_node(
             raw_source, agent_names=agent_names, node_to_agent=node_to_agent
         )
@@ -118,8 +140,6 @@ def _normalize_predefined_graph_payload(
             )
             if target and target != source:
                 following_sets[source].add(target)
-
-    return {name: sorted(following_sets[name]) for name in agent_names}
 
 
 def get_followership_connection_stats(
@@ -181,27 +201,32 @@ def generate_random_network(
     for agent_i, role_i in sim_roles.items():
         if agent_i not in agents:
             continue
-
-        following_lists[agent_i] = []
-        for agent_j, role_j in sim_roles.items():
-            if agent_i == agent_j:
-                continue
-            if agent_j not in agents:
-                continue
-
-            prob = role_follow_probabilities.get(role_i, {}).get(role_j, 0.0)
-            if random.random() < prob:
-                following_lists[agent_i].append(agent_j)
-
+        followees = _sample_followees(agent_i, role_i, agents, sim_roles, role_follow_probabilities)
         # Enforce candidate following
-        if ensure_candidate_following:
-            for cand in candidates:
-                if agent_i == cand:
-                    continue
-                if cand not in following_lists[agent_i]:
-                    following_lists[agent_i].append(cand)
+        for cand in candidates:
+            if cand != agent_i and cand not in followees:
+                followees.append(cand)
+        following_lists[agent_i] = followees
 
     return following_lists
+
+
+def _sample_followees(
+    agent_i: str,
+    role_i: str,
+    agents: list[str],
+    sim_roles: dict[str, str],
+    role_follow_probabilities: dict[str, dict[str, float]],
+) -> list[str]:
+    """Draw ``agent_i``'s followees, one ``random.random()`` per other agent in role order."""
+    followees: list[str] = []
+    for agent_j, role_j in sim_roles.items():
+        if agent_i == agent_j or agent_j not in agents:
+            continue
+        prob = role_follow_probabilities.get(role_i, {}).get(role_j, 0.0)
+        if random.random() < prob:
+            followees.append(agent_j)
+    return followees
 
 
 def generate_graph_from_networkx(

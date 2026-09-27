@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from silisocs.environments.gm import game_master as gm_module
+from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.gm.game_master import MultiFlowGameMaster
 
 
@@ -60,7 +60,7 @@ def test_shared_flow_gm_uses_base_initialization_contracts(tmp_path, monkeypatch
         created.update(kwargs)
         return app
 
-    monkeypatch.setattr(gm_module, "create_backend_app", fake_create_backend_app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", fake_create_backend_app)
 
     agents = [_DummyEntity("Alice Smith"), _DummyEntity("Bob Jones")]
     gm = MultiFlowGameMaster(

@@ -71,6 +71,9 @@
 - **tests**: tier the flat test directory into domain subpackages
 - **checkpointing**: the twitter_like replay mapper lives next to its backend as a table
 - **runtime**: `OutputType` and `RuntimeRole` are `StrEnum`s (persisted values unchanged)
+- **all**: every function under the complexity limits (C901/PLR091x unfrozen); the CLI
+  leaves `session.py` for `execution/cli.py`, `validation.py` becomes a package, and
+  game-master backend wiring moves to `backends/factory.py::build_game_master_backend`
 
 ### ⚡️ Performance
 

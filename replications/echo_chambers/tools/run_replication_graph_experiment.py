@@ -163,7 +163,7 @@ def _network_path(repo_root: Path, graph_type: str, num_agents: int, network_see
     )
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", default="/home/sneheel/mastodon-sim")
     parser.add_argument(
@@ -198,7 +198,11 @@ def main() -> None:
     parser.add_argument("--parallel", type=int, default=5)
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
 
     repo_root = Path(args.repo_root).resolve()
     output_root = Path(args.output_root).resolve()

@@ -242,7 +242,7 @@ layers = [
 ignore_imports = [
   # Mutual lazy pair, both sides commented in code: validation type-checks persona
   # classes against the builder's key set, while construction imports validation.
-  "silisocs.runtime.configuration.validation -> silisocs.runtime.construction.agent_builders.persona_pipeline",
+  "silisocs.runtime.configuration.validation.runtime_structure -> silisocs.runtime.construction.agent_builders.persona_pipeline",
   # Mutual lazy pair, both sides commented in code: `swap_component` reuses the
   # config-layer slot-shape validator, while validation imports this module to
   # check intervention schedules.
@@ -272,7 +272,7 @@ forbidden_modules = [
 ]
 ignore_imports = [
   # CLI dispatch: `silisocs scenario-gen ...` hands off to the generator's Typer app.
-  "silisocs.runtime.execution.session -> silisocs.scenario_gen.cli",
+  "silisocs.runtime.execution.cli -> silisocs.scenario_gen.cli",
   # Resolving a `scenario=<name>` reference to a packaged scenario directory.
   "silisocs.runtime.configuration.external -> silisocs.scenario_library",
 ]

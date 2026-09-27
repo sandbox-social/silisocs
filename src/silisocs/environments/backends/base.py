@@ -438,11 +438,11 @@ class BackendApp(metaclass=abc.ABCMeta):
 
     action_logger: Any = None
     # Optional EventLogger for exposure_events.jsonl (what each agent SAW). Wired
-    # by _create_backend next to action_logger; None if the run isn't logging
+    # by build_game_master_backend next to action_logger; None if the run isn't logging
     # exposures. See environments/gm/components/social_media/observe.py.
     exposure_logger: Any = None
     # Optional EventLogger for harness_events.jsonl (per-call detail of harness-agent
-    # tool loops). Wired by _create_backend next to action_logger; read by the harness
+    # tool loops). Wired by build_game_master_backend next to action_logger; read by the harness
     # Tool Bridge and the harness resolve component. None for runs without harness agents.
     harness_logger: Any = None
     _log_color: COLOR_TYPE = "blue"
@@ -1263,19 +1263,22 @@ def _parse_argument_text(args_text: str) -> dict[str, str]:
     return {m.group("param"): m.group("value").strip() for m in matches if m.group("value").strip()}
 
 
+# JSON Schema ``type`` for each plain scalar annotation.
+_SCALAR_JSON_TYPES: dict[type, str] = {
+    str: "string",
+    int: "integer",
+    bool: "boolean",
+    float: "number",
+}
+
+
 def _param_to_json_schema(param: "Parameter") -> dict:
     """Convert a Parameter's type annotation to a JSON Schema property dict."""
     kind = param.kind
     origin = typing.get_origin(kind)
 
-    if kind is str:
-        return {"type": "string"}
-    if kind is int:
-        return {"type": "integer"}
-    if kind is bool:
-        return {"type": "boolean"}
-    if kind is float:
-        return {"type": "number"}
+    if isinstance(kind, type) and kind in _SCALAR_JSON_TYPES:
+        return {"type": _SCALAR_JSON_TYPES[kind]}
 
     if origin in (typing.Union, types.UnionType):
         non_none = [t for t in typing.get_args(kind) if t is not type(None)]
@@ -1286,12 +1289,10 @@ def _param_to_json_schema(param: "Parameter") -> dict:
 
     if origin is list:
         inner = typing.get_args(kind)
-        inner_type = "string"
-        if inner and inner[0] is int:
-            inner_type = "integer"
+        inner_type = "integer" if inner and inner[0] is int else "string"
         return {"type": "array", "items": {"type": inner_type}}
 
-    if typing.get_origin(kind) is Literal:
+    if origin is Literal:
         return {"type": "string", "enum": list(typing.get_args(kind))}
 
     if kind is dict or origin is dict:

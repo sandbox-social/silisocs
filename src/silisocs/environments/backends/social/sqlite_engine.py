@@ -285,36 +285,9 @@ class SqliteSocialEngineBase:
                 if item is None:
                     continue
 
-                batch = [item]
-                while len(batch) < 1000:
-                    try:
-                        next_item = self._write_queue.get_nowait()
-                        if next_item is None:
-                            break
-                        batch.append(next_item)
-                    except queue.Empty:
-                        break
-
-                # One SAVEPOINT per item so a per-item failure rolls back only that
-                # item's partial writes (e.g. an INSERT that succeeded before a later
-                # FK violation), not the whole batch.
-                results: list[tuple[Any, Any, Exception | None]] = []
+                batch = self._drain_write_batch(item)
                 try:
-                    conn.execute("BEGIN TRANSACTION")
-                    for idx, (work, future) in enumerate(batch):
-                        savepoint = f"item_{idx}"
-                        try:
-                            conn.execute(f"SAVEPOINT {savepoint}")
-                            res = work(conn)
-                            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                            results.append((future, res, None))
-                        except Exception as e:
-                            # Undo this item's partial writes, keep the rest of the batch.
-                            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                            results.append((future, None, e))
-
-                    conn.commit()
+                    results = self._apply_write_batch(conn, batch)
                 except Exception as e:
                     conn.rollback()
                     logger.error(f"Batch write transaction failed entirely: {e}")
@@ -332,6 +305,49 @@ class SqliteSocialEngineBase:
                             future.set_result(res)
         finally:
             conn.close()
+
+    def _drain_write_batch(self, first_item: Any) -> list[Any]:
+        """Collect ``first_item`` plus whatever is already queued (up to 1000, stop at a sentinel)."""
+        batch = [first_item]
+        while len(batch) < 1000:
+            try:
+                next_item = self._write_queue.get_nowait()
+                if next_item is None:
+                    break
+                batch.append(next_item)
+            except queue.Empty:
+                break
+        return batch
+
+    @staticmethod
+    def _apply_write_batch(
+        conn: sqlite3.Connection, batch: list[Any]
+    ) -> list[tuple[Any, Any, Exception | None]]:
+        """Run a batch in one committed transaction; return ``(future, result, error)`` per item.
+
+        A failure of the transaction itself (BEGIN, a rollback, the commit)
+        propagates so the writer loop can roll back and fail the whole batch.
+        """
+        # One SAVEPOINT per item so a per-item failure rolls back only that
+        # item's partial writes (e.g. an INSERT that succeeded before a later
+        # FK violation), not the whole batch.
+        results: list[tuple[Any, Any, Exception | None]] = []
+        conn.execute("BEGIN TRANSACTION")
+        for idx, (work, future) in enumerate(batch):
+            savepoint = f"item_{idx}"
+            try:
+                conn.execute(f"SAVEPOINT {savepoint}")
+                res = work(conn)
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                results.append((future, res, None))
+            except Exception as e:
+                # Undo this item's partial writes, keep the rest of the batch.
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                results.append((future, None, e))
+
+        conn.commit()
+        return results
 
     def _execute_write(self, queries: list[tuple[str, tuple[Any, ...]]]) -> Any:
         """Run a list of ``(sql, params)`` statements as one write transaction.

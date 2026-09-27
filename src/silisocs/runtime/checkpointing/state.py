@@ -151,6 +151,79 @@ def save_checkpoint(
     print(f"Step {step}: Saved checkpoint to {checkpoint_file}")
 
 
+def _checkpoint_object_spec(name: Any, raw: Any, shared_table: Mapping[str, Any]) -> RuntimeSpec:
+    """Rebuild and validate the :class:`RuntimeSpec` one checkpoint object was saved with."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Checkpoint object state for {name} must be a mapping.")
+    spec = RuntimeSpec(
+        class_path=str(raw.get("class_path") or ""),
+        role=RuntimeRole(str(raw.get("role") or "")),
+        compat=raw.get("compat"),
+        params=_resolve_shared_memories_ref(dict(raw.get("params") or {}), shared_table),
+    )
+    if spec.role not in (RuntimeRole.AGENT, RuntimeRole.GAME_MASTER):
+        raise ValueError(f"Unsupported checkpoint role for {name}: {spec.role}")
+    return spec
+
+
+def _validate_existing_object(
+    runtime: RuntimeObjects,
+    name: Any,
+    spec: RuntimeSpec,
+    state: Mapping[str, Any],
+    existing: Any,
+) -> None:
+    """Check a checkpoint object can restore into the same-named runtime object."""
+    if not callable(getattr(existing, "set_state", None)):
+        raise ValueError(f"Runtime object {name} does not support set_state().")
+    if state and _set_state_is_noop(existing):
+        raise ValueError(
+            f"Runtime object {name!r} ({type(existing).__name__}) has checkpointed "
+            "state but only inherits the no-op set_state(); restoring it would "
+            "silently drop that state. Implement set_state() to restore this object "
+            "(see AGENTS.md §6), or make its get_state() return {} if it is stateless."
+        )
+    current_spec = runtime.object_specs.get(str(name))
+    if current_spec is None:
+        return
+    checkpoint_compat = spec.compat or None
+    current_compat = current_spec.compat or None
+    if str(current_spec.class_path) != str(spec.class_path) or current_compat != checkpoint_compat:
+        raise ValueError(
+            f"Checkpoint object {name!r} was saved as class {spec.class_path!r} "
+            f"(compat={checkpoint_compat!r}) but the current runtime defines it as "
+            f"{current_spec.class_path!r} (compat={current_compat!r}). Refusing to "
+            "restore mismatched object identity; rebuild the runtime from the "
+            "original configuration."
+        )
+
+
+def _validate_new_object(
+    name: Any,
+    spec: RuntimeSpec,
+    *,
+    models: dict[str, Any],
+    object_to_model: dict[str, str],
+) -> None:
+    """Check a checkpoint object absent from the runtime can be built from its spec."""
+    model_key = object_to_model.get(str(name))
+    if model_key is None or model_key not in models:
+        raise ValueError(
+            f"Checkpoint object {name} has no language-model assignment in the "
+            "current configuration; cannot restore it into this runtime."
+        )
+    if spec.compat:
+        return
+    if not spec.class_path.rpartition(".")[0]:
+        raise ValueError(f"Checkpoint object {name} has invalid class_path.")
+    try:
+        load_attr(spec.class_path)
+    except (ImportError, AttributeError, ValueError) as exc:
+        raise ValueError(
+            f"Checkpoint object {name} references unimportable class '{spec.class_path}': {exc}"
+        ) from exc
+
+
 def _stage_checkpoint_objects(
     runtime: RuntimeObjects,
     checkpoint: Mapping[str, Any],
@@ -173,61 +246,14 @@ def _stage_checkpoint_objects(
     by_name = {obj.name: obj for obj in [*runtime.agents, *runtime.game_masters]}
     staged: list[tuple[str, RuntimeSpec, Mapping[str, Any], Any]] = []
     for name, raw in objects.items():
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"Checkpoint object state for {name} must be a mapping.")
-        spec = RuntimeSpec(
-            class_path=str(raw.get("class_path") or ""),
-            role=RuntimeRole(str(raw.get("role") or "")),
-            compat=raw.get("compat"),
-            params=_resolve_shared_memories_ref(dict(raw.get("params") or {}), shared_table),
-        )
-        if spec.role not in (RuntimeRole.AGENT, RuntimeRole.GAME_MASTER):
-            raise ValueError(f"Unsupported checkpoint role for {name}: {spec.role}")
+        spec = _checkpoint_object_spec(name, raw, shared_table)
         raw_state = raw.get("state")
         state: Mapping[str, Any] = raw_state if isinstance(raw_state, Mapping) else {}
         existing = by_name.get(str(name))
         if existing is not None:
-            if not callable(getattr(existing, "set_state", None)):
-                raise ValueError(f"Runtime object {name} does not support set_state().")
-            if state and _set_state_is_noop(existing):
-                raise ValueError(
-                    f"Runtime object {name!r} ({type(existing).__name__}) has checkpointed "
-                    "state but only inherits the no-op set_state(); restoring it would "
-                    "silently drop that state. Implement set_state() to restore this object "
-                    "(see AGENTS.md §6), or make its get_state() return {} if it is stateless."
-                )
-            current_spec = runtime.object_specs.get(str(name))
-            if current_spec is not None:
-                checkpoint_compat = spec.compat or None
-                current_compat = current_spec.compat or None
-                if (
-                    str(current_spec.class_path) != str(spec.class_path)
-                    or current_compat != checkpoint_compat
-                ):
-                    raise ValueError(
-                        f"Checkpoint object {name!r} was saved as class {spec.class_path!r} "
-                        f"(compat={checkpoint_compat!r}) but the current runtime defines it as "
-                        f"{current_spec.class_path!r} (compat={current_compat!r}). Refusing to "
-                        "restore mismatched object identity; rebuild the runtime from the "
-                        "original configuration."
-                    )
+            _validate_existing_object(runtime, name, spec, state, existing)
         else:
-            model_key = object_to_model.get(str(name))
-            if model_key is None or model_key not in models:
-                raise ValueError(
-                    f"Checkpoint object {name} has no language-model assignment in the "
-                    "current configuration; cannot restore it into this runtime."
-                )
-            if not spec.compat:
-                if not spec.class_path.rpartition(".")[0]:
-                    raise ValueError(f"Checkpoint object {name} has invalid class_path.")
-                try:
-                    load_attr(spec.class_path)
-                except (ImportError, AttributeError, ValueError) as exc:
-                    raise ValueError(
-                        f"Checkpoint object {name} references unimportable class "
-                        f"'{spec.class_path}': {exc}"
-                    ) from exc
+            _validate_new_object(name, spec, models=models, object_to_model=object_to_model)
         staged.append((str(name), spec, state, existing))
     checkpoint_names = {str(name) for name in objects}
     orphaned = [name for name in by_name if name not in checkpoint_names]

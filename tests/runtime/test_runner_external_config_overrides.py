@@ -8,7 +8,7 @@ from omegaconf import OmegaConf
 
 from silisocs.runtime.config_dry_run import DryRunTarget, _build_command
 from silisocs.runtime.configuration.external import merge_external_group_overrides
-from silisocs.runtime.execution.session import _inject_external_config_path
+from silisocs.runtime.execution.cli import _inject_external_config_path
 
 
 def test_config_path_sets_env_var_and_strips_flag(tmp_path, monkeypatch) -> None:

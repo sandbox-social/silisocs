@@ -179,26 +179,61 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
                 name for name in (str(n or "") for n in active_agent_names) if name
             )
 
-        update_interval = max(1, int(self.update_every_n_steps or 1))
         current_episode = self._current_episode()
+        if not self._update_due(current_episode) or not self._has_work(active_agent_names):
+            return
+
+        backend = self.backend
+        if not self._reconcile_recsys_types(backend) or not self._backend_can_update(backend):
+            return
+
+        scoped = active_agent_names is not None and self._backend_supports_active_scoping(backend)
+        if not self._refresh_backend(backend, scoped=scoped, current_episode=current_episode):
+            return
+
+        # Either branch covered every pending agent (a full recompute
+        # trivially so); start accumulating fresh for the next window.
+        self._pending_scoped_names.clear()
+
+        if current_episode is not None:
+            self._last_update_episode = current_episode
+
+        logger.debug(
+            f"Updated recommendations (step {self._step_count}, "
+            f"algorithms: {self._initialized_recsys_types})"
+        )
+        self._log_recsys_event(
+            "recsys_update_complete",
+            {
+                "backend_type": self.backend_type,
+                "recsys_types": sorted(self._initialized_recsys_types),
+                "max_posts": int(self.max_posts),
+                "episode_idx": current_episode,
+            },
+        )
+
+    def _update_due(self, current_episode: int | None) -> bool:
+        """Whether this call falls on the update schedule (and is not a same-episode repeat)."""
+        update_interval = max(1, int(self.update_every_n_steps or 1))
 
         # Deduplicate repeated component calls within the same engine episode.
         if current_episode is not None and self._last_update_episode == current_episode:
-            return
+            return False
 
         # Prefer episode-based scheduling; fallback to call-count when episode metadata
         # is unavailable (e.g., isolated unit contexts).
         schedule_index = current_episode if current_episode is not None else self._step_count
-        if schedule_index % update_interval != 0:
-            return
+        return schedule_index % update_interval == 0
 
+    def _has_work(self, active_agent_names: Sequence[str] | None) -> bool:
+        """Whether a due update has a backend and someone to refresh (logs the skip if not)."""
         if not self.backend:
             logger.warning("SocialRecommendationUpdateComponent has no backend; skipping update")
             self._log_recsys_event(
                 "recsys_update_skipped",
                 {"reason": "no_backend"},
             )
-            return
+            return False
 
         if active_agent_names is not None and not self._pending_scoped_names:
             # Nobody has acted since the last refresh; existing rows stay
@@ -207,15 +242,18 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
                 "recsys_update_skipped",
                 {"reason": "no_active_agents", "backend_type": self.backend_type},
             )
-            return
+            return False
+        return True
 
-        backend = self.backend
+    def _reconcile_recsys_types(self, backend: Any) -> bool:
+        """Initialize configured recsys types the backend lacks; ``False`` disables updates.
 
-        # Reconcile configured recsys types against what the backend reports as
-        # live (not our own flag): after a checkpoint restore the backend is
-        # rebuilt empty, so any configured-but-missing type is re-initialized here
-        # as a lazy self-heal. Otherwise a stale flag would suppress re-init and
-        # update_recommendations would silently no-op.
+        Reconciles against what the backend reports as live (not our own flag):
+        after a checkpoint restore the backend is rebuilt empty, so any
+        configured-but-missing type is re-initialized here as a lazy self-heal.
+        Otherwise a stale flag would suppress re-init and update_recommendations
+        would silently no-op.
+        """
         recsys_types = self._extract_unique_recsys_types()
         if not recsys_types:
             logger.debug(
@@ -232,7 +270,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
                     "backend_type": self.backend_type,
                 },
             )
-            return
+            return False
         active_types = self._backend_active_recsys_types(backend)
         missing_types = recsys_types - active_types
         if missing_types and hasattr(backend, "init_recsys"):
@@ -259,20 +297,25 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
                     },
                 )
         self._initialized_recsys_types = recsys_types
+        return True
 
-        if not hasattr(backend, "update_recommendations"):
-            logger.warning("Backend does not support recommendations")
-            self._log_recsys_event(
-                "recsys_update_skipped",
-                {
-                    "reason": "backend_missing_update_recommendations",
-                    "backend_type": self.backend_type,
-                    "backend_class": backend.__class__.__name__,
-                },
-            )
-            return
+    def _backend_can_update(self, backend: Any) -> bool:
+        """Whether the backend exposes ``update_recommendations`` (logs the skip if not)."""
+        if hasattr(backend, "update_recommendations"):
+            return True
+        logger.warning("Backend does not support recommendations")
+        self._log_recsys_event(
+            "recsys_update_skipped",
+            {
+                "reason": "backend_missing_update_recommendations",
+                "backend_type": self.backend_type,
+                "backend_class": backend.__class__.__name__,
+            },
+        )
+        return False
 
-        scoped = active_agent_names is not None and self._backend_supports_active_scoping(backend)
+    def _refresh_backend(self, backend: Any, *, scoped: bool, current_episode: int | None) -> bool:
+        """Call the backend's recommendation refresh; ``False`` when it failed (counted)."""
         self._log_recsys_event(
             "recsys_update_attempt",
             {
@@ -310,28 +353,8 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
                     "recsys_types": sorted(self._initialized_recsys_types),
                 },
             )
-            return
-
-        # Either branch covered every pending agent (a full recompute
-        # trivially so); start accumulating fresh for the next window.
-        self._pending_scoped_names.clear()
-
-        if current_episode is not None:
-            self._last_update_episode = current_episode
-
-        logger.debug(
-            f"Updated recommendations (step {self._step_count}, "
-            f"algorithms: {self._initialized_recsys_types})"
-        )
-        self._log_recsys_event(
-            "recsys_update_complete",
-            {
-                "backend_type": self.backend_type,
-                "recsys_types": sorted(self._initialized_recsys_types),
-                "max_posts": int(self.max_posts),
-                "episode_idx": current_episode,
-            },
-        )
+            return False
+        return True
 
     def set_recsys_type(self, recsys_type: str) -> None:
         """Swap the recommender that is COMPUTED (mid-run ``set_recsys`` intervention).

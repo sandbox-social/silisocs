@@ -157,7 +157,8 @@ study runner's `submitit` or `slurm-array` commands. Start with
 ## Architecture
 
 The canonical runtime entry point is
-`src/silisocs/runtime/execution/session.py`. It composes Hydra configuration,
+`src/silisocs/runtime/execution/session.py` (`run_simulation`; the `silisocs`
+CLI and its Hydra app live beside it in `cli.py`). It composes Hydra configuration,
 builds agents, initializes memory, constructs the environment backend and game
 master, runs the simulation engine, and writes artifacts.
 (`src/silisocs/runtime/runner.py` is a thin re-export shim kept so

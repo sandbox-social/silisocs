@@ -294,7 +294,9 @@ def _persona_cfg(class_cfg: dict) -> object:
 
 
 def test_unknown_persona_class_key_suggests_the_nearest_valid_key() -> None:
-    from silisocs.runtime.configuration.validation import _validate_persona_classes
+    from silisocs.runtime.configuration.validation.runtime_structure import (
+        _validate_persona_classes,
+    )
 
     with pytest.raises(ValueError) as exc:
         _validate_persona_classes(
@@ -307,7 +309,9 @@ def test_unknown_persona_class_key_suggests_the_nearest_valid_key() -> None:
 
 
 def test_known_persona_class_keys_pass() -> None:
-    from silisocs.runtime.configuration.validation import _validate_persona_classes
+    from silisocs.runtime.configuration.validation.runtime_structure import (
+        _validate_persona_classes,
+    )
 
     _validate_persona_classes(
         _persona_cfg(  # type: ignore[arg-type]
@@ -326,7 +330,9 @@ def test_known_persona_class_keys_pass() -> None:
 
 
 def test_custom_agent_builder_keeps_its_own_class_vocabulary() -> None:
-    from silisocs.runtime.configuration.validation import _validate_persona_classes
+    from silisocs.runtime.configuration.validation.runtime_structure import (
+        _validate_persona_classes,
+    )
 
     cfg = OmegaConf.create(
         {
@@ -399,7 +405,7 @@ def test_run_controller_still_receives_the_gate_positionally(tmp_path) -> None:
 
 
 def test_run_control_slot_accepts_class_path_and_params_in_validation() -> None:
-    from silisocs.runtime.configuration.validation import _validate_control_config
+    from silisocs.runtime.configuration.validation.runtime_structure import _validate_control_config
 
     _validate_control_config(
         OmegaConf.create(

@@ -24,7 +24,7 @@ Follow only the focused guides relevant to the behavior being changed:
 
 | Concern | Runtime owner | Implementation entry point | Focused guide |
 |---|---|---|---|
-| Runtime composition and execution | Session and construction | `src/silisocs/runtime/execution/session.py`, `src/silisocs/runtime/construction/` | [`configuration.md`](../docs/configuration.md) |
+| Runtime composition and execution | Session and construction | `src/silisocs/runtime/execution/session.py`, `src/silisocs/runtime/execution/cli.py`, `src/silisocs/runtime/construction/` | [`configuration.md`](../docs/configuration.md) |
 | Agents, personas, models, and memory | Agent and builder slots | `src/silisocs/agents/`, `src/silisocs/runtime/construction/agent_builders/` | [`building_agents.md`](../docs/building_agents.md) |
 | Model providers, harnesses, and plugins | Provider, agent, and plugin slots | `src/silisocs/runtime/language_models/`, `src/silisocs/agents/harness/`, `src/silisocs/runtime/plugins.py` | [`building_agents.md`](../docs/building_agents.md) |
 | World state and domain actions | Backend slot | `src/silisocs/environments/backends/` | [`backends.md`](../docs/backends.md) |

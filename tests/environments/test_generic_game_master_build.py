@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
+from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
-from silisocs.environments.gm import game_master as gm_module
 from silisocs.environments.gm.components.observe import AppObservationComponent
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.io import flush_jsonl_writers
@@ -64,7 +64,7 @@ def test_base_environment_gm_builds_without_social_config(tmp_path, monkeypatch)
         created.update(kwargs)
         return app
 
-    monkeypatch.setattr(gm_module, "create_backend_app", fake_create_backend_app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", fake_create_backend_app)
 
     agents = [_Entity("Alice"), _Entity("Bob")]
     built = ComponentGameMaster(
@@ -126,7 +126,7 @@ def test_base_environment_gm_builds_without_social_config(tmp_path, monkeypatch)
 
 def test_base_environment_gm_rejects_unknown_component_params(tmp_path, monkeypatch) -> None:
     app = _GenericApp()
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: app)
 
     with pytest.raises(ValueError, match="Unsupported config param"):
         ComponentGameMaster(
@@ -156,7 +156,7 @@ def test_base_environment_gm_rejects_unknown_component_params(tmp_path, monkeypa
 
 def test_base_environment_gm_rejects_unknown_excluded_actions(tmp_path, monkeypatch) -> None:
     app = _GenericApp()
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: app)
 
     with pytest.raises(ValueError, match="Unknown excluded action"):
         ComponentGameMaster(
@@ -187,7 +187,7 @@ def test_base_environment_gm_rejects_unknown_excluded_actions(tmp_path, monkeypa
 
 def test_base_environment_gm_rejects_action_filter_conflicts(tmp_path, monkeypatch) -> None:
     app = _GenericApp()
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: app)
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: app)
 
     with pytest.raises(ValueError, match="both enabled and excluded"):
         ComponentGameMaster(
@@ -228,7 +228,7 @@ def test_social_components_are_refused_at_build_on_a_generic_backend(
     tmp_path, monkeypatch, slot, built_in
 ) -> None:
     """These call SocialBackendApp-only methods; without this they fail mid-run."""
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _GenericApp())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
     components = {
         "initialize": {"built_in": "app_initialize", "class_path": None, "params": {}},
         "next_acting": {"built_in": "fixed_order"},
@@ -262,7 +262,7 @@ def test_social_components_are_refused_at_build_on_a_generic_backend(
 
 
 def test_a_custom_component_can_declare_the_same_requirement(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _GenericApp())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
     with pytest.raises(TypeError, match="requires a SocialBackendApp"):
         ComponentGameMaster(
             model=object(),
@@ -326,7 +326,7 @@ def test_hot_swap_refuses_social_only_component_on_generic_backend(tmp_path, mon
     backend-compatibility guard: swapping a requires_social_backend component onto a
     non-social backend fails AT SWAP TIME, not with a deep AttributeError mid-step.
     """
-    monkeypatch.setattr(gm_module, "create_backend_app", lambda **kwargs: _GenericApp())
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
     gm = _build_generic_gm(tmp_path)
 
     # Sanity: the generic observe currently in place is fine.

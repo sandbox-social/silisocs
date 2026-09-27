@@ -42,9 +42,7 @@ class EchoBeliefFilteredTimelineObservation(ObservationComponent):
 
     def _keep_post(self, *, active_name: str, post: dict[str, Any]) -> bool:
         echo_state = getattr(self._backend, "echo_state", None)
-        if echo_state is None:
-            return True
-        if self._policy in {"none", "off", "all", "unfiltered"}:
+        if echo_state is None or self._policy in {"none", "off", "all", "unfiltered"}:
             return True
         author_name = self._backend.echo_name_for_post(post)
         if author_name == active_name:
