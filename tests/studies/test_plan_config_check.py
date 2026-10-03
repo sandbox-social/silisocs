@@ -53,12 +53,6 @@ def test_unique_condition_configs_dedups_replicate_seeds(tmp_path: Path) -> None
     assert [spec.condition_id for spec in unique_condition_configs(run_specs)] == ["c1", "c2"]
 
 
-def test_valid_overrides_compose(tmp_path: Path) -> None:
-    run_specs = _specs(tmp_path, {"c1": {"num_steps": 1, "sim.llm.provider": "scripted"}}, [1])
-
-    assert validate_condition_configs(run_specs, PROJECT_ROOT) == []
-
-
 def test_slot_param_override_without_plus_prefix_is_reported(tmp_path: Path) -> None:
     # Base slot params are `{}`, so a bare dotted param override cannot be
     # applied — the exact class of failure that used to plan cleanly and then

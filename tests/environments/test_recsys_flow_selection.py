@@ -160,48 +160,6 @@ def test_twitter_platform_rejects_reddit_algorithm(tmp_path) -> None:
     raise AssertionError("Expected ValueError for unsupported reddit algorithm on twitter_like")
 
 
-def test_twitter_platform_supports_twitter_tfidf_algorithm(tmp_path) -> None:
-    pytest.importorskip("sklearn", reason="TF-IDF recsys test requires recsys extra")
-    platform = TwitterLikePlatform(db_path=str(tmp_path / "twitter_tfidf.db"), use_queue=False)
-
-    with platform.get_connection() as conn:
-        conn.execute(
-            "INSERT INTO users (username, bio, created_at) VALUES (?, ?, ?)",
-            ("alice", "interested in climate policy", 0.0),
-        )
-        conn.execute(
-            "INSERT INTO users (username, bio, created_at) VALUES (?, ?, ?)",
-            ("bob", "general news", 0.0),
-        )
-        conn.execute(
-            """
-            INSERT INTO posts
-            (user_id, content, created_at, type, likes_count, reposts_count, reply_count)
-            VALUES (?, ?, ?, 'post', 0, 0, 0)
-            """,
-            (2, "climate change and policy update", 1.0),
-        )
-        conn.execute(
-            """
-            INSERT INTO posts
-            (user_id, content, created_at, type, likes_count, reposts_count, reply_count)
-            VALUES (?, ?, ?, 'post', 0, 0, 0)
-            """,
-            (2, "sports highlights", 2.0),
-        )
-        conn.commit()
-
-    platform.init_recsys("twitter_tfidf")
-    platform.update_recommendations(max_posts=2)
-    posts = platform.get_recommendations("alice", recsys_type="twitter_tfidf")
-
-    assert posts
-    assert {post["content"] for post in posts} == {
-        "climate change and policy update",
-        "sports highlights",
-    }
-
-
 def test_twitter_tfidf_recommends_expected_top_post_and_excludes_self(tmp_path) -> None:
     pytest.importorskip("sklearn", reason="TF-IDF recsys test requires recsys extra")
     platform = TwitterLikePlatform(

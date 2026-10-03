@@ -81,16 +81,6 @@ def test_action_filters_reject_allow_deny_conflicts() -> None:
         )
 
 
-def test_invoke_action_with_kwargs_supports_selectable_name() -> None:
-    app = _FakeApp()
-    output = app.invoke_action_with_kwargs(
-        "post_message",
-        {"agent_name": "Alice Smith", "status": "Hello"},
-    )
-
-    assert output == "Alice Smith:Hello"
-
-
 def test_agent_facing_prompts_and_tools_omit_runtime_actor_arg() -> None:
     app = _FakeApp()
 

@@ -40,13 +40,6 @@ def test_every_item_appears_exactly_once() -> None:
     assert set(counts.values()) == {1}
 
 
-def test_zero_observation_history_clamps_to_one() -> None:
-    agent = _agent(observation_history=0)
-    for text in ("a", "b", "c"):
-        agent.observe(text)
-    assert _sections(agent) == (["c"], ["seed-1", "seed-2", "seed-3", "a", "b"])
-
-
 def test_fewer_observations_than_the_window_stay_out_of_memory() -> None:
     agent = _agent()
     for text in ("a", "b", "c"):

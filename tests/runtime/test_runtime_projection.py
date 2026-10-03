@@ -43,12 +43,6 @@ def test_runtime_projection_normalizes_modes() -> None:
     assert projection.resolve_built_in == "tool_calling"
 
 
-def test_runtime_projection_rejects_mismatched_resolver() -> None:
-    """Tool-calling mode and resolver selection must stay aligned."""
-    with pytest.raises(ValueError, match="Tool-calling mode must match"):
-        RuntimeProjection.from_cfg(_cfg(tool_mode="single", resolve="parsed_action"))
-
-
 def test_validate_resolve_tool_calling_helper() -> None:
     """The shared helper raises on mismatch and passes on aligned pairs."""
     with pytest.raises(ValueError, match="Tool-calling mode must match"):

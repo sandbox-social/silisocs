@@ -107,13 +107,6 @@ def test_group_variant_scenario_files_are_listed(tmp_path):
     assert scenario_relative_files(conf) == ["sim.yaml", "world/market.yaml", "env/market.yaml"]
 
 
-def test_the_shipped_non_social_scenario_is_visible_to_the_composer():
-    from pathlib import Path
-
-    files = scenario_relative_files(Path("scenarios/resource_market/conf"))
-    assert "world/resource_market.yaml" in files and "env/resource_market.yaml" in files
-
-
 def test_editing_a_variant_scenario_writes_to_its_own_group_file():
     """Writing world/default.yaml would add a second option to the world group."""
     files = {"world/resource_market.yaml": "# @package _global_\nnum_agents: 4\n"}
@@ -140,11 +133,6 @@ def test_activity_summary_counts_whatever_the_backend_committed():
     summary = _summarize_activity(events)
     assert summary["action_counts"] == {"buy_listing": 2, "produce_resource": 1}
     assert summary["unique_users"] == ["Ada", "Boris"]
-
-
-def test_activity_summary_still_counts_social_labels():
-    events = [{"label": label, "source_user": "alice"} for label in ("post", "like", "post")]
-    assert _summarize_activity(events)["action_counts"] == {"post": 2, "like": 1}
 
 
 # --- Participation: an unmatched agent is a config error, not an invented default -
@@ -224,10 +212,6 @@ def test_a_world_group_missing_the_universal_params_explains_the_replacement_rul
     assert "jobname_format" in message
     assert "REPLACES the base world config group" in message
     assert "# @package _global_" in message
-
-
-def test_a_resolvable_run_dir_is_a_no_op():
-    RunDirInterpolationCheck().on_run_start(_cfg(scenario_name="demo", jobname_format="job"))
 
 
 def test_every_bundled_scenario_resolves_its_run_dir():

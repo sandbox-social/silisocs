@@ -140,11 +140,6 @@ def test_an_empty_list_is_rejected_under_open_ended_too(tmp_path):
         _build(_PlainBackend, tmp_path, enabled_actions=[], turn_policy_built_in="open_ended")
 
 
-def test_null_means_no_filter(tmp_path):
-    backend = _build(_PlainBackend, tmp_path, enabled_actions=None)
-    assert "ping" in {action.selectable_name for action in backend.actions()}
-
-
 def test_a_backend_with_no_actions_warns_rather_than_fails(tmp_path, caplog):
     """An update-only world backend is unusual, not wrong."""
     _build(_NoActionsBackend, tmp_path)

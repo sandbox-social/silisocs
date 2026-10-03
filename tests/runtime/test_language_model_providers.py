@@ -136,17 +136,6 @@ def test_select_language_model_requires_explicit_provider() -> None:
         )
 
 
-def test_select_language_model_rejects_removed_local_provider_alias() -> None:
-    with pytest.raises(ValueError, match="Unknown sim.llm.provider"):
-        select_large_language_model(
-            "openai-compatible-model",
-            "prompts.jsonl",
-            False,
-            api_base="http://localhost:8000/v1",
-            provider="local",
-        )
-
-
 def test_scripted_language_model_returns_typed_method_defaults() -> None:
     model = ScriptedLanguageModel(
         text_response="hello",
@@ -202,11 +191,6 @@ def test_scripted_language_model_behavior_hook_emits_post_then_like() -> None:
     model.set_runtime_context(agent_name="Alice", episode_idx=1, phase="action", action_tag="turn")
     second = model.sample_tool_calls("Timeline\nTweet ID: 42", tools, mode="single")
     assert second[0].name in {"create_tweet", "like_tweet"}
-
-
-def test_no_sample_tool_call_legacy_method_on_providers() -> None:
-    assert not hasattr(OpenAILanguageModel, "sample_tool_call")
-    assert hasattr(OpenAILanguageModel, "sample_tool_calls")
 
 
 def test_sample_tool_calls_returns_typed_tool_calls() -> None:

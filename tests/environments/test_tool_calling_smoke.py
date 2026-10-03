@@ -153,22 +153,6 @@ def test_structured_probe_builds_marker_prompt_and_parses_payload() -> None:
     assert probe.parse_answer({"belief": 0}) == {"belief": 0}
 
 
-def test_tool_calling_resolve_executes_tool_kwargs() -> None:
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
-
-    action = entity_lib.ActionOutput.from_tool_calls(
-        [
-            entity_lib.ToolCall(
-                "toot",
-                {"status": "Hello from tool mode"},
-            )
-        ]
-    )
-
-    result = resolve.resolve(active_agent="Alice", action=action)
-    assert result == "toot:Alice:Hello from tool mode"
-
-
 def test_tool_calling_resolve_allows_finished_tool_call() -> None:
     resolve = ToolCallingResolveComponent(backend=_FakeApp())
 

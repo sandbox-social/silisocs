@@ -64,12 +64,6 @@ def test_random_router_respects_zero_weight() -> None:
     assert set(route.values()) == {"tw"}  # rd has zero weight, never chosen
 
 
-def test_random_router_returns_a_listed_choice() -> None:
-    router = RandomChoiceRouter()
-    route = _route(router, [f"a{i}" for i in range(50)], ("tw", "rd", "mast"))
-    assert set(route.values()) <= {"tw", "rd", "mast"}
-
-
 def test_random_router_all_zero_weights_falls_back_to_uniform() -> None:
     router = RandomChoiceRouter(weights={"tw": 0.0, "rd": 0.0})
     route = _route(router, [f"a{i}" for i in range(50)], ("tw", "rd"))

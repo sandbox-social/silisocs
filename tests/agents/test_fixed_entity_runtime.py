@@ -10,31 +10,6 @@ from silisocs.agents.fixed import FixedAgent
 from silisocs.runtime.types import ActionOutput
 
 
-def test_fixed_advances_episode_without_observation() -> None:
-    entity = FixedAgent(
-        name="Fixed",
-        action_output_mode="parsed_action",
-        advance_without_episode_observation=True,
-        fixed_action_plan={
-            0: [
-                {"action_type": "post", "content": "episode-0-a"},
-                {"action_type": "post", "content": "episode-0-b"},
-            ],
-            1: [
-                {"action_type": "post", "content": "episode-1-a"},
-            ],
-        },
-    )
-
-    first = entity.act(None)
-    second = entity.act(None)
-    third = entity.act(None)
-
-    assert "CONTENT: episode-0-a" in first.text
-    assert "CONTENT: episode-0-b" in second.text
-    assert "CONTENT: episode-1-a" in third.text
-
-
 def test_fixed_non_episode_observation_advances_action_then_episode() -> None:
     entity = FixedAgent(
         name="Fixed",

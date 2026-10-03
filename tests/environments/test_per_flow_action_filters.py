@@ -112,23 +112,15 @@ def _counter() -> int:
 # --------------------------------------------------------------------------- #
 
 
-def test_no_filter_is_pass_through() -> None:
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"flow_action_filters": {}, "agent_flow_tags": {"Alice": "lurker"}}]
+)
+def test_no_filter_is_pass_through(kwargs: dict) -> None:
     SimMetricsCollector.reset()
     backend = _FakeBackend()
-    component = ParsedActionResolveComponent(backend=backend)
+    component = ParsedActionResolveComponent(backend=backend, **kwargs)
     result = component.resolve(active_agent="Alice", action=_parsed_action("post"))
     assert result == "did:post"
-    assert len(backend.parse_calls) == 1
-    assert _counter() == 0
-
-
-def test_empty_filter_map_is_pass_through() -> None:
-    SimMetricsCollector.reset()
-    backend = _FakeBackend()
-    component = ParsedActionResolveComponent(
-        backend=backend, flow_action_filters={}, agent_flow_tags={"Alice": "lurker"}
-    )
-    component.resolve(active_agent="Alice", action=_parsed_action("post"))
     assert len(backend.parse_calls) == 1
     assert _counter() == 0
 

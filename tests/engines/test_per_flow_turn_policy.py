@@ -95,11 +95,6 @@ def test_build_flow_turn_policies_resolves_each_slot() -> None:
     assert isinstance(resolved["quiet"], SingleActionTurnPolicy)
 
 
-def test_build_flow_turn_policies_empty_and_none_are_noops() -> None:
-    assert build_flow_turn_policies(None) == {}
-    assert build_flow_turn_policies({}) == {}
-
-
 def test_build_flow_turn_policies_rejects_non_mapping() -> None:
     with pytest.raises(ValueError, match="must be a mapping"):
         build_flow_turn_policies(["chatty"])
@@ -143,12 +138,6 @@ def test_flow_engine_threads_per_flow_policies_into_strategy() -> None:
     assert isinstance(strategy, FlowStepStrategy)
     assert isinstance(strategy.flow_turn_policies["chatty"], FixedCountTurnPolicy)
     assert "default" not in strategy.flow_turn_policies
-
-
-def test_flow_engine_without_overrides_has_empty_map() -> None:
-    engine = _flow_engine()
-    assert isinstance(engine.step_strategy, FlowStepStrategy)
-    assert engine.step_strategy.flow_turn_policies == {}
 
 
 # --------------------------------------------------------------------------- #

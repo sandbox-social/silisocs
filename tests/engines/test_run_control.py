@@ -258,12 +258,6 @@ def test_build_run_control_modes(tmp_path) -> None:
     assert gate.snapshot()["target"] is None  # run freely
 
 
-def test_await_step_permission_is_a_noop_without_a_gate() -> None:
-    """A strategy calling the helper costs nothing when control is off."""
-    engine = _Engine()
-    assert await_step_permission(engine, 0) is True
-
-
 def test_a_custom_loop_strategy_inherits_control_via_the_helper() -> None:
     """A replacement LoopStrategy gets play/pause/step by calling the helper.
 

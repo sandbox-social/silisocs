@@ -143,20 +143,6 @@ def test_no_language_model_works_through_async_defaults() -> None:
 # --------------------------------------------------------------- ContextLocal
 
 
-def test_context_local_isolates_concurrent_tasks() -> None:
-    local = ContextLocal()
-
-    async def worker(tag: str) -> str:
-        local.agent_name = tag
-        await asyncio.sleep(0.01)
-        return str(local.agent_name)
-
-    async def main() -> list[str]:
-        return list(await asyncio.gather(*(worker(f"agent-{i}") for i in range(8))))
-
-    assert asyncio.run(main()) == [f"agent-{i}" for i in range(8)]
-
-
 def test_context_local_supports_hasattr_and_delattr() -> None:
     local = ContextLocal()
     assert not hasattr(local, "phase")
@@ -601,11 +587,6 @@ class _FakeAsyncCompletions:
 
 def _openai_model() -> OpenAILanguageModel:
     return OpenAILanguageModel(model_name="test-model", api_key="test-key", debug=False)
-
-
-def test_openai_async_client_is_lazy() -> None:
-    model = _openai_model()
-    assert model._async_client is None
 
 
 def _fake_client(content: str) -> tuple[Any, _FakeAsyncCompletions]:

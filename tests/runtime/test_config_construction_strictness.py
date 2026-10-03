@@ -177,24 +177,19 @@ def test_scripted_provider_extra_kwargs_are_constructor_params_and_are_strict() 
 # --- checkpoint save / restore ----------------------------------------------
 
 
-def test_checkpoint_save_built_in_rejects_unknown_param() -> None:
+@pytest.mark.parametrize(
+    ("built_in", "bad_param"),
+    [("sharded", "objects_per_shrd"), ("monolithic_json", "objects_per_shard")],
+)
+def test_checkpoint_save_built_in_rejects_unknown_param(built_in: str, bad_param: str) -> None:
     from silisocs.runtime.checkpointing.save import build_checkpoint_save_strategy
 
     with pytest.raises(ValueError) as exc:
         build_checkpoint_save_strategy(
-            OmegaConf.create({"built_in": "sharded", "params": {"objects_per_shrd": 10}})
+            OmegaConf.create({"built_in": built_in, "params": {bad_param: 10}})
         )
-    assert "objects_per_shrd" in str(exc.value)
+    assert bad_param in str(exc.value)
     assert "sim.checkpoint.save.params" in str(exc.value)
-
-
-def test_checkpoint_save_monolithic_no_longer_swallows_params() -> None:
-    from silisocs.runtime.checkpointing.save import build_checkpoint_save_strategy
-
-    with pytest.raises(ValueError, match="objects_per_shard"):
-        build_checkpoint_save_strategy(
-            OmegaConf.create({"built_in": "monolithic_json", "params": {"objects_per_shard": 10}})
-        )
 
 
 def test_checkpoint_restore_built_in_rejects_unknown_param() -> None:

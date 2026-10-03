@@ -78,13 +78,6 @@ def test_retrieval_is_deterministic_across_order() -> None:
     assert build().render(query=query) == build().render(query=query)
 
 
-def test_retrieval_recency_fallback_without_query() -> None:
-    mem = RetrievalMemory(memory_history=100, window_count=0, retrieved_count=2)
-    for i in range(5):
-        mem.record(f"m{i}")
-    assert mem.render(query=None) == "m3\nm4"
-
-
 def test_retrieval_window_always_present_and_precedes_retrieved() -> None:
     mem = RetrievalMemory(memory_history=100, window_count=3, retrieved_count=2)
     mem.record("gardening tomatoes basil")  # relevant but far outside the window

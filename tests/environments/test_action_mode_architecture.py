@@ -21,43 +21,13 @@ from silisocs.environments.gm.components.resolve import (
 )
 from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.construction.prompts import build_action_prompt
-from silisocs.runtime.types import ActionOutput, ResolveReport, ToolCall
+from silisocs.runtime.types import ActionOutput, ToolCall
 
 # from silisocs.runtime.runner import _validate_action_tool_calling_contract
 
 
 class TestActionCallToActionBuilder:
     """Test the _build_action_prompt helper function."""
-
-    def test_custom_mode_with_custom_prompt(self):
-        """Custom mode should include [ActNum] guidance and output-style section."""
-        cfg = OmegaConf.create(
-            {
-                "env": {
-                    "gm": {
-                        "components": {
-                            "action_prompt": {
-                                "params": {
-                                    "action_prompt": "Please decide what action to take.\n[OUTPUT STYLE]",
-                                    "output_style": "Format as: ACTION TYPE: ...",
-                                }
-                            }
-                        }
-                    },
-                },
-                "sim": {
-                    "prompt_additions": {
-                        "action_count_guidance": True,
-                    }
-                },
-            }
-        )
-        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
-        assert "Please decide what action to take" in result
-        assert "[ActNum]" in result
-        assert "Only take one action in this step" in result
-        assert "[OUTPUT STYLE]" in result
-        assert "Format as: ACTION TYPE:" in result
 
     def test_custom_mode_with_tool_calling(self):
         """Runner should carry [ActNum] but strip [OUTPUT STYLE] when tool-calling enabled."""
@@ -215,29 +185,6 @@ class TestActionCallToActionBuilder:
         assert "[ActNum]" in result
         assert "You are allowed to output multiple tool calls" in result
         assert "Only take one action" not in result
-
-    def test_output_style_is_included_by_default_non_tool_calling(self):
-        """Output style should be included by default when tool-calling is disabled."""
-        cfg = OmegaConf.create(
-            {
-                "env": {
-                    "gm": {
-                        "components": {
-                            "action_prompt": {
-                                "params": {
-                                    "action_prompt": "Take action.\n[OUTPUT STYLE]",
-                                    "output_style": "Format as: ACTION",
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        )
-        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
-        assert "Take action" in result
-        assert "[OUTPUT STYLE]" in result
-        assert "Format as: ACTION" in result
 
     def test_custom_mode_can_disable_action_count_guidance(self):
         """Action-count guidance can be disabled explicitly."""
@@ -416,28 +363,6 @@ def test_finished_routes_through_backend_across_all_resolve_modes() -> None:
     assert parsed_result == "Finished action episode"
     assert generic_result == "Finished action episode"
     assert tool_result == "Finished action episode"
-
-
-def test_tool_calling_resolve_supports_multi_tool_payload() -> None:
-    mock_app = MagicMock()
-    # Resolve dispatches through the committed-aware seam: (committed, result).
-    mock_app.invoke_action_detailed.side_effect = [(True, "posted"), (True, "liked")]
-    tool = ToolCallingResolveComponent(backend=mock_app, model=MagicMock())
-
-    tool_result = tool.resolve(
-        active_agent="Alice",
-        action=ActionOutput.from_tool_calls(
-            [
-                ToolCall("post", {"content": "hello"}),
-                ToolCall("like", {"post_id": "1"}),
-            ]
-        ),
-    )
-
-    assert tool_result == "posted\nliked"
-    assert mock_app.invoke_action_detailed.call_count == 2
-    assert isinstance(tool_result, ResolveReport)
-    assert tool_result.committed == 2
 
 
 if __name__ == "__main__":

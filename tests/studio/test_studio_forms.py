@@ -188,31 +188,23 @@ def test_preflight_null_active_probability_uses_activation_rate() -> None:
     assert result["estimate"]["agent_steps"] == round(2 * 3 * 0.8)
 
 
-def test_preflight_markov_participation_uses_steady_state() -> None:
+@pytest.mark.parametrize(
+    ("rates", "steady_state"),
+    [
+        ({"inactive_to_active": 0.8, "active_to_inactive": 0.1}, 0.8 / 0.9),
+        # A rates entry declaring one key mirrors it (symmetric switching): 0.5, never 0.0.
+        ({"active_to_inactive": 0.2}, 0.5),
+    ],
+)
+def test_preflight_markov_participation_uses_steady_state(rates, steady_state) -> None:
     files = _files()
-    files["sim.yaml"] = _participation_sim_yaml(
-        "activity_markov", {"user": {"inactive_to_active": 0.8, "active_to_inactive": 0.1}}
-    )
+    files["sim.yaml"] = _participation_sim_yaml("activity_markov", {"user": rates})
 
     result = preflight_payload(files)
 
     assert result["ok"] is True, result["findings"]
-    # 2 agents x 3 steps x steady state 0.8/(0.8+0.1)
-    assert result["estimate"]["agent_steps"] == round(2 * 3 * (0.8 / 0.9))
-
-
-def test_preflight_single_key_rates_mirror_like_the_runtime() -> None:
-    """A rates entry declaring one key mirrors it (symmetric switching)."""
-    files = _files()
-    files["sim.yaml"] = _participation_sim_yaml(
-        "activity_markov", {"user": {"active_to_inactive": 0.2}}
-    )
-
-    result = preflight_payload(files)
-
-    assert result["ok"] is True, result["findings"]
-    # Mirrored 0.2/0.2 markov chain -> steady state 0.5, never 0.0.
-    assert result["estimate"]["agent_steps"] == round(2 * 3 * 0.5)
+    # 2 agents x 3 steps x the chain's steady state
+    assert result["estimate"]["agent_steps"] == round(2 * 3 * steady_state)
 
 
 def test_preflight_participation_all_ignores_leftover_activity_rates() -> None:
@@ -265,23 +257,6 @@ def test_repository_accepts_view_documents_but_rejects_other_paths(tmp_path: Pat
         assert "Unsupported scenario files" in str(exc)
     else:
         raise AssertionError("unsafe scenario-relative path was accepted")
-
-
-def test_save_preserves_package_directives_and_comments(tmp_path: Path) -> None:
-    """Saving must not strip Hydra directives or author comments (verbatim write)."""
-    repository = ScenarioRepository(tmp_path)
-    files = _files()
-    files["world/default.yaml"] = (
-        "# @package _global_\n# tuned for the demo\nscenario_name: demo\nnum_agents: 2\n"
-    )
-    files["agents/default.yaml"] = "# @package agents\nshared_memories: []\n"
-
-    saved = repository.save("demo", files)
-
-    world_text = saved["files"]["world/default.yaml"]["text"]
-    assert world_text.startswith("# @package _global_\n")
-    assert "# tuned for the demo" in world_text
-    assert saved["files"]["agents/default.yaml"]["text"].startswith("# @package agents\n")
 
 
 def test_raw_text_save_writes_the_authors_bytes(tmp_path: Path) -> None:
@@ -544,3 +519,20 @@ def test_every_form_field_names_a_real_config_key() -> None:
             if field.key not in _OPTIONAL_FORM_KEYS and not (node is not None and leaf in node):
                 stale.append(field.key)
     assert stale == []
+
+
+def test_save_preserves_package_directives_and_comments(tmp_path: Path) -> None:
+    """Saving must not strip Hydra directives or author comments (verbatim write)."""
+    repository = ScenarioRepository(tmp_path)
+    files = _files()
+    files["world/default.yaml"] = (
+        "# @package _global_\n# tuned for the demo\nscenario_name: demo\nnum_agents: 2\n"
+    )
+    files["agents/default.yaml"] = "# @package agents\nshared_memories: []\n"
+
+    saved = repository.save("demo", files)
+
+    world_text = saved["files"]["world/default.yaml"]["text"]
+    assert world_text.startswith("# @package _global_\n")
+    assert "# tuned for the demo" in world_text
+    assert saved["files"]["agents/default.yaml"]["text"].startswith("# @package agents\n")

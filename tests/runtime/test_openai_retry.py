@@ -55,8 +55,9 @@ def test_sample_text_raises_after_bounded_retries(monkeypatch) -> None:
     model._client = MagicMock()
     model._client.chat.completions.create = create
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="bounded retries") as raised:
         model.sample_text("hello")
+    assert isinstance(raised.value.__cause__, openai.APIError)
 
     assert create.call_count == model._max_retries + 1  # one attempt per retry budget
     assert model.get_retry_counters(phase="all")["failed_calls_total"] >= 1
@@ -156,16 +157,6 @@ def test_response_validation_errors_are_not_retried() -> None:
     with pytest.raises(openai.APIResponseValidationError):
         model.sample_text("hi")
     assert create.call_count == 1
-
-
-def test_exhausted_retries_chain_the_last_failure() -> None:
-    model = _model(max_retries=1)
-    model._client = MagicMock()
-    model._client.chat.completions.create = MagicMock(side_effect=_api_error())
-
-    with pytest.raises(RuntimeError, match="bounded retries") as raised:
-        model.sample_text("hi")
-    assert isinstance(raised.value.__cause__, openai.APIError)
 
 
 def test_rate_limits_and_server_errors_are_retried() -> None:

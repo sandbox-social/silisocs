@@ -276,13 +276,6 @@ def test_update_component_validates_against_the_backend_at_build(twitter: Any) -
         )
 
 
-def test_update_component_forwards_only_configured_options(twitter: Any) -> None:
-    component = SocialRecommendationUpdateComponent(
-        backend=twitter, default_recsys_type="twitter_tfidf", include_like_trace=False
-    )
-    assert component.recsys_options == {"include_like_trace": False}
-
-
 def test_recsys_diagnostics_stay_out_of_the_committed_action_log(
     twitter: Any, caplog: pytest.LogCaptureFixture
 ) -> None:

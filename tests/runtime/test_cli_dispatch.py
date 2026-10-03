@@ -244,18 +244,18 @@ def _validate_only(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
     )
 
 
-def test_rejected_config_is_wrapped_as_a_config_validation_error(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("exc", "match"),
+    [
+        (ValueError("Unsupported config key(s) under sim: ['typo']"), "Unsupported config key"),
+        (FileNotFoundError("personas.json"), "personas.json"),
+    ],
+)
+def test_validation_failures_are_wrapped_as_a_config_validation_error(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception, match: str
 ) -> None:
-    with pytest.raises(session.ConfigValidationError, match="Unsupported config key"):
-        _validate_only(monkeypatch, ValueError("Unsupported config key(s) under sim: ['typo']"))
-
-
-def test_missing_data_file_is_wrapped_as_a_config_validation_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with pytest.raises(session.ConfigValidationError, match="personas.json"):
-        _validate_only(monkeypatch, FileNotFoundError("personas.json"))
+    with pytest.raises(session.ConfigValidationError, match=match):
+        _validate_only(monkeypatch, exc)
 
 
 def test_validator_internal_bug_keeps_its_own_exception(monkeypatch: pytest.MonkeyPatch) -> None:

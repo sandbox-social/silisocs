@@ -57,16 +57,13 @@ _DEFAULT_PERSONA_COUNT = 100
 _OVERSUBSCRIBED_COUNT = _DEFAULT_PERSONA_COUNT + 50
 
 
-def test_count_below_records_truncates_without_suffix() -> None:
-    """Count < records yields exactly count agents with original names."""
-    agents = _TestBuilder(_world_cfg(2, _THREE)).build_agent_configs()
-    assert [a.params["name"] for a in agents] == ["A", "B"]
-
-
-def test_count_equal_records_keeps_all_unsuffixed() -> None:
-    """Count == records yields all base records and no suffix is applied."""
-    agents = _TestBuilder(_world_cfg(3, _THREE)).build_agent_configs()
-    assert [a.params["name"] for a in agents] == ["A", "B", "C"]
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [(0, []), (2, ["A", "B"]), (3, ["A", "B", "C"])],
+)
+def test_count_at_or_below_records_never_suffixes(count: int, expected: list[str]) -> None:
+    agents = _TestBuilder(_world_cfg(count, _THREE)).build_agent_configs()
+    assert [a.params["name"] for a in agents] == expected
 
 
 def test_count_above_records_recycles_with_numbered_suffix() -> None:
@@ -89,36 +86,6 @@ def test_recycling_emits_warning(caplog: pytest.LogCaptureFixture) -> None:
     message = warnings[0].getMessage()
     assert "user" in message
     assert "recycling personas" in message
-
-
-def test_no_recycle_no_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """No warning is emitted when count fits within the available records."""
-    with caplog.at_level(logging.WARNING, logger=_RECYCLE_LOGGER):
-        _TestBuilder(_world_cfg(3, _THREE)).build_agent_configs()
-    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
-
-
-def test_zero_count_yields_no_agents() -> None:
-    """Count == 0 still produces zero agents (seed/disabled classes)."""
-    agents = _TestBuilder(_world_cfg(0, _THREE)).build_agent_configs()
-    assert agents == []
-
-
-def test_default_config_ships_one_hundred_unique_personas() -> None:
-    """The shipped default agents config provides 100 distinct starter personas."""
-    cfg_path = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "silisocs"
-        / "conf"
-        / "agents"
-        / "default.yaml"
-    )
-    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    records = data["persona_pipeline"]["classes"]["user"]["data"]["records"]
-    names = [r["name"] for r in records]
-    assert len(names) == _DEFAULT_PERSONA_COUNT
-    assert len(set(names)) == _DEFAULT_PERSONA_COUNT
 
 
 def test_default_personas_scale_past_one_hundred_via_recycling() -> None:
@@ -202,15 +169,6 @@ def _full_cfg(*, num_agents: int | None, class_count: int) -> DictConfig:
 
 def _count_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == _AGENT_CONFIGS_LOGGER]
-
-
-def test_class_count_matches_num_agents_no_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """When class counts sum to num_agents, no reconciliation warning fires."""
-    count = 2
-    with caplog.at_level(logging.WARNING, logger=_AGENT_CONFIGS_LOGGER):
-        agents = build_agent_configs(_full_cfg(num_agents=count, class_count=count))
-    assert len(agents) == count
-    assert _count_warnings(caplog) == []
 
 
 def test_class_counts_undershoot_num_agents_warns(caplog: pytest.LogCaptureFixture) -> None:

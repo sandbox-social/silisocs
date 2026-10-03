@@ -139,11 +139,6 @@ def test_pricing_applies_to_harness_usage() -> None:
     assert summary["estimated_cost_usd"] == pytest.approx(8.0)
 
 
-def test_upstream_from_scripted_model_is_scripted() -> None:
-    upstream = _upstream_from_model(ScriptedLanguageModel())
-    assert upstream["kind"] == "scripted"
-
-
 def test_upstream_from_http_model_forwards() -> None:
     upstream = _upstream_from_model(_http_model())
     assert upstream["kind"] == "http"

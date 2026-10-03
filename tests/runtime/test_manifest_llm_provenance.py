@@ -33,26 +33,16 @@ def test_resolved_llm_provider_mirrors_the_model_factory(llm: dict, expected: st
     assert _resolved_llm_provider(cfg) == expected
 
 
-def test_manifest_carries_llm_provider_alongside_llm_name(tmp_path) -> None:
-    manifest = build_run_manifest(
-        output_dir=tmp_path,
-        status="success",
-        meta={"llm_name": "gpt-4o-mini", "llm_provider": "scripted", "scenario": "demo"},
-        counters={},
-    )
+@pytest.mark.parametrize(
+    ("meta", "expected"),
+    [
+        ({"llm_name": "gpt-4o-mini", "llm_provider": "scripted", "scenario": "demo"}, "scripted"),
+        # Older runs have no `llm_provider` meta; the field is present and null.
+        ({"llm_name": "gpt-4o-mini"}, None),
+    ],
+)
+def test_manifest_carries_llm_provider_alongside_llm_name(tmp_path, meta, expected) -> None:
+    manifest = build_run_manifest(output_dir=tmp_path, status="success", meta=meta, counters={})
 
     assert manifest["llm_name"] == "gpt-4o-mini"
-    assert manifest["llm_provider"] == "scripted"
-
-
-def test_manifest_llm_provider_is_none_when_unrecorded(tmp_path) -> None:
-    """Older runs have no `llm_provider` meta; the field is present and null."""
-    manifest = build_run_manifest(
-        output_dir=tmp_path,
-        status="success",
-        meta={"llm_name": "gpt-4o-mini"},
-        counters={},
-    )
-
-    assert "llm_provider" in manifest
-    assert manifest["llm_provider"] is None
+    assert manifest["llm_provider"] == expected

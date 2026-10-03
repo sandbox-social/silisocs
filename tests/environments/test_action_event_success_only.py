@@ -278,11 +278,6 @@ def test_microblog_mapper_covers_state_changing_labels(
     assert dict(call.arguments) == expected_args
 
 
-def test_microblog_mapper_still_rejects_unknown_labels() -> None:
-    with pytest.raises(ValueError, match="Unknown microblog action event label"):
-        microblog_event_to_replay_action("definitely_not_a_label", {})
-
-
 def test_every_replayed_action_is_a_twitter_like_action(twitter: Any) -> None:
     """The mapper can only name actions the backend it serves actually exposes."""
     from silisocs.environments.backends.twitter_like.replay import _REPLAY

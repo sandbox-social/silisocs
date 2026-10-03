@@ -46,7 +46,11 @@ def test_twitter_like_app_checkpoint_state_restores_sqlite_backend(tmp_path) -> 
     restored.shutdown()
 
 
-def test_twitter_timeline_oracle_pure_recsys_twitter(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("recsys_type", "expected"),
+    [("twitter", "twitter-recsys-post"), ("twhin", "twhin-recsys-post")],
+)
+def test_twitter_timeline_oracle_pure_recsys(tmp_path, recsys_type, expected) -> None:
     platform = TwitterLikePlatform(
         db_path=str(tmp_path / "twitter_recsys_twitter.db"), use_queue=False
     )
@@ -70,40 +74,10 @@ def test_twitter_timeline_oracle_pure_recsys_twitter(tmp_path) -> None:
         )
         conn.commit()
 
-    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type="twitter")
+    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type=recsys_type)
     contents = [post["content"] for post in timeline]
 
-    assert contents == ["twitter-recsys-post"]
-
-
-def test_twitter_timeline_oracle_pure_recsys_twhin(tmp_path) -> None:
-    platform = TwitterLikePlatform(
-        db_path=str(tmp_path / "twitter_recsys_twhin.db"), use_queue=False
-    )
-
-    platform.create_user("alice")
-    platform.create_user("bob")
-    first_post_id = platform.create_post("bob", "twitter-recsys-post")
-    second_post_id = platform.create_post("bob", "twhin-recsys-post")
-
-    alice_id = platform.get_user_id("alice")
-    assert alice_id is not None
-
-    with platform.get_connection() as conn:
-        conn.execute(
-            "INSERT INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-            (alice_id, first_post_id, "twitter"),
-        )
-        conn.execute(
-            "INSERT INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-            (alice_id, second_post_id, "twhin"),
-        )
-        conn.commit()
-
-    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type="twhin")
-    contents = [post["content"] for post in timeline]
-
-    assert contents == ["twhin-recsys-post"]
+    assert contents == [expected]
 
 
 def test_reddit_timeline_oracle_follower_chronological_matches_expected_posts(tmp_path) -> None:
@@ -155,7 +129,11 @@ def test_reddit_like_app_checkpoint_state_restores_sqlite_backend(tmp_path) -> N
     restored.shutdown()
 
 
-def test_reddit_timeline_oracle_pure_recsys_reddit(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("recsys_type", "expected"),
+    [("reddit", "reddit-recsys-post"), ("twhin", "twhin-recsys-post")],
+)
+def test_reddit_timeline_oracle_pure_recsys(tmp_path, recsys_type, expected) -> None:
     platform = RedditLikePlatform(
         db_path=str(tmp_path / "reddit_recsys_reddit.db"), use_queue=False
     )
@@ -181,40 +159,10 @@ def test_reddit_timeline_oracle_pure_recsys_reddit(tmp_path) -> None:
         )
         conn.commit()
 
-    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type="reddit")
+    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type=recsys_type)
     contents = [post["content"] for post in timeline]
 
-    assert contents == ["reddit-recsys-post"]
-
-
-def test_reddit_timeline_oracle_pure_recsys_twhin(tmp_path) -> None:
-    platform = RedditLikePlatform(db_path=str(tmp_path / "reddit_recsys_twhin.db"), use_queue=False)
-
-    platform.create_user("alice")
-    platform.create_user("bob")
-    platform.create_subreddit("general", "General discussion")
-
-    first_post_id = platform.create_post("bob", "general", "rec-1", "reddit-recsys-post")
-    second_post_id = platform.create_post("bob", "general", "rec-2", "twhin-recsys-post")
-
-    alice_id = platform.get_user_id("alice")
-    assert alice_id is not None
-
-    with platform.get_connection() as conn:
-        conn.execute(
-            "INSERT INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-            (alice_id, first_post_id, "reddit"),
-        )
-        conn.execute(
-            "INSERT INTO recommendations (user_id, post_id, recsys_type) VALUES (?, ?, ?)",
-            (alice_id, second_post_id, "twhin"),
-        )
-        conn.commit()
-
-    timeline = platform.get_timeline("pure_recsys", "alice", limit=10, recsys_type="twhin")
-    contents = [post["content"] for post in timeline]
-
-    assert contents == ["twhin-recsys-post"]
+    assert contents == [expected]
 
 
 def test_reddit_recsys_update_computes_and_persists_recommendations(tmp_path) -> None:

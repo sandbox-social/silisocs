@@ -6,6 +6,7 @@ interpolations still to resolve; agents must receive the finished text.
 
 from __future__ import annotations
 
+import pytest
 from omegaconf import OmegaConf
 
 from silisocs.runtime.construction.agent_builders.common import (
@@ -33,17 +34,19 @@ def test_a_config_list_becomes_one_resolved_memory_per_entry():
     ]
 
 
-def test_a_config_block_string_splits_into_lines():
-    memories = _select({"agents": {"shared": "first line\nsecond line\n"}}, "agents.shared")
-    assert _normalize_memories(memories) == ["first line", "second line"]
-
-
-def test_a_config_string_resolves_its_interpolation():
-    memories = _select(
-        {"event": {"context": "Resolved."}, "agents": {"shared": "${event.context}"}},
-        "agents.shared",
-    )
-    assert _normalize_memories(memories) == ["Resolved."]
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"agents": {"shared": "first line\nsecond line\n"}}, ["first line", "second line"]),
+        (
+            {"event": {"context": "Resolved."}, "agents": {"shared": "${event.context}"}},
+            ["Resolved."],
+        ),
+    ],
+    ids=["block_string_splits", "interpolation_resolves"],
+)
+def test_a_config_string_is_resolved_and_split_into_memories(data, expected):
+    assert _normalize_memories(_select(data, "agents.shared")) == expected
 
 
 def test_plain_python_values_and_blanks_are_unchanged():

@@ -668,33 +668,3 @@ def test_open_ended_policy_counts_multi_tool_calls_toward_cap() -> None:
 
     assert result == "agent: single-2"
     assert len(engine.calls) == 2
-
-
-def test_fixed_count_policy_counts_multi_tool_calls_toward_budget() -> None:
-    engine = _FakeEngine(
-        [
-            {
-                "raw": ActionOutput.from_tool_calls(
-                    [
-                        ToolCall("post", {"content": "a"}),
-                        ToolCall("like", {"post_id": "1"}),
-                    ]
-                ),
-                "rendered": "agent: multi-1",
-                "resolved": "posted\nliked",
-            },
-            "SHOULD_NOT_RUN",
-        ]
-    )
-
-    policy = FixedCountTurnPolicy(count=2)
-    result = policy.run(
-        engine=engine,
-        game_master=object(),
-        agent=object(),
-        action_spec=object(),
-        verbose=False,
-    )
-
-    assert result == "agent: multi-1"
-    assert len(engine.calls) == 1

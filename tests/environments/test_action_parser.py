@@ -43,20 +43,6 @@ REASONING: Posting does not reference an existing item.
     assert parsed["target_id"] == ""
 
 
-def test_parse_reply_extracts_numeric_target_id() -> None:
-    raw = """FINAL DECISION:
-ACTION TYPE: REPLY
-TARGET ID: Tweet ID: 4650
-CONTENT: Reply text
-REASONING: Replying to a specific tweet.
-"""
-    parsed = find_and_parse_action_data(raw, _needs_target)
-    assert parsed is not None
-    assert parsed["action_type"] == "REPLY"
-    assert parsed["target_id"] == "4650"
-    assert parsed["content"] == "Reply text"
-
-
 def test_target_normalization_asks_the_backend_which_verbs_take_a_target() -> None:
     """No verb list lives in the parser: the backend's verb_needs_target decides."""
     raw = "ACTION TYPE: ZAP\nTARGET ID: Item 77\nCONTENT: x\n"

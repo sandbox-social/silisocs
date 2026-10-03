@@ -77,20 +77,19 @@ def _base_cfg(processing_mode: str):
     )
 
 
-def test_build_runtime_initializer_supports_raw_memory() -> None:
-    from silisocs.initialization.agents import RawMemoryAgentInitializer, build_agent_initializer
+@pytest.mark.parametrize(
+    ("built_in", "class_name"),
+    [
+        ("raw_memory", "RawMemoryAgentInitializer"),
+        ("formative_memory", "FormativeAgentInitializer"),
+    ],
+)
+def test_build_runtime_initializer_supports_memory_kinds(built_in: str, class_name: str) -> None:
+    from silisocs.initialization import agents as init_agents
 
-    initializer = build_agent_initializer({"built_in": "raw_memory"})
+    initializer = init_agents.build_agent_initializer({"built_in": built_in})
 
-    assert isinstance(initializer, RawMemoryAgentInitializer)
-
-
-def test_build_runtime_initializer_supports_formative_memory() -> None:
-    from silisocs.initialization.agents import FormativeAgentInitializer, build_agent_initializer
-
-    initializer = build_agent_initializer({"built_in": "formative_memory"})
-
-    assert isinstance(initializer, FormativeAgentInitializer)
+    assert isinstance(initializer, getattr(init_agents, class_name))
 
 
 def test_runtime_initializer_rejects_old_top_level_memory_alias() -> None:
@@ -108,51 +107,46 @@ def test_build_game_masters_returns_only_environment_gms() -> None:
     assert [gm.role.value for gm in game_masters] == ["game_master"]
 
 
-def test_processing_mode_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_processing_mode(cfg) -> None:
     cfg.agents.persona_pipeline.processing_mode = "raw"
 
-    with pytest.raises(ValueError, match="processing_mode"):
-        _validated_build(cfg)
 
-
-def test_old_env_seed_posts_config_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_seed_posts(cfg) -> None:
     cfg.env.seed_posts = {"type": "none"}
 
-    with pytest.raises(ValueError, match="seed_posts"):
-        _validated_build(cfg)
 
-
-def test_old_gm_initializer_config_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_gm_initializer(cfg) -> None:
     cfg.env.gm.components.initializer = {"built_in": "backend_default"}
 
-    with pytest.raises(ValueError, match="initializer"):
-        _validated_build(cfg)
 
-
-def test_unknown_env_structure_key_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_unknown_env_key(cfg) -> None:
     cfg.env.extra = {"backend": {"type": "twitter_like"}}
 
-    with pytest.raises(ValueError, match="extra"):
-        _validated_build(cfg)
 
-
-def test_old_env_backend_config_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_env_backend(cfg) -> None:
     cfg.env.backend = {"type": "twitter_like"}
 
-    with pytest.raises(ValueError, match="backend"):
-        _validated_build(cfg)
 
-
-def test_old_env_app_config_is_rejected() -> None:
-    cfg = _base_cfg("raw")
+def _set_env_app(cfg) -> None:
     cfg.env.app = {"class_path": "tests.fake.App", "params": {}}
 
-    with pytest.raises(ValueError, match="app"):
+
+@pytest.mark.parametrize(
+    ("mutate", "key"),
+    [
+        (_set_processing_mode, "processing_mode"),
+        (_set_seed_posts, "seed_posts"),
+        (_set_gm_initializer, "initializer"),
+        (_set_unknown_env_key, "extra"),
+        (_set_env_backend, "backend"),
+        (_set_env_app, "app"),
+    ],
+)
+def test_removed_or_unknown_config_shapes_are_rejected(mutate, key: str) -> None:
+    cfg = _base_cfg("raw")
+    mutate(cfg)
+
+    with pytest.raises(ValueError, match=key):
         _validated_build(cfg)
 
 

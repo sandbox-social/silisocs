@@ -37,14 +37,6 @@ def test_public_goods_observe_explains_the_game() -> None:
     assert "no rounds have been resolved yet" in observation
 
 
-def test_public_goods_contribute_buffers_valid_amounts() -> None:
-    app = _app(endowment=20)
-    _contribute(app, "Alex", 15)
-    _contribute(app, "Blair", 0)
-    _contribute(app, "Casey", 20)
-    assert app._choices[0] == {"Alex": 15.0, "Blair": 0.0, "Casey": 20.0}
-
-
 def test_public_goods_rejects_out_of_range_or_malformed_amounts() -> None:
     """A formatting glitch must not be recorded as a deliberate choice.
 

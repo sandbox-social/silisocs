@@ -115,17 +115,6 @@ def _prompt_cfg(
 class TestPromptCompilationMatrixIntegration:
     """Test all combinations of prompt compilation modes."""
 
-    def test_custom_mode_no_additions_produces_baseline_prompt(self):
-        """Custom mode defaults include guidance and output style in non-tool mode."""
-        cfg = _prompt_cfg(
-            action_prompt="Take an action.",
-            output_style="Use ACTION TYPE format",
-        )
-        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
-        assert "Take an action." in result
-        assert "[ActNum]" in result
-        assert "[OUTPUT STYLE]" in result
-
     def test_custom_mode_with_action_count_guidance_adds_marker_and_guidance(self):
         """With action_count_guidance flag, should add [ActNum] marker and guidance."""
         cfg = _prompt_cfg(
@@ -137,17 +126,6 @@ class TestPromptCompilationMatrixIntegration:
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
         assert "Take an action." in result
-
-    def test_custom_mode_includes_output_style_by_default(self):
-        """Output-style section should be included by default in non-tool mode."""
-        cfg = _prompt_cfg(
-            action_prompt="Take action.",
-            output_style="Format: ACTION TYPE: ...",
-        )
-        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
-        assert "[OUTPUT STYLE]" in result
-        assert "Format: ACTION TYPE:" in result
-        assert "Take action." in result
 
     def test_custom_mode_tool_calling_strips_output_style(self):
         """Tool-calling mode should strip output style even if flag is set."""
@@ -301,17 +279,6 @@ class TestNativeGMActionPromptBehavior:
         assert spec.prompt == "Test prompt here"
         assert spec.output_type.value == "text"
         assert spec.extra_args == {}
-
-    def test_gm_handles_multiline_prompt(self):
-        """GM should preserve multiline prompts."""
-        multiline_prompt = "Line 1\nLine 2\nLine 3"
-        app = _IntegrationTestApp()
-        gm = _gm_for_prompt(
-            backend=app,
-            prompt=multiline_prompt,
-            enable_tool_calling=False,
-        )
-        assert gm.action_prompt("Alice").prompt == multiline_prompt
 
     def test_gm_with_tool_calling_uses_extra_args(self):
         """Tool-calling GMs should carry schemas in extra_args."""

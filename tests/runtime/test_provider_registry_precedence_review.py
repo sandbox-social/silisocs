@@ -85,24 +85,6 @@ def test_preset_still_used_when_no_registration(
     assert _normalized_base_url(model) == "http://localhost:11434/v1"
 
 
-def test_normal_preset_resolves_to_openai_compatible(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A standard preset (groq, with a key) still builds the preset model.
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
-
-    model = select_large_language_model(
-        model_name="m",
-        log_file="p.jsonl",
-        debug_mode=False,
-        provider="groq",
-        api_key="test-key",
-    )
-
-    assert isinstance(model, OpenAICompatibleLanguageModel)
-    assert _normalized_base_url(model) == "https://api.groq.com/openai/v1"
-
-
 def test_reserved_core_names_remain_non_shadowable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

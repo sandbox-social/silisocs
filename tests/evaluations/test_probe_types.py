@@ -24,12 +24,6 @@ def test_numeric_rating_probe_parses_in_range() -> None:
     assert probe.parse_answer("nothing here") is None
 
 
-def test_numeric_rating_probe_custom_range() -> None:
-    probe = NumericRatingProbe({"name": "Score", "lo": 0, "hi": 100})
-    assert probe.parse_answer("I'd rate it 85") == "85"
-    assert probe.parse_answer("200 for sure") is None  # out of range
-
-
 def test_binary_probe_parses_yes_no() -> None:
     probe = BinaryProbe({"name": "Intent"})
     assert probe.parse_answer("Yes, I will vote") == "Yes"

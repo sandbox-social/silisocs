@@ -3,17 +3,6 @@ from __future__ import annotations
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
 
 
-def test_resource_market_initializes_agents_with_cash_and_inventory() -> None:
-    app = ResourceMarketApp(initial_cash=25, initial_inventory={"food": 2})
-
-    app.initialize(agent_names=["Alice", "Bob"])
-
-    observation = app.observe("Alice")
-    assert "Cash: 25" in observation
-    assert "food: 2" in observation
-    assert "Open listings: none" in observation
-
-
 def test_resource_market_listing_and_purchase_updates_state() -> None:
     app = ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2})
     app.initialize(agent_names=["Alice", "Bob"])

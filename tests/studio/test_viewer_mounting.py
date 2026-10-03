@@ -143,9 +143,12 @@ def test_an_unknown_capability_does_no_work_at_all(tmp_path, monkeypatch):
     def forbidden(*_args, **_kwargs):
         raise AssertionError("resolved a viewer for an unminted capability")
 
+    # Build the app first: its routers bind these names at import, and a patch
+    # active during that first import would leak into later tests.
+    app = _app(tmp_path)
     monkeypatch.setattr(viewers_module, "run_viewers", forbidden)
     monkeypatch.setattr(viewers_module, "load_viewer_factory", forbidden)
-    anonymous = TestClient(_app(tmp_path), base_url="http://127.0.0.1")
+    anonymous = TestClient(app, base_url="http://127.0.0.1")
 
     for path in ("/viewers/deadbeef/demo/run-1/twitter_like/", "/viewers/x/", "/viewers/"):
         assert anonymous.get(path).status_code == 404, path

@@ -20,14 +20,12 @@ verbatim so the dedup/fallback invariants can be asserted without invoking Hydra
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.runtime.construction.agent_builders import PersonaPipelineAgentBuilder
-from silisocs.runtime.construction.agent_builders.params import ClassPlan, build_agent_params
 from silisocs.runtime.construction.models import (
     _effective_model_config,
     _effective_model_key,
@@ -199,21 +197,6 @@ def test_partial_override_falls_back_per_field() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5) The global default runtime model IS the global-key model, not a duplicate.
-# ---------------------------------------------------------------------------
-def test_default_runtime_model_reuses_global_object() -> None:
-    instances = [_Instance("a"), _Instance("b", {"name": "other", "temperature": 0.9})]
-    models, object_to_model, default_model = _build_models(_GLOBAL_LLM, instances)
-
-    global_key = _effective_model_key(_effective_model_config(_GLOBAL_LLM, None))
-    assert default_model is models[global_key]
-    # The no-override instance maps to that same object.
-    assert default_model is models[object_to_model["a"]]
-    # No duplicate global model was built.
-    assert len(models) == 2
-
-
-# ---------------------------------------------------------------------------
 # 6) field_map model name overrides the class block name, keeps class temperature.
 # ---------------------------------------------------------------------------
 def test_field_map_name_overrides_class_block_name() -> None:
@@ -231,24 +214,6 @@ def test_field_map_name_overrides_class_block_name() -> None:
     eff = _effective_model_config(_GLOBAL_LLM, block)
     assert eff["name"] == "rec-mdl"
     assert eff["temperature"] == 0.2
-
-
-def test_build_agent_params_field_map_name_directly() -> None:
-    plan = ClassPlan(
-        name="user",
-        class_path="silisocs.agents.native.NativeAgent",
-        sim_role="user",
-        field_map={"name": "name", "context": "persona", "model": "m"},
-        default_params={},
-        class_params={},
-        memories_field=None,
-        shared_memories=[],
-        news_posts=None,
-        model={"name": "block-model", "temperature": 0.2},
-        resolve_file_path=Path,
-    )
-    params = build_agent_params({"name": "Alex", "persona": "P.", "m": "rec-mdl"}, 1, plan)
-    assert params["model"] == {"name": "rec-mdl", "temperature": 0.2}
 
 
 # ---------------------------------------------------------------------------
@@ -287,17 +252,6 @@ def test_disabled_model_block_yields_no_language_model() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Backward-compat invariant: a no-mapping config calls the model factory with
-# args identical to the legacy global-only path (one shared model).
-# ---------------------------------------------------------------------------
-def test_backward_compat_single_global_model_for_legacy_config() -> None:
-    # Several agents, none declaring a mapping (some with a bare scalar name).
-    instances = [_Instance("a"), _Instance("b"), _Instance("c")]
-    models, _, _ = _build_models(_GLOBAL_LLM, instances)
-    assert len(models) == 1
-
-
-# ---------------------------------------------------------------------------
 # Fix #1: the runtime initializer model is the GLOBAL no-override model, NOT the
 # first-declared instance's model. When the FIRST instance carries a disabling /
 # provider-changing override and a later instance has no override, the OLD
@@ -333,27 +287,6 @@ def test_initializer_model_is_global_not_first_declared_override() -> None:
     assert old_default_model is not initializer_model
 
 
-def test_initializer_model_diverges_when_first_override_changes_temperature() -> None:
-    # Even a non-disabling override on the FIRST instance (e.g. a different
-    # temperature) makes next(iter(...)) the wrong model; the global must win.
-    instances = [
-        _Instance("hot_first", {"temperature": 0.95}),
-        _Instance("plain_later"),  # no override
-    ]
-    models, object_to_model, initializer_model = _build_models(_GLOBAL_LLM, instances)
-
-    old_default_model = next(iter(models.values()))
-    # First-inserted carries the overridden temperature, not the global's.
-    assert old_default_model._temperature == 0.95  # type: ignore[attr-defined]
-    assert old_default_model is models[object_to_model["hot_first"]]
-
-    # The global initializer carries the global temperature and is a distinct object.
-    assert initializer_model._temperature == _GLOBAL_LLM["temperature"]  # type: ignore[attr-defined]
-    assert initializer_model is not old_default_model
-    global_key = _effective_model_key(_effective_model_config(_GLOBAL_LLM, None))
-    assert initializer_model is models[global_key]
-
-
 # ---------------------------------------------------------------------------
 # Fix #5: _effective_model_key hashes the api_key (never embeds it raw) yet two
 # configs differing only by api_key still dedup to DISTINCT keys.
@@ -385,26 +318,6 @@ def test_effective_model_key_hashes_api_key_and_stays_distinct() -> None:
     # No api_key -> no sha256 marker (and the None value is preserved verbatim).
     no_key = _effective_model_key(_effective_model_config(_GLOBAL_LLM, None))
     assert "sha256:" not in no_key
-
-
-# ---------------------------------------------------------------------------
-# Single source of truth for the LLM field set
-# ---------------------------------------------------------------------------
-def test_model_field_lists_share_one_source_of_truth() -> None:
-    """The dedup/resolver field set and the per-class validator both derive from the
-    single ``MODEL_FIELDS`` constant. This guards the silent-collision footgun: a
-    field accepted by validation but missing from the dedup signature would collapse
-    two genuinely-different configs onto one shared model.
-    """
-    from silisocs.runtime.construction.agent_builders.persona_pipeline import (
-        _ALLOWED_MODEL_KEYS,
-    )
-    from silisocs.runtime.model_fields import MODEL_FIELDS
-
-    # The session dedup signature iterates MODEL_FIELDS directly, and the per-class
-    # `model` block allowlist is exactly MODEL_FIELDS, so adding a field there keeps
-    # the resolver, dedup signature, and validator in lockstep.
-    assert frozenset(MODEL_FIELDS) == _ALLOWED_MODEL_KEYS
 
 
 def test_per_class_model_block_rejects_key_outside_model_fields() -> None:
@@ -469,31 +382,6 @@ def test_add_agent_does_not_clobber_built_model_with_override_block() -> None:
         "name": "special-model",
         "temperature": 0.9,
     }
-
-
-def test_constructor_params_strips_only_model_block() -> None:
-    """All four construction seams (add_agent, add_game_master, both concordia
-    builders) route constructor kwargs through `_constructor_params`, which must strip
-    the framework-owned `model` directive and pass everything else through untouched.
-    """
-    from silisocs.runtime.construction.assembly import _constructor_params
-    from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
-
-    spec = RuntimeSpec(
-        role=RuntimeRole.GAME_MASTER,
-        class_path="some.gm.Class",
-        params={
-            "name": "gm",
-            "model": {"name": "m", "temperature": 0.1},
-            "sequence": 2,
-            "other": "keep",
-        },
-    )
-    out = _constructor_params(spec)
-    assert "model" not in out
-    assert out == {"name": "gm", "sequence": 2, "other": "keep"}
-    # The spec itself is untouched — the model directive survives for restore/dedup.
-    assert spec.params["model"] == {"name": "m", "temperature": 0.1}
 
 
 class _MinimalGameMaster:

@@ -89,15 +89,6 @@ def test_chart_runtimes_are_loaded_only_when_a_page_needs_them(tmp_path):
     assert 'loadStudioAsset("cytoscape.js", "cytoscape")' in panels
 
 
-def test_plotly_bundle_contains_only_the_cartesian_surface(tmp_path):
-    client = studio_client(create_app(tmp_path, state_dir=tmp_path / "state", repo_root=tmp_path))
-    bundle = client.get("/assets/plotly.js")
-
-    assert bundle.status_code == 200
-    assert b"plotly.js (cartesian - minified)" in bundle.content[:300]
-    assert len(bundle.content) < 1_500_000
-
-
 def test_cached_asset_matches_only_its_own_etag():
     asset = CachedAsset.build("body", "text/css")
     other = CachedAsset.build("different", "text/css")

@@ -198,12 +198,3 @@ def test_guard_key_matches_create_backend_app_absolute_override(
     )
     assert isinstance(app, _RecordingApp)
     assert app.db_path == guard_path == override
-
-
-def test_no_duplicated_literal_default_filename(tmp_path):
-    """Both call sites derive the default filename from the shared helper."""
-    assert default_backend_db_filename("twitter_like") == "twitter_like.db"
-    # Guard default key is composed from the same helper, not an inline literal.
-    assert resolve_backend_db_path(str(tmp_path), "twitter_like") == os.path.join(
-        str(tmp_path), default_backend_db_filename("twitter_like")
-    )

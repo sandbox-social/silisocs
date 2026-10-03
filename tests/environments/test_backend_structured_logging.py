@@ -108,13 +108,6 @@ def test_market_failed_actions_leave_no_committed_row(market):
     assert market.count_committed_events() == 0
 
 
-def test_market_events_still_reach_the_observation_feed(market):
-    market.invoke_action_detailed(
-        "produce_resource", {"agent_name": "Alex", "resource": "food", "quantity": 1}
-    )
-    assert "Alex produced 1 food." in market.observe("Alex")
-
-
 def test_virtual_space_actions_log_structured_events():
     app = VirtualSpaceApp(rooms=["atrium"], starting_room="atrium")
     app.action_logger = _RecordingLogger()

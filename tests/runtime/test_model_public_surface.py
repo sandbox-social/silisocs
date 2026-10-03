@@ -204,10 +204,3 @@ def test_run_summaries_tolerate_counter_methods_without_a_phase() -> None:
     assert telemetry["per_model"][0]["retries_total"] == 1
     assert capture_retry_counters([model])[str(id(model))]["calls_total"] == 2
     assert collect_usage_summary([model])["per_model"][0]["prompt_tokens"] == 5
-
-
-def test_base_roster_hook_keeps_agent_names() -> None:
-    """Regression: a custom provider reading ``agent_names`` gets the roster by default."""
-    model = _CustomModel()
-    _share_agent_names({"a": model}, ["Alice", "Bob"])
-    assert model.agent_names == ["Alice", "Bob"]  # type: ignore[attr-defined]

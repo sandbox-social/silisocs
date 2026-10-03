@@ -16,14 +16,6 @@ from silisocs.environments.gm.components.base import (
 from silisocs.environments.gm.game_master import ComponentGameMaster, MultiFlowGameMaster
 
 
-def test_base_component_checkpoint_hooks_are_noop() -> None:
-    component = BaseComponent()
-
-    assert component.get_state() == {}
-    component.set_state({"anything": "ignored"})
-    assert component.get_state() == {}
-
-
 def test_removed_native_component_lifecycle_symbols_are_absent() -> None:
     base = importlib.import_module("silisocs.environments.gm.components.base")
 

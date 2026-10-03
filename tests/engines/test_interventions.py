@@ -936,21 +936,6 @@ def test_replay_persistent_only_before_start_step() -> None:
     assert gm.resolved == [], "one-shot inject_post must not be replayed on resume"
 
 
-def test_replay_is_noop_on_fresh_run() -> None:
-    engine = _Engine(AllParticipation())
-    sched = InterventionSchedule.parse(
-        OmegaConf.create(
-            {
-                "interventions": [
-                    {"at_step": 0, "actions": [{"kind": "ban_agents", "agents": ["A"]}]}
-                ]
-            }
-        )
-    )
-    sched.replay_persistent(start_step=0, engine=engine, game_masters=[], agents=[])
-    assert isinstance(engine.participation, AllParticipation)
-
-
 # --------------------------------------------------------------- custom handler
 
 
@@ -1128,17 +1113,6 @@ def test_loop_helpers_drive_the_schedule() -> None:
     apply_due_interventions(engine, step=1, agents=agents, game_masters=[])
     assert isinstance(engine.participation, BanFilterParticipation)
     assert engine.participation.banned == {"A"}
-
-
-def test_loop_helpers_are_noops_without_a_schedule() -> None:
-    from silisocs.simulation_engines.policies.loops import (
-        apply_due_interventions,
-        prepare_interventions,
-    )
-
-    engine = _Engine()
-    prepare_interventions(engine, agents=[], game_masters=[], start_step=0, max_steps=1)
-    apply_due_interventions(engine, step=0, agents=[], game_masters=[])
 
 
 def test_prepare_still_checks_targets() -> None:

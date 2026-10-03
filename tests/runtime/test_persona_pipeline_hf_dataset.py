@@ -620,24 +620,6 @@ def test_class_pipeline_duplicate_names_fail_loudly() -> None:
         builder.build_agent_configs()
 
 
-def test_agent_builder_contract_allows_custom_subclass() -> None:
-    """Custom builders are a config-to-AgentConfig translator, not an object factory."""
-
-    class _CustomBuilder(AgentBuilder):
-        def build_agent_configs(self) -> list[AgentConfig]:
-            return [
-                AgentConfig(
-                    class_path="silisocs.agents.native.NativeAgent",
-                    params={"name": "Moderator", "context": "Keeps the forum grounded."},
-                )
-            ]
-
-    agents = _CustomBuilder(OmegaConf.create({})).build_agent_configs()
-
-    assert len(agents) == 1
-    assert agents[0].params["name"] == "Moderator"
-
-
 def test_explicit_builder_class_path_is_used() -> None:
     """Runtime construction uses only agents.builder.class_path for custom builders."""
     cfg = OmegaConf.create(

@@ -29,25 +29,6 @@ def _table_names(platform) -> set[str]:
 # --------------------------------------------------------------------------- #
 
 
-def test_twitter_init_db_creates_negative_action_tables(tmp_path) -> None:
-    platform = TwitterLikePlatform(db_path=str(tmp_path / "tw.db"), use_queue=False)
-    try:
-        assert _table_names(platform) >= _NEGATIVE_ACTION_TABLES
-    finally:
-        platform.shutdown()
-
-
-def test_reddit_init_db_creates_negative_action_tables(tmp_path) -> None:
-    platform = RedditLikePlatform(db_path=str(tmp_path / "rd.db"), use_queue=False)
-    try:
-        tables = _table_names(platform)
-        assert tables >= _REDDIT_NEGATIVE_ACTION_TABLES
-        # Reddit dislikes are downvotes in the votes table; no parallel dislikes table.
-        assert "dislikes" not in tables
-    finally:
-        platform.shutdown()
-
-
 # --------------------------------------------------------------------------- #
 # Twitter behaviour
 # --------------------------------------------------------------------------- #

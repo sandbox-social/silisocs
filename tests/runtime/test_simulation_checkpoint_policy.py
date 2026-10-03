@@ -26,16 +26,6 @@ def _checkpoint_config(*, every_n_steps: Any, explicit_steps: Any) -> SimpleName
     )
 
 
-def test_checkpoint_policy_disabled_by_default() -> None:
-    assert (
-        should_save_checkpoint(
-            3,
-            _checkpoint_config(every_n_steps=None, explicit_steps=[]),
-        )
-        is False
-    )
-
-
 def test_checkpoint_policy_supports_every_n_and_explicit_steps() -> None:
     checkpoint_cfg = _checkpoint_config(every_n_steps=5, explicit_steps=[7, 11])
 
@@ -43,6 +33,11 @@ def test_checkpoint_policy_supports_every_n_and_explicit_steps() -> None:
     assert should_save_checkpoint(7, checkpoint_cfg) is True
     assert should_save_checkpoint(10, checkpoint_cfg) is True
     assert should_save_checkpoint(8, checkpoint_cfg) is False
+    # Off by default: neither schedule set means no saves.
+    assert (
+        should_save_checkpoint(3, _checkpoint_config(every_n_steps=None, explicit_steps=[]))
+        is False
+    )
 
 
 def test_save_checkpoint_writes_step_metadata(tmp_path) -> None:

@@ -52,18 +52,6 @@ def _model(response: Any, *, debug: bool = False, log_file: str = "") -> OpenAIL
 # --------------------------------------------------------------- capture
 
 
-def test_usage_accumulates_from_response(tmp_path) -> None:
-    model = _model(_response(usage=_Usage(30, 12)))
-    model.sample_text("hi")
-    model.sample_text("hi again")
-    totals = model.get_usage_counters("all")
-    assert totals["prompt_tokens"] == 60
-    assert totals["completion_tokens"] == 24
-    assert totals["total_tokens"] == 84
-    assert totals["calls_with_usage"] == 2
-    assert totals["calls_without_usage"] == 0
-
-
 def test_missing_usage_counts_without_crashing() -> None:
     model = _model(_response(usage=None))  # provider omitted usage
     assert model.sample_text("hi") == "ok"

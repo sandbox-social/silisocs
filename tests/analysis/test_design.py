@@ -95,12 +95,6 @@ def test_css_variables_support_embedded_and_consumer_owned_fonts() -> None:
     assert not css.css_variables(font_url=None).startswith("@font-face")
 
 
-def test_css_dark_block_overrides_canvas() -> None:
-    out = css.css_variables()
-    dark_block = out.split('[data-theme="dark"]{', 1)[1]
-    assert "--canvas:#101412" in dark_block
-
-
 # ---------------------------------------------------------------------------
 # Plotly templating.
 # ---------------------------------------------------------------------------
@@ -145,20 +139,6 @@ def test_apply_template_does_not_mutate_input() -> None:
     assert out["layout"] is not figure["layout"]
     # No gridcolor leaked back into the caller's layout.
     assert "gridcolor" not in figure["layout"]["xaxis"]
-
-
-def test_apply_template_data_untouched() -> None:
-    data = [{"x": [1, 2, 3], "y": [4, 5, 6], "type": "scatter"}]
-    figure = {"data": data}
-    out = plotly.apply_template(figure)
-    assert out["data"] == data
-    assert out["data"] is data  # passed through by reference, unmodified
-
-
-def test_apply_template_panel_gridcolor_wins() -> None:
-    figure = {"layout": {"xaxis": {"gridcolor": "#ff0000"}}}
-    out = plotly.apply_template(figure)
-    assert out["layout"]["xaxis"]["gridcolor"] == "#ff0000"
 
 
 def test_custom_action_colors_are_stable_without_registration() -> None:

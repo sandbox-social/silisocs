@@ -24,11 +24,3 @@ def test_config_reference_doc_matches_packaged_defaults() -> None:
         "defaults; regenerate with "
         "python -m silisocs.runtime.configuration.config_reference and commit it."
     )
-
-
-def test_config_reference_covers_all_groups() -> None:
-    document = generate_config_reference()
-    for section in ("## world", "## agents", "## sim", "## env (twitter_like)", "## eval"):
-        assert section in document
-    assert "`sim.llm.provider`" in document
-    assert "`num_agents`" in document

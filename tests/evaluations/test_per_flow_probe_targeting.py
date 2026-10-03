@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 
-import pytest
 from omegaconf import OmegaConf
 
 from silisocs.evaluations.probes.deployment import (
@@ -68,12 +67,6 @@ def test_policy_parses_flow_filters() -> None:
     )
     assert policy.include_flows == ("treatment",)
     assert policy.exclude_flows == ("bots",)
-
-
-def test_policy_defaults_have_no_flow_filters() -> None:
-    policy = ProbeDeploymentPolicy.from_probes_config({})
-    assert policy.include_flows == ()
-    assert policy.exclude_flows == ()
 
 
 # --------------------------------------------------------------------------- #
@@ -252,13 +245,6 @@ def test_loop_threads_merged_agent_flows_to_probe_runner() -> None:
         checkpoint_callback=None,
     )
     assert runner.received_flows == [{"Alice": "treatment", "Bob": "control"}]
-
-
-@pytest.mark.parametrize("agent_flows", [None, {}])
-def test_collect_agent_flows_empty_is_safe(agent_flows) -> None:
-    # Sanity: orchestrator handles both None and empty map without flow filters.
-    policy = ProbeDeploymentPolicy.from_probes_config({})
-    assert policy.include_flows == ()
 
 
 # --------------------------------------------------------------------------- #

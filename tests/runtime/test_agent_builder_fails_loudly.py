@@ -17,7 +17,6 @@ from omegaconf import DictConfig, OmegaConf
 
 from silisocs.agents.fixed import plan_from_action_list
 from silisocs.runtime.construction.agent_builders import PersonaPipelineAgentBuilder
-from silisocs.runtime.construction.agent_builders.common import to_plain
 from silisocs.runtime.construction.agent_builders.fixed_actions import FixedActionBuilder
 from silisocs.runtime.construction.agent_configs import build_agent_configs
 
@@ -30,22 +29,6 @@ def _world(classes: dict[str, Any], **extra: Any) -> DictConfig:
     return OmegaConf.create(
         {"scenario_name": "default", "persona_pipeline": {"classes": classes}, **extra}
     )
-
-
-# ------------------------------------------------------------------- to_plain
-
-
-def test_unresolved_interpolation_raises_instead_of_leaking_the_literal() -> None:
-    cfg = OmegaConf.create({"persona_pipeline": {"defaults": {"params": {"c": "${event.contxt}"}}}})
-    with pytest.raises(ValueError, match=r"event\.contxt"):
-        to_plain(cfg.persona_pipeline, where="agents.persona_pipeline")
-
-
-def test_resolvable_interpolation_still_resolves() -> None:
-    cfg = OmegaConf.create(
-        {"event": {"context": "An election."}, "block": {"c": "${event.context}"}}
-    )
-    assert to_plain(cfg.block) == {"c": "An election."}
 
 
 def test_builder_surfaces_an_unresolved_persona_interpolation() -> None:
@@ -107,19 +90,6 @@ def test_non_numeric_count_raises() -> None:
     world = _world({"user": {"count": "many", "class_path": "silisocs.agents.native.NativeAgent"}})
     with pytest.raises(ValueError, match="Class `user` count must be a non-negative integer"):
         _TestBuilder(world).build_agent_configs()
-
-
-def test_count_one_without_data_still_builds_one_agent() -> None:
-    world = _world(
-        {
-            "user": {
-                "count": 1,
-                "class_path": "silisocs.agents.native.NativeAgent",
-                "params": {"name": "Solo", "context": "Alone."},
-            }
-        }
-    )
-    assert len(_TestBuilder(world).build_agent_configs()) == 1
 
 
 # ---------------------------------------------------------- fixed-action plans

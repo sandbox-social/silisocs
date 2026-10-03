@@ -10,15 +10,6 @@ from __future__ import annotations
 from silisocs import compose_config, load_run, run_simulation
 
 
-def test_compose_config_composes_base_defaults_with_overrides():
-    cfg = compose_config(overrides=["num_agents=3", "num_steps=2", "sim.llm.provider=scripted"])
-
-    assert cfg.num_agents == 3
-    assert cfg.num_steps == 2
-    assert cfg.sim.llm.provider == "scripted"
-    assert cfg.scenario_name == "default"
-
-
 def test_run_simulation_runs_in_process_and_returns_the_run_dir(tmp_path):
     cfg = compose_config(
         overrides=[

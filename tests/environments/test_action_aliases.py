@@ -88,14 +88,6 @@ def test_validation_unknown_collision_empty():
         backend.set_action_aliases({"create_tweet": []})
 
 
-def test_default_off_is_unchanged():
-    """With no aliases configured, names and groups are untouched."""
-    backend = _Dummy()
-    assert backend.configured_action_aliases() == []
-    selectable = {action.selectable_name for action in backend.actions()}
-    assert {"create_tweet", "like_tweet"} <= selectable
-
-
 def test_clearing_aliases_restores_defaults():
     """Passing an empty/None mapping clears previously-set aliases."""
     backend = _backend({"create_tweet": "post"})

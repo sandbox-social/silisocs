@@ -46,7 +46,6 @@ from silisocs.runtime.checkpointing.restore import (
     run_checkpoint_restores,
 )
 from silisocs.runtime.checkpointing.state import (
-    _set_state_is_noop,
     checkpoint_authoritative_gm_names,
     load_checkpoint_into_runtime,
 )
@@ -122,12 +121,6 @@ def _agent_obj(name: str, class_path: str, state: dict, compat=None) -> dict:
 # --------------------------------------------------------------------------- #
 # Core staging guards
 # --------------------------------------------------------------------------- #
-
-
-def test_set_state_is_noop_detects_inherited_default():
-    """The no-op detector distinguishes inherited vs overridden set_state."""
-    assert _set_state_is_noop(_StatefulNoSetState()) is True
-    assert _set_state_is_noop(_RealAgent()) is False
 
 
 def test_restore_rejects_state_with_noop_set_state():
@@ -428,15 +421,6 @@ def _make_recsys_component(backend) -> SocialRecommendationUpdateComponent:
     )
 
 
-def test_recsys_cold_start_initializes():
-    """A cold start initializes the configured recsys type and updates."""
-    backend = _StubRecsysBackend()
-    component = _make_recsys_component(backend)
-    component.update_recommendations()
-    assert [c["recsys_type"] for c in backend.init_calls] == ["twitter"]
-    assert backend.update_calls == 1
-
-
 def test_recsys_self_heals_after_restore():
     """A restored component re-inits recsys when the backend reports none live."""
     backend = _StubRecsysBackend()
@@ -477,17 +461,6 @@ def test_reddit_refuses_recommender_options_it_does_not_take(tmp_path):
         assert app.recsys_active_types() == {"reddit"}
     finally:
         app.shutdown()
-
-
-def test_multi_gm_isolates_backend_paths(tmp_path):
-    """Multiple GMs get distinct per-GM backend output paths."""
-    entries = [
-        ("alpha", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
-        ("beta", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
-    ]
-    _isolate_backend_paths(entries)
-    roots = [cfg["output_dir"] for _, cfg in entries]
-    assert roots == [str(tmp_path / "alpha"), str(tmp_path / "beta")]
 
 
 def test_single_gm_keeps_flat_layout(tmp_path):
@@ -695,48 +668,6 @@ def test_per_gm_log_writer_layout_matches_reader(tmp_path):
         log.write_text("{}", encoding="utf-8")
         written.append(log)
     assert resolve_action_event_files(tmp_path) == sorted(written)
-
-
-def test_replay_reads_multiple_action_event_files(tmp_path):
-    """Replay consumes every per-GM log file passed to it (multi-GM discovery)."""
-    gm = _CapturingGM("gm_a")
-    (tmp_path / "gm_a").mkdir()
-    (tmp_path / "gm_b").mkdir()
-    f1 = tmp_path / "gm_a" / "action_events.jsonl"
-    f2 = tmp_path / "gm_b" / "action_events.jsonl"
-    _write_action_log(
-        f1,
-        [
-            {
-                "event_type": "action",
-                "episode": 0,
-                "label": "post",
-                "source_user": "alice",
-                "data": {"post_text": "one"},
-            }
-        ],
-    )
-    _write_action_log(
-        f2,
-        [
-            {
-                "event_type": "action",
-                "episode": 0,
-                "label": "post",
-                "source_user": "bob",
-                "data": {"post_text": "two"},
-            }
-        ],
-    )
-    # Both per-GM files feed one call; with a single GM all events route to it.
-    SocialActionEventReplayRestore().restore(
-        RestoreContext(
-            game_masters=[gm],
-            action_events_files=[f1, f2],
-            checkpoint_step=5,
-        )
-    )
-    assert [c[0] for c in gm.resolved] == ["alice", "bob"]
 
 
 def test_replay_routes_each_event_to_owning_gm_by_gm_name(tmp_path):

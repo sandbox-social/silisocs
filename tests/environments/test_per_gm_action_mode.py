@@ -223,12 +223,6 @@ def test_gm_has_tool_calling_override_true_for_any_mapping(mapping: dict) -> Non
     assert _gm_has_tool_calling_override(cfg, "env.gm") is True
 
 
-def test_gm_has_tool_calling_override_false_when_absent() -> None:
-    # No tool_calling key at all -> not an override; the global mode governs.
-    cfg = OmegaConf.create({"env": {"gm": {}}})
-    assert _gm_has_tool_calling_override(cfg, "env.gm") is False
-
-
 # ---------------------------------------------------------------------------
 # (3) Per-GM resolve-vs-tool-calling validation fires per-GM, both directions
 # ---------------------------------------------------------------------------

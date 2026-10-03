@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from omegaconf import OmegaConf
 
 from silisocs.runtime.construction.engines import build_engine
@@ -33,32 +34,26 @@ def _cfg(engine_preset: str):
     )
 
 
-def test_base_gm_with_base_engine() -> None:
-    """Base GM preset should pair with base engine preset."""
-    cfg = _cfg("base")
+_FLOW_GM = "silisocs.environments.gm.game_master.MultiFlowGameMaster"
+
+
+@pytest.mark.parametrize(
+    ("preset", "gm_class_path", "strategy"),
+    [
+        ("base", None, BaseStepStrategy),
+        ("flow", None, FlowStepStrategy),
+        ("base", _FLOW_GM, BaseStepStrategy),  # flow-routed GM chosen via env.gm.class_path
+    ],
+    ids=["base", "flow", "flow_gm_with_base_step"],
+)
+def test_gm_class_and_step_preset_build_the_matching_strategy(
+    preset: str, gm_class_path: str | None, strategy: type
+) -> None:
+    cfg = _cfg(preset)
+    if gm_class_path:
+        cfg.env.gm.class_path = gm_class_path
 
     engine = build_engine(cfg)
 
     assert isinstance(engine, RuntimeEngine)
-    assert isinstance(engine.step_strategy, BaseStepStrategy)
-
-
-def test_base_gm_with_flow_engine() -> None:
-    """Base GM preset should still work with flow engine preset."""
-    cfg = _cfg("flow")
-
-    engine = build_engine(cfg)
-
-    assert isinstance(engine, RuntimeEngine)
-    assert isinstance(engine.step_strategy, FlowStepStrategy)
-
-
-def test_shared_flow_gm_with_base_engine() -> None:
-    """Flow-routed GM class is selected directly in env.gm.class_path."""
-    cfg = _cfg("base")
-    cfg.env.gm.class_path = "silisocs.environments.gm.game_master.MultiFlowGameMaster"
-
-    engine = build_engine(cfg)
-
-    assert isinstance(engine, RuntimeEngine)
-    assert isinstance(engine.step_strategy, BaseStepStrategy)
+    assert isinstance(engine.step_strategy, strategy)

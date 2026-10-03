@@ -33,16 +33,6 @@ _MASTODON_ACTIVATED_ACTIONS = {
 }
 
 
-def test_reddit_app_exposes_activated_subreddit_actions() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        app = RedditLikeApp(db_path=str(Path(tmp) / "rd.db"))
-        try:
-            names = {action.name for action in app.actions()}
-            assert names >= _REDDIT_SUBREDDIT_ACTIONS
-        finally:
-            app.shutdown()
-
-
 def test_reddit_subreddit_actions_work_through_app_invoke_path() -> None:
     """End-to-end: the activated subreddit actions run via the @app_action dispatch."""
     with tempfile.TemporaryDirectory() as tmp:

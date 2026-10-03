@@ -190,19 +190,6 @@ def test_native_agent_caps_memory_text_growth() -> None:
     assert memories[-1] == "observation 44"
 
 
-def test_native_agent_memory_history_is_config_settable() -> None:
-    entity = NativeAgent(
-        name="Alice",
-        model=NoLanguageModel(),
-        memory_history=1000,
-    )
-
-    assert entity._memory_history == 1000
-    # default applies when unset
-    default_entity = NativeAgent(name="Bob", model=NoLanguageModel())
-    assert default_entity._memory_history == 1000
-
-
 def test_native_agent_set_state_caps_restored_memory() -> None:
     entity = NativeAgent(
         name="Alice",

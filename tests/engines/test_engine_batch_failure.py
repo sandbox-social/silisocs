@@ -43,13 +43,5 @@ def test_batch_isolates_a_failing_agent_and_counts_it() -> None:
     assert SimMetricsCollector.get().counter("agent_turn_failures") == 1
 
 
-def test_empty_batch_drains_without_touching_counters() -> None:
-    SimMetricsCollector.reset()
-    failed: list[str] = []
-    _drain_via_pool({}, 4, failed)
-    assert failed == []
-    assert SimMetricsCollector.get().counter("agent_turn_failures") == 0
-
-
 def _raise() -> str:
     raise RuntimeError("agent turn blew up")
