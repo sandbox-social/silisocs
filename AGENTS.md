@@ -31,7 +31,9 @@ Core runtime layers:
 - Entry point: `AgentBuilder.build_agent_configs()`
 
 ### 2. Agent Runtime Layer
-- `src/silisocs/agents/base_agent.py` — Abstract Agent interface
+- `src/silisocs/agents/base_agent.py` — Abstract Agent interface (shared
+  primitives beside it: `model_call.py` plans a model call, `history.py` keeps
+  observation history)
 - `src/silisocs/agents/native.py` — default LLM-backed native agent
 - `src/silisocs/agents/fixed.py` — deterministic fixed-action agent
 - Custom agents subclass `Agent`, accept a `LanguageModel`, implement
@@ -383,6 +385,7 @@ Every agent (whether Concordia-based or custom) must implement:
 
 ```python
 from silisocs.agents.base_agent import Agent
+from silisocs.runtime.types import ActionOutput
 
 class MyAgent(Agent):
     @property
@@ -394,11 +397,11 @@ class MyAgent(Agent):
         """Receive environment observation from the social app."""
         self._last_observation = observation
     
-    def act(self, action_spec) -> str:
+    def act(self, action_spec) -> ActionOutput:
         """Generate an action response given the action specification."""
-        # action_spec provides context and constraints
-        # Return format is determined by the resolve component (via YAML config)
-        return "some action response"
+        # action_spec provides context and constraints; the resolve component
+        # (config) decides how the text is interpreted.
+        return ActionOutput.from_text("some action response")
 ```
 
 The resolve component and agent's configuration determine the output format expected.
@@ -572,10 +575,10 @@ When using `sim.engine.turn_policy.built_in: open_ended`:
 
 Example:
 ```python
-def act(self, action_spec) -> str:
+def act(self, action_spec) -> ActionOutput:
     if self._done_for_this_step():
-        return "Finished action episode"
-    return self._next_action()
+        return ActionOutput.from_text("Finished action episode")
+    return ActionOutput.from_text(self._next_action())
 ```
 
 This mode works with any agent (Concordia or custom) that implements the basic interface.

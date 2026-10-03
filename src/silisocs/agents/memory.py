@@ -36,7 +36,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
-from silisocs.agents.base_agent import text_items
+from silisocs.agents.history import text_items
 from silisocs.runtime.class_loading import (
     build_slot,
     reject_unsupported_kwargs,

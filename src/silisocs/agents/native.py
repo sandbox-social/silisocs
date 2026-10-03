@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from silisocs.agents.base_agent import Agent, ObservationWindow, history_size, text_items
+from silisocs.agents.base_agent import Agent
+from silisocs.agents.history import ObservationWindow, history_size, text_items
 from silisocs.agents.memory import MemoryPolicy, MemoryPolicyFactory, WindowMemory
 from silisocs.initialization.context import AgentInitializationContext
 from silisocs.runtime.language_models import LanguageModel

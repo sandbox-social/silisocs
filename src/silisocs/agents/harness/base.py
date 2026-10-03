@@ -24,11 +24,12 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
-from silisocs.agents.base_agent import Agent, ObservationWindow, history_size
+from silisocs.agents.base_agent import Agent
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
+from silisocs.agents.history import ObservationWindow, history_size
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.text import typed_output_from_text
 from silisocs.runtime.types import (

@@ -22,7 +22,7 @@ from silisocs.adapters.concordia import (
     observation,
     prefab_lib,
 )
-from silisocs.agents.base_agent import history_size
+from silisocs.agents.history import history_size
 
 OBSERVATION_TO_MEMORY_KEY = "__observation_to_memory__"
 WORLD_CONTEXT_KEY = "__World Context__"

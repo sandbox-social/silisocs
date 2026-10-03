@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from silisocs.adapters.concordia.action_spec_parser import action_spec_parser
-from silisocs.agents.base_agent import Agent, plan_model_call
+from silisocs.agents.base_agent import Agent
+from silisocs.agents.model_call import plan_model_call
 from silisocs.runtime import language_models as language_model
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.text import parse_json_object, typed_output_from_text

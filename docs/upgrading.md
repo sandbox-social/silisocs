@@ -921,4 +921,8 @@ config keeps its behavior.
   `ConfigValidationError`, `RunInterrupted`, `CONF_DIR` and `PACKAGE_ROOT`.
 - **Persona builder.** `build_agent_params(record, idx, plan)` takes one
   `ClassPlan` instead of twelve positional settings.
+- **`base_agent.py` is the `Agent` interface.** The model-call planner moved to
+  `silisocs.agents.model_call` and the history primitives to
+  `silisocs.agents.history`; `base_agent` still re-exports `plan_model_call`,
+  `ModelCallPlan`, `ObservationWindow`, `history_size` and `text_items`.
 
