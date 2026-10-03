@@ -249,7 +249,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
         Otherwise a stale flag would suppress re-init and update_recommendations
         would silently no-op.
         """
-        recsys_types = self._extract_unique_recsys_types()
+        recsys_types = {self.default_recsys_type} if self.default_recsys_type else set()
         if not recsys_types:
             logger.debug(
                 "No recommendation algorithm configured for backend %s; "
@@ -317,13 +317,6 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
         # reconcile/init path is short-circuited and nothing is ever computed.
         if self.default_recsys_type:
             self._recsys_disabled = False
-
-    def _extract_unique_recsys_types(self) -> set[str]:
-        """Extract unique configured recommendation types."""
-        unique_types: set[str] = set()
-        if self.default_recsys_type:
-            unique_types.add(self.default_recsys_type)
-        return unique_types
 
     def get_state(self) -> dict[str, Any]:
         """Return serializable component state for checkpoints."""

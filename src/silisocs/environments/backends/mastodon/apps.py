@@ -9,7 +9,7 @@ exposes ``@app_action`` methods to the game master.
 import dataclasses
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -224,95 +224,98 @@ class SocialNetworkApp(SocialBackendApp):
                         f"did not commit: {message}"
                     )
 
-    def _replay_event_to_action(  # noqa: C901, PLR0911, PLR0912 - one branch per label
-        self, label: str, data: Mapping[str, Any]
-    ) -> ActionOutput | None:
+    def _replay_event_to_action(self, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
         """Map a committed Mastodon action event to a replayable action.
 
-        Every state-changing label replays. References to server-assigned toot
-        ids are remapped through ``_replay_id_map``; an unmapped reference is
-        skipped. Reads and ``init_*`` setup rows (redone by setup on resume)
-        return ``None``.
+        Every state-changing label replays through its family's mapper below.
+        References to server-assigned toot ids are remapped through
+        ``_replay_id_map``; an unmapped reference is skipped. Reads and ``init_*``
+        setup rows (redone by setup on resume) return ``None``.
         """
+        mapper = _REPLAY_MAPPERS.get(label)
+        return mapper(self, label, data) if mapper is not None else None
 
-        def call(name: str, **arguments: Any) -> ActionOutput:
-            return ActionOutput.from_tool_calls([ToolCall(name, arguments)])
+    def _replay_post(self, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
+        text = data.get("post_text") or data.get("status") or data.get("text")
+        if not text:
+            raise ValueError(f"Mastodon post event missing text: {data}")
+        arguments: dict[str, Any] = {"status": str(text)}
+        if label == "post_status":
+            for key in ("visibility", "spoiler_text"):
+                if data.get(key):
+                    arguments[key] = str(data[key])
+            if data.get("sensitive"):
+                arguments["sensitive"] = True
+            if _is_real_id(data.get("in_reply_to_id")):
+                parent = self._lookup_new_id(data["in_reply_to_id"])
+                if parent is None:
+                    return None
+                arguments["in_reply_to_id"] = parent
+        old_id = data.get("toot_id") or data.get("post_id")
+        self._pending_replay_old_id = str(old_id) if _is_real_id(old_id) else None
+        return _call("post_toot" if label == "post" else "post_status", **arguments)
 
-        if label in {"post", "post_status"}:
-            text = data.get("post_text") or data.get("status") or data.get("text")
-            if not text:
-                raise ValueError(f"Mastodon post event missing text: {data}")
-            arguments: dict[str, Any] = {"status": str(text)}
-            if label == "post_status":
-                for key in ("visibility", "spoiler_text"):
-                    if data.get(key):
-                        arguments[key] = str(data[key])
-                if data.get("sensitive"):
-                    arguments["sensitive"] = True
-                if _is_real_id(data.get("in_reply_to_id")):
-                    parent = self._lookup_new_id(data["in_reply_to_id"])
-                    if parent is None:
-                        return None
-                    arguments["in_reply_to_id"] = parent
-            old_id = data.get("toot_id") or data.get("post_id")
-            self._pending_replay_old_id = str(old_id) if _is_real_id(old_id) else None
-            return call("post_toot" if label == "post" else "post_status", **arguments)
-        if label in {"follow", "unfollow", "block_user", "unblock_user", "unmute_account"}:
-            target = data.get("target_user") or data.get("target") or data.get("user")
-            if not target:
-                raise ValueError(f"Mastodon {label} event missing target user: {data}")
-            name = f"{label}_user" if label in {"follow", "unfollow"} else label
-            return call(name, target_user=str(target))
-        if label == "mute_account":
-            return call(
-                "mute_account",
-                target_user=str(data["target_user"]),
-                notifications=bool(data.get("notifications", False)),
-                duration=int(data.get("duration") or 0),
+    def _replay_relationship(self, label: str, data: Mapping[str, Any]) -> ActionOutput:
+        target = data.get("target_user") or data.get("target") or data.get("user")
+        if not target:
+            raise ValueError(f"Mastodon {label} event missing target user: {data}")
+        name = f"{label}_user" if label in {"follow", "unfollow"} else label
+        return _call(name, target_user=str(target))
+
+    def _replay_mute(self, label: str, data: Mapping[str, Any]) -> ActionOutput:
+        return _call(
+            "mute_account",
+            target_user=str(data["target_user"]),
+            notifications=bool(data.get("notifications", False)),
+            duration=int(data.get("duration") or 0),
+        )
+
+    def _replay_direct_message(self, label: str, data: Mapping[str, Any]) -> ActionOutput:
+        return _call(
+            "send_direct_message",
+            target_user=str(data["target_user"]),
+            message=str(data["message"]),
+        )
+
+    def _replay_profile(self, label: str, data: Mapping[str, Any]) -> ActionOutput:
+        return _call("update_profile", bio=str(data.get("new_bio") or data.get("bio") or ""))
+
+    def _replay_reaction(self, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
+        new_id = self._remapped_toot_id(data)
+        if new_id is None:
+            return None
+        return _call("like_toot" if "like" in label else "boost_toot", toot_id=new_id)
+
+    def _replay_reply(self, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
+        text = data.get("post_text") or data.get("status") or data.get("text")
+        # The parent being answered lives under reply_to.toot_id; data.toot_id
+        # is the reply's *own* id (captured below for downstream references).
+        reply_to = data.get("reply_to")
+        parent_old = (
+            reply_to.get("toot_id")
+            if isinstance(reply_to, Mapping)
+            else (data.get("in_reply_to_id") or data.get("reply_to_id"))
+        )
+        parent_new = self._lookup_new_id(parent_old)
+        if parent_new is None or not text:
+            return None
+        own_old = data.get("toot_id")
+        self._pending_replay_old_id = str(own_old) if _is_real_id(own_old) else None
+        return _call("reply_to_toot", in_reply_to_id=parent_new, status=str(text))
+
+    def _replay_delete(self, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
+        if data.get("delete_all") or data.get("recent_count"):
+            return _call(
+                "delete_posts",
+                recent_count=int(data.get("recent_count") or 0),
+                delete_all=bool(data.get("delete_all")),
             )
-        if label == "send_direct_message":
-            return call(
-                "send_direct_message",
-                target_user=str(data["target_user"]),
-                message=str(data["message"]),
-            )
-        if label == "update_profile":
-            return call("update_profile", bio=str(data.get("new_bio") or data.get("bio") or ""))
-        if label in {"like", "like_toot", "boost", "boost_toot", "repost"}:
-            new_id = self._remapped_toot_id(data)
-            if new_id is None:
-                return None
-            return call("like_toot" if "like" in label else "boost_toot", toot_id=new_id)
-        if label in {"reply", "reply_to_toot"}:
-            text = data.get("post_text") or data.get("status") or data.get("text")
-            # The parent being answered lives under reply_to.toot_id; data.toot_id
-            # is the reply's *own* id (captured below for downstream references).
-            reply_to = data.get("reply_to")
-            parent_old = (
-                reply_to.get("toot_id")
-                if isinstance(reply_to, Mapping)
-                else (data.get("in_reply_to_id") or data.get("reply_to_id"))
-            )
-            parent_new = self._lookup_new_id(parent_old)
-            if parent_new is None or not text:
-                return None
-            own_old = data.get("toot_id")
-            self._pending_replay_old_id = str(own_old) if _is_real_id(own_old) else None
-            return call("reply_to_toot", in_reply_to_id=parent_new, status=str(text))
-        if label == "delete_posts":
-            if data.get("delete_all") or data.get("recent_count"):
-                return call(
-                    "delete_posts",
-                    recent_count=int(data.get("recent_count") or 0),
-                    delete_all=bool(data.get("delete_all")),
-                )
-            post_ids = [
-                new_id
-                for new_id in (self._lookup_new_id(pid) for pid in data.get("post_ids") or [])
-                if new_id is not None
-            ]
-            return call("delete_posts", post_ids=post_ids) if post_ids else None
-        return None
+        post_ids = [
+            new_id
+            for new_id in (self._lookup_new_id(pid) for pid in data.get("post_ids") or [])
+            if new_id is not None
+        ]
+        return _call("delete_posts", post_ids=post_ids) if post_ids else None
 
     def _remapped_toot_id(self, data: Mapping[str, Any]) -> str | None:
         """Return the new server id for a logged (old) toot id, or None to skip."""
@@ -969,3 +972,27 @@ class SocialNetworkApp(SocialBackendApp):
 
 
 # endregion
+
+
+def _call(name: str, **arguments: Any) -> ActionOutput:
+    return ActionOutput.from_tool_calls([ToolCall(name, arguments)])
+
+
+_ReplayMapper = Callable[[SocialNetworkApp, str, Mapping[str, Any]], ActionOutput | None]
+# Logged label -> the mapper that turns it back into an action (labels absent here,
+# such as reads and init_* setup rows, do not replay).
+_REPLAY_MAPPERS: dict[str, _ReplayMapper] = {
+    **dict.fromkeys(("post", "post_status"), SocialNetworkApp._replay_post),
+    **dict.fromkeys(
+        ("follow", "unfollow", "block_user", "unblock_user", "unmute_account"),
+        SocialNetworkApp._replay_relationship,
+    ),
+    "mute_account": SocialNetworkApp._replay_mute,
+    "send_direct_message": SocialNetworkApp._replay_direct_message,
+    "update_profile": SocialNetworkApp._replay_profile,
+    **dict.fromkeys(
+        ("like", "like_toot", "boost", "boost_toot", "repost"), SocialNetworkApp._replay_reaction
+    ),
+    **dict.fromkeys(("reply", "reply_to_toot"), SocialNetworkApp._replay_reply),
+    "delete_posts": SocialNetworkApp._replay_delete,
+}
