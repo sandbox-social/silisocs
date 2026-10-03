@@ -100,7 +100,7 @@ def backend_committed_nothing(game_master: Any) -> bool:
     a backend whose actions bypass invoke-layer auto-logging and never call
     ``BackendApp.log_event`` runs to completion and leaves every analysis panel blank.
     Shared by the run-end warning
-    (``session._warn_silent_backends``) and the persisted health block below so both
+    (``run_record.warn_silent_backends``) and the persisted health block below so both
     judge silence identically.
     """
     backend = getattr(game_master, "backend", None)

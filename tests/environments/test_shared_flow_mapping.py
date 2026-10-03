@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from silisocs.environments.gm.game_master import (
-    _build_flow_to_component_map,
+from silisocs.environments.gm.routing import (
+    build_flow_to_component_map as _build_flow_to_component_map,
 )
 
 

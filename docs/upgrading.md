@@ -897,4 +897,28 @@ config keeps its behavior.
   `event_semantics_for("<custom type>")` no longer reads a process-wide cache of
   backends built earlier; pass the class (`resolve_event_semantics(type, cls)`),
   as the run manifest and Studio already do.
+- **One `ObservationComponent`.** The observe helper base and the abstract base
+  are now one class (`gm.components.base.ObservationComponent`, still importable
+  from `gm.components.observe`): implement `observe_agent(agent_name, flow)` or
+  override `make_observation`. Its constructor takes `backend`, `agent_flow_tags`
+  and `episode_observation_flows`; a subclass that passed `model=`/`agent_names=`
+  to `super().__init__` drops them (the factory still offers both to a component
+  whose own `__init__` declares them).
+- **Backends declare their default components.** `BackendApp.default_components`
+  (`{"observe": "app_observation", "resolve": "generic_action"}`;
+  `SocialBackendApp` overrides with `timeline_every_turn` / `parsed_action`) is
+  what an empty observe/resolve slot gets; a custom backend tier sets its own.
+- **Game-master internals moved.** `GameMasterComponentSlots` and the
+  `component_slots=` constructor bypass are gone (configure `components=`); flow
+  routing lives in `gm.routing`, the checkpoint payload in `gm.checkpoint`, and
+  `required_backend` / `validate_backend_compatibility` in `gm.components.factory`.
+- **The engine is built from parts.** `RuntimeEngine` no longer takes `config`;
+  construction passes a `recorder` and `worker_cap` (`sim.max_concurrent_actions`).
+  A custom `sim.engine.class_path` engine no longer receives the raw config.
+- **`session.py` is the run script.** Process setup, output-directory policy and
+  the run record moved to `runtime.execution.process`, `.output_dir` and
+  `.run_record`; `session` still exports `run_simulation`, `compose_config`,
+  `ConfigValidationError`, `RunInterrupted`, `CONF_DIR` and `PACKAGE_ROOT`.
+- **Persona builder.** `build_agent_params(record, idx, plan)` takes one
+  `ClassPlan` instead of twelve positional settings.
 

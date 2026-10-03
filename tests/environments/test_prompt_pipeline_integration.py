@@ -18,16 +18,13 @@ from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.action_prompt import DefaultActionPromptComponent
 from silisocs.environments.gm.components.base import (
     NextActingComponent,
-    NoOpUpdateComponent,
     ObservationComponent,
     ResolveComponent,
 )
 from silisocs.environments.gm.game_master import (
     ComponentGameMaster,
-    GameMasterComponentSlots,
     build_generic_action_prompt,
 )
-from silisocs.initialization.game_masters import NoOpGameMasterInitializer
 from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.language_models import NoLanguageModel
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
@@ -268,24 +265,21 @@ def _gm_for_prompt(
     prompt: str,
     enable_tool_calling: bool,
 ) -> ComponentGameMaster:
-    component_slots = GameMasterComponentSlots(
-        initialize=NoOpGameMasterInitializer(),
-        next_acting=_NoOpNextActing(),
-        action_prompt=DefaultActionPromptComponent(
-            backend=backend,
-            action_prompt_template=prompt,
-            enable_tool_calling=enable_tool_calling,
-        ),
-        observe=_NoOpObservation(),
-        resolve=_NoOpResolve(),
-        update=NoOpUpdateComponent(),
-    )
+    here = __name__
+    components = {
+        "initialize": {"built_in": "none"},
+        "next_acting": {"class_path": f"{here}._NoOpNextActing"},
+        "action_prompt": {"built_in": "default"},
+        "observe": {"class_path": f"{here}._NoOpObservation"},
+        "resolve": {"class_path": f"{here}._NoOpResolve"},
+        "update": {"built_in": "none"},
+    }
     return ComponentGameMaster(
-        name="gm",
+        name="integration_gm",
         model=NoLanguageModel(),
         backend=backend,
         backend_type="integration_test",
-        component_slots=component_slots,
+        components=components,
         action_prompt_template=prompt,
         agent_flow_tags={},
         tool_calling_mode="single" if enable_tool_calling else "none",

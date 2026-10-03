@@ -13,7 +13,7 @@ from typing import Any, cast
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.runtime.execution import cli, session
+from silisocs.runtime.execution import cli, output_dir, session
 
 
 def _run_cli(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
@@ -236,8 +236,8 @@ def _validation_raises(exc: Exception) -> Any:
 
 
 def _validate_only(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
-    monkeypatch.setattr(session, "validate_scenario_config", _validation_raises(exc))
-    session._prepare_output_directory(
+    monkeypatch.setattr(output_dir, "validate_scenario_config", _validation_raises(exc))
+    output_dir.prepare_output_directory(
         OmegaConf.create({"scenario_name": "nonexistent"}),
         cast(Any, _StubMetrics()),
         logging.getLogger("test_cli_dispatch"),

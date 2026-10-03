@@ -12,22 +12,14 @@ import contextlib
 import logging
 import os
 import random
-import signal
-import sys
-import threading
 import time
-import warnings
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
-import yaml
-
 # Environment
 from dotenv import find_dotenv, load_dotenv
-from hydra.core.hydra_config import HydraConfig
-from hydra.types import RunMode
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.agents.harness.runtime import (
@@ -37,8 +29,7 @@ from silisocs.agents.harness.runtime import (
 )
 from silisocs.agents.memory import build_memory_policy
 from silisocs.evaluations.probes.deployment import DefaultProbeRunner
-from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, RunStatus
-from silisocs.exceptions import ConfigurationError
+from silisocs.evaluations.vocabulary import RunStatus
 from silisocs.initialization.agents import build_agent_initializer
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.game_masters import build_game_master_initializer_strategy
@@ -59,7 +50,6 @@ from silisocs.runtime.configuration.external import (
 )
 
 # Local imports
-from silisocs.runtime.configuration.validation import validate_scenario_config
 from silisocs.runtime.construction.agent_configs import build_agent_configs
 from silisocs.runtime.construction.assembly import construct_runtime_with_metrics
 from silisocs.runtime.construction.engines import build_engine
@@ -76,183 +66,29 @@ from silisocs.runtime.construction.models import build_deduped_models, build_glo
 from silisocs.runtime.execution.branching import apply_branch_seed as _apply_branch_seed
 from silisocs.runtime.execution.branching import branch_lineage as _branch_lineage
 from silisocs.runtime.execution.branching import validate_branch_child
-from silisocs.runtime.execution.config_drift import interpolated_paths
-from silisocs.runtime.execution.manifest import backend_committed_nothing, write_run_manifest
-from silisocs.runtime.execution.resume import (
-    EFFECTIVE_CONFIG_FILENAME,
-    ResumePlan,
-    discard_abandoned_timeline,
-    plan_checkpoint_resume,
+from silisocs.runtime.execution.output_dir import (
+    ConfigValidationError,
+    absolutize,
+    prepare_output_directory,
+    redact_multirun_snapshot,
 )
+from silisocs.runtime.execution.process import (
+    CONF_DIR,
+    PACKAGE_ROOT,
+    RunInterrupted,
+    initialize_runtime_environment,
+    restored_process_state,
+)
+from silisocs.runtime.execution.resume import ResumePlan, discard_abandoned_timeline
 from silisocs.runtime.execution.run_events import RunEventLog
-from silisocs.runtime.io import close_jsonl_writers, configure_logging, redact_secrets
-from silisocs.runtime.io.atomic import write_text_atomic
+from silisocs.runtime.execution.run_record import RunRecord, resolved_llm_provider
+from silisocs.runtime.io import close_jsonl_writers, configure_logging
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.plugins import load_plugins
-from silisocs.runtime.telemetry import (
-    SimMetricsCollector,
-    collect_usage_summary,
-)
+from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.simulation_engines.control import build_run_control
 
 # Package root (src/silisocs)
-PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-CONF_DIR = PACKAGE_ROOT / "conf"
-RUNTIME_LAYER_NAME = "silisocs-native"
-
-
-class ConfigValidationError(ConfigurationError):
-    """A scenario config rejected by :func:`validate_scenario_config`.
-
-    Distinct from a plain ``ValueError`` so the CLI can report bad user input as
-    one actionable message instead of a stack trace, while a genuine internal
-    bug still surfaces its full traceback.
-
-    Only the exception types the validators raise deliberately (``ValueError``
-    and ``FileNotFoundError``) are wrapped. A validator's own ``AttributeError``
-    or ``TypeError`` is a bug in this codebase, not bad user input, and keeps its
-    traceback rather than masquerading as a one-line config error.
-    """
-
-
-class RunInterrupted(KeyboardInterrupt):
-    """SIGTERM (e.g. Studio's Stop) delivered to a running simulation.
-
-    A ``KeyboardInterrupt`` so it takes the same path as Ctrl-C: teardown runs,
-    buffered event rows are flushed, and the run is recorded as ``interrupted``.
-    """
-
-
-def _record_llm_usage_summary(cfg: Any, *, models: Any, metrics: Any) -> None:
-    """Record a run-level LLM token-usage summary (+cost when priced) to sim_metrics.
-
-    ``sim.llm.pricing`` (``{input_per_1m, output_per_1m}``) is optional; without
-    it only token counts are reported.
-    """
-    if not models:
-        return
-    pricing = OmegaConf.select(cfg, "sim.llm.pricing")
-    pricing_map = (
-        cast(dict, OmegaConf.to_container(pricing, resolve=True))
-        if isinstance(pricing, DictConfig)
-        else None
-    )
-    # ``models`` is already deduped by effective config (build_deduped_models).
-    metrics.set_meta("llm_usage", collect_usage_summary(list(models.values()), pricing_map))
-
-
-def _resolved_llm_provider(cfg: Any) -> str:
-    """The provider string the run actually used, for run provenance.
-
-    ``llm_name`` alone is provenance-misleading: an offline ``provider=scripted``
-    run keeps whatever ``sim.llm.name`` the scenario declared (``gpt-4o-mini``),
-    so the manifest read as if a real model had been called. Mirrors the model
-    factory's own resolution, where ``sim.llm.disabled`` outranks ``provider``.
-    """
-    if bool(OmegaConf.select(cfg, "sim.llm.disabled") or False):
-        return "disabled"
-    return str(OmegaConf.select(cfg, "sim.llm.provider") or "").strip()
-
-
-def _initialize_runtime_environment() -> Path:
-    """Apply runtime setup only when the simulation entrypoint is executed.
-
-    Resolves the project root by walking up from the package location until a
-    ``pyproject.toml`` is found (works both from a repo checkout and when the
-    package is installed in editable mode). Falls back to ``cwd`` when running
-    from an installed wheel.
-    """
-    print(r"""
-     _ _ _
- ___(_) (_)___  ___   ___ ___
-/ __| | | / __|/ _ \ / __/ __|
-\__ \ | | \__ \ (_) | (__\__ \
-|___/_|_|_|___/\___/ \___|___/
-""")
-    print("=" * 80)
-    print(f"Runtime layer: {RUNTIME_LAYER_NAME}")
-    warnings.filterwarnings(action="ignore", category=FutureWarning, module="concordia")
-    print("=" * 80)
-
-    project_root = _resolve_project_root()
-    print(f"Project root: {project_root}")
-    print("=" * 80)
-
-    if project_root != Path.cwd():
-        os.chdir(project_root)
-
-    # Make BOTH the src layout and scenario-local code importable: with the
-    # project root on sys.path, `scenarios/<name>/builders.py` resolves as
-    # `scenarios.<name>.builders` (implicit namespace packages) from a plain
-    # CLI invocation — not only under Studio, which patches the path itself.
-    for extra in (project_root / "src", project_root):
-        if extra.is_dir() and str(extra) not in sys.path:
-            sys.path.insert(0, str(extra))
-
-    print(f"Config directory: {CONF_DIR}")
-    return project_root
-
-
-def _resolve_project_root() -> Path:
-    """Walk up from the package to find the project root (contains pyproject.toml).
-
-    Falls back to cwd when running from an installed package without a repo
-    checkout above the install location.
-    """
-    candidate = Path(__file__).resolve().parent
-    for _ in range(8):
-        if (candidate / "pyproject.toml").is_file():
-            return candidate
-        parent = candidate.parent
-        if parent == candidate:
-            break
-        candidate = parent
-    return Path.cwd()
-
-
-@contextlib.contextmanager
-def _restored_process_state() -> Iterator[None]:
-    """Undo a run's process-wide side effects when it ends, however it ends.
-
-    The run chdirs to the project root and redirects stdout to its logger; both
-    are restored so an in-process caller (notebook, orchestrator) gets its own
-    back. SIGTERM is translated into :class:`RunInterrupted` for the run's
-    duration (main thread only — signal handlers cannot be set elsewhere), and a
-    second SIGTERM falls through to the previous handler.
-    """
-    cwd, stdout = os.getcwd(), sys.stdout
-    in_main_thread = threading.current_thread() is threading.main_thread()
-    # ``getsignal`` is None for a handler installed from C: restore the default then.
-    previous_handler = (
-        (signal.getsignal(signal.SIGTERM) or signal.SIG_DFL) if in_main_thread else None
-    )
-    if in_main_thread:
-
-        def _interrupt(_signum: int, _frame: Any) -> None:
-            signal.signal(signal.SIGTERM, previous_handler)
-            raise RunInterrupted("SIGTERM")
-
-        signal.signal(signal.SIGTERM, _interrupt)
-    try:
-        yield
-    finally:
-        if in_main_thread:
-            signal.signal(signal.SIGTERM, previous_handler)
-        sys.stdout = stdout
-        os.chdir(cwd)
-
-
-@contextlib.contextmanager
-def _sigterm_deferred() -> Iterator[None]:
-    """Ignore SIGTERM while a run writes its final record (so it is never half-written)."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, handler or signal.SIG_DFL)
 
 
 def _setup_run_environment(
@@ -267,7 +103,7 @@ def _setup_run_environment(
     print("\n" + "=" * 80)
     print("STARTING SIMULATION")
     print("=" * 80)
-    _initialize_runtime_environment()
+    initialize_runtime_environment()
 
     metrics = SimMetricsCollector.reset()
     metrics.mark_sim_start()
@@ -288,235 +124,6 @@ def _setup_run_environment(
     # resolve like built-ins everywhere downstream.
     load_plugins(cast(Any, OmegaConf.select(cfg, "plugins", default=None)))
     return cfg, metrics, logger
-
-
-def _hydra_run_dir() -> str | None:
-    """Hydra's job output dir, or ``None`` when not running under a Hydra app."""
-    try:
-        return str(HydraConfig.get().runtime.output_dir)
-    except ValueError:
-        return None
-
-
-def _absolutize(cfg: DictConfig, key: str, base: Path) -> None:
-    """Resolve a relative path-valued config key against ``base``."""
-    value = OmegaConf.select(cfg, key)
-    if value and not Path(str(value)).expanduser().is_absolute():
-        OmegaConf.update(cfg, key, os.path.abspath(base / str(value)), merge=False)
-
-
-def _redact_multirun_snapshot() -> None:
-    """Mask credentials in the ``multirun.yaml`` Hydra's sweeper wrote before any job ran.
-
-    The sweeper saves the full config, CLI overrides included, whatever
-    ``hydra.output_subdir`` says (which the packaged config sets to null so no
-    per-job snapshot is written). Each job runs this first, before anything can fail.
-    """
-    try:
-        hydra_cfg = HydraConfig.get()
-    except ValueError:
-        return
-    path = Path(str(hydra_cfg.sweep.dir), "multirun.yaml")
-    if hydra_cfg.mode != RunMode.MULTIRUN or not path.is_file():
-        return
-    snapshot = yaml.safe_load(path.read_text(encoding="utf-8"))
-    redacted = redact_secrets(snapshot)
-    if redacted != snapshot:
-        # Concurrent sweep jobs may race; each write is whole.
-        write_text_atomic(path, yaml.safe_dump(redacted, sort_keys=False))
-
-
-def _prepare_output_directory(
-    cfg: DictConfig,
-    metrics: SimMetricsCollector,
-    logger: logging.Logger,
-    *,
-    explicit_output_dir: str | None = None,
-) -> tuple[str, ResumePlan]:
-    """Validate the config, resolve the output directory, and decide fresh vs resume.
-
-    Runs schema validation, resolves the output directory (explicit argument,
-    ``output_dir``, or Hydra's job dir, in that order), plans the resume (which
-    refuses a dirty directory or a drifted config before anything is written),
-    and only then writes the redacted runtime-effective config (plus a snapshot
-    next to Hydra's when running under Hydra).
-    """
-    project_root = _resolve_project_root()
-    top_scenario = project_root / "scenarios" / cfg.scenario_name
-    pkg_scenario = PACKAGE_ROOT / "scenarios" / cfg.scenario_name
-    scenario_path = top_scenario if top_scenario.is_dir() else pkg_scenario
-
-    with metrics.phase("config_validation"):
-        try:
-            validate_scenario_config(cfg, scenario_path)
-        # Deliberately narrow: these are the two types the validators raise for
-        # rejected user config. Anything else (AttributeError, TypeError, ...) is
-        # an internal validator bug and must keep its traceback.
-        except (ValueError, FileNotFoundError) as e:
-            raise ConfigValidationError(f"Configuration validation failed: {e}") from e
-
-    configured_output_dir = str(OmegaConf.select(cfg, "output_dir", default="") or "").strip()
-    if explicit_output_dir is not None:
-        output_dir = explicit_output_dir
-    elif configured_output_dir:
-        output_dir = os.path.abspath(configured_output_dir)
-    else:
-        hydra_dir = _hydra_run_dir()
-        if hydra_dir is None:
-            raise ValueError(
-                "No output directory: outside a Hydra invocation, pass "
-                "run_simulation(cfg, output_dir=...) or set 'output_dir' "
-                "in the config."
-            )
-        output_dir = os.path.join(hydra_dir, HydraConfig.get().job.name)
-
-    # Disable struct mode to allow setting new keys, then re-enable.
-    OmegaConf.set_struct(cfg, False)
-    cfg.output_dir = output_dir
-    OmegaConf.set_struct(cfg, True)
-    print(f"\nOutput directory: {output_dir}")
-
-    # The effective config is a run artifact (rendered verbatim by Studio's
-    # Effective YAML panel, archived, shared): credentials are redacted first, and
-    # nothing reads them back — the runtime resolves keys from live config/env.
-    effective_yaml = OmegaConf.to_yaml(
-        OmegaConf.create(redact_secrets(OmegaConf.to_container(cfg, resolve=True)))
-    )
-    try:
-        resume = plan_checkpoint_resume(
-            checkpoint_cfg=OmegaConf.select(cfg, "sim.checkpoint"),
-            output_dir=output_dir,
-            current_config=yaml.safe_load(effective_yaml),
-            metrics=metrics,
-            logger=logger,
-            derived_paths=interpolated_paths(cfg),
-        )
-    except (ValueError, FileNotFoundError) as e:
-        raise ConfigValidationError(str(e)) from e
-
-    os.makedirs(output_dir, exist_ok=True)
-    effective_cfg_path = os.path.join(output_dir, EFFECTIVE_CONFIG_FILENAME)
-    Path(effective_cfg_path).write_text(effective_yaml, encoding="utf-8")
-    logger.info("Wrote runtime-effective config to: %s", effective_cfg_path)
-
-    # Mirror it under the Hydra run dir (configs/<run_root_name>/) — only
-    # meaningful under a Hydra invocation.
-    hydra_dir = _hydra_run_dir()
-    if hydra_dir is not None:
-        config_snapshot_dir = os.path.join(hydra_dir, "configs", os.path.basename(hydra_dir))
-        os.makedirs(config_snapshot_dir, exist_ok=True)
-        snapshot_path = os.path.join(config_snapshot_dir, EFFECTIVE_CONFIG_FILENAME)
-        Path(snapshot_path).write_text(effective_yaml, encoding="utf-8")
-        logger.info("Wrote runtime-effective config snapshot to: %s", snapshot_path)
-    return output_dir, resume
-
-
-def _warn_degraded_health(metrics: SimMetricsCollector, logger: logging.Logger) -> None:
-    """Surface degraded-run signals so silent failures cannot pass as clean runs."""
-    for counter_name, description in HEALTH_COUNTERS.items():
-        count = metrics.counter(counter_name)
-        if count:
-            logger.warning(f"⚠ DEGRADED RUN: {count} {description} (see sim_metrics.json)")
-
-
-def _warn_silent_backends(game_masters: Sequence[Any], logger: logging.Logger) -> None:
-    """Surface backends that committed no structured action events.
-
-    Invoke-layer auto-logging covers ordinary ``@app_action`` calls. This warning
-    catches runs where no action committed, or where a custom dispatch path
-    bypassed invoke without calling ``BackendApp.log_event`` itself.
-    """
-    for gm in game_masters:
-        if not backend_committed_nothing(gm):
-            continue
-        logger.warning(
-            f"⚠ NO ACTION EVENTS: backend {getattr(gm, 'backend_type', '?')!r} "
-            f"(game master {getattr(gm, 'name', '?')!r}) committed no structured action events, "
-            "so analysis of this run will show nothing it did. Either no agent action succeeded, "
-            "its actions opted out of auto-logging, or a custom dispatch path bypassed the invoke "
-            "layer without calling log_event(source_user, label, data) (see docs/backends.md)."
-        )
-
-
-@dataclass
-class _RunRecord:
-    """What a run's final record (metrics, manifest, run events) is written from.
-
-    Filled in as the run is built, so a run that fails anywhere after its output
-    directory is known still leaves a manifest saying how it ended.
-    """
-
-    cfg: DictConfig
-    output_dir: str
-    metrics: SimMetricsCollector
-    logger: logging.Logger
-    game_masters: list[Any] = field(default_factory=list)
-    models: dict[str, Any] = field(default_factory=dict)
-    run_events: RunEventLog | None = None
-
-    @property
-    def run_stats_path(self) -> str:
-        return os.path.join(self.output_dir, "run_stats.log")
-
-    def log_startup_phase(self, phase_name: str, duration_s: float, details: str = "") -> None:
-        """Log a named startup phase's duration to the logger and run-stats file."""
-        line = f"Startup {phase_name}: {duration_s:.2f}s" + (f" {details}" if details else "")
-        self.logger.info(line)
-        with open(self.run_stats_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-
-    def write_manifest(self, status: RunStatus, error: str = "") -> Path | None:
-        snapshot = self.metrics.to_dict()
-        return write_run_manifest(
-            output_dir=self.output_dir,
-            status=status,
-            error=error,
-            meta=snapshot.get("meta"),
-            counters=snapshot.get("counters"),
-            game_masters=self.game_masters,
-            project_root=_resolve_project_root(),
-            lineage=_branch_lineage(self.cfg),
-        )
-
-    @contextlib.contextmanager
-    def recording(self) -> Iterator[None]:
-        """Record the run's outcome — success, failed, or interrupted — on exit."""
-        try:
-            yield
-        except KeyboardInterrupt:
-            self._finish(RunStatus.INTERRUPTED, "interrupted")
-            raise
-        except BaseException as exc:
-            self.logger.exception("Simulation execution failed before completion marker.")
-            self._finish(RunStatus.FAILED, str(exc) or type(exc).__name__)
-            raise
-        self._finish(RunStatus.SUCCESS)
-
-    def _finish(self, status: RunStatus, error: str = "") -> None:
-        with _sigterm_deferred():
-            self._write_final_record(status, error)
-
-    def _write_final_record(self, status: RunStatus, error: str) -> None:
-        self.metrics.mark_sim_end()
-        _record_llm_usage_summary(self.cfg, models=self.models, metrics=self.metrics)
-        self.metrics.write_json(self.output_dir)
-
-        completion_line = (
-            f"Simulation complete: status={status.value} episodes={self.cfg.num_steps} "
-            f"output_dir={self.output_dir}" + (f" error={error}" if error else "")
-        )
-        self.logger.info(completion_line)
-        _warn_degraded_health(self.metrics, self.logger)
-        _warn_silent_backends(self.game_masters, self.logger)
-        with open(self.run_stats_path, "a", encoding="utf-8") as f:
-            f.write(completion_line + "\n")
-
-        if self.run_events is not None:
-            self.run_events.emit("status", status=status.value, error=error or None)
-        # Self-describing run index (never raises; see manifest module docstring).
-        manifest_path = self.write_manifest(status, error)
-        if manifest_path is not None:
-            self.logger.info("Wrote run manifest to: %s", manifest_path)
 
 
 def run_simulation(cfg: DictConfig, *, output_dir: str | os.PathLike[str] | None = None) -> Path:
@@ -545,17 +152,17 @@ def run_simulation(cfg: DictConfig, *, output_dir: str | os.PathLike[str] | None
         None if output_dir is None else os.path.abspath(caller_cwd / os.fspath(output_dir))
     )
     with contextlib.ExitStack() as teardown:
-        _redact_multirun_snapshot()
-        teardown.enter_context(_restored_process_state())
+        redact_multirun_snapshot()
+        teardown.enter_context(restored_process_state())
         cfg, metrics, logger = _setup_run_environment(cfg)
-        _absolutize(cfg, "sim.checkpoint.source_run", caller_cwd)
+        absolutize(cfg, "sim.checkpoint.source_run", caller_cwd)
         branch_seed = _apply_branch_seed(cfg)
-        run_dir, resume = _prepare_output_directory(
+        run_dir, resume = prepare_output_directory(
             cfg, metrics, logger, explicit_output_dir=explicit_output_dir
         )
         if resume.previous_metrics is not None:
             metrics.continue_from(resume.previous_metrics, before_episode=resume.start_step)
-        run = _RunRecord(cfg=cfg, output_dir=run_dir, metrics=metrics, logger=logger)
+        run = RunRecord(cfg=cfg, output_dir=run_dir, metrics=metrics, logger=logger)
         # Unwound in reverse: resources registered below are released first, then
         # every event log is drained and closed, and only then is the outcome
         # recorded — so the final manifest never precedes the rows it indexes.
@@ -586,7 +193,7 @@ class _Runtime:
 
 def _build_and_run(
     cfg: DictConfig,
-    run: _RunRecord,
+    run: RunRecord,
     resume: ResumePlan,
     teardown: contextlib.ExitStack,
     branch_seed: int | None,
@@ -666,7 +273,7 @@ def _build_and_run(
     _run_episode_loop(cfg, run, sim_engine, runtime.objects, start_step=start_step)
 
 
-def _build_specs(cfg: DictConfig, run: _RunRecord) -> tuple[list[Any], list[Any]]:
+def _build_specs(cfg: DictConfig, run: RunRecord) -> tuple[list[Any], list[Any]]:
     """Build the game-master and agent construction specs, then fill in agent data."""
     # build gamemasters (world agnostic)
     t0 = time.time()
@@ -729,14 +336,14 @@ def _record_run_meta(
     metrics.set_meta("seed", cfg.seed)
     metrics.set_meta("scenario", cfg.scenario_name)
     metrics.set_meta("llm_name", cfg.sim.llm.name)
-    metrics.set_meta("llm_provider", _resolved_llm_provider(cfg))
+    metrics.set_meta("llm_provider", resolved_llm_provider(cfg))
     metrics.set_meta("output_dir", output_dir)
     metrics.set_meta("agent_names", [inst.params["name"] for inst in agent_configs])
 
 
 def _construct_runtime(
     cfg: DictConfig,
-    run: _RunRecord,
+    run: RunRecord,
     instances: list[Any],
     object_to_model: dict[str, str],
     teardown: contextlib.ExitStack,
@@ -859,7 +466,7 @@ def _initialize_engine(
 
 
 def _run_episode_loop(
-    cfg: DictConfig, run: _RunRecord, sim_engine: Any, runtime_objects: Any, *, start_step: int
+    cfg: DictConfig, run: RunRecord, sim_engine: Any, runtime_objects: Any, *, start_step: int
 ) -> None:
     """Run the episode loop, saving checkpoints at the steps ``sim.checkpoint`` selects."""
     checkpoint_cfg = OmegaConf.select(cfg, "sim.checkpoint")
@@ -975,3 +582,13 @@ def compose_config(
         # run_simulation (or another compose_config) can never merge THIS
         # call's scenario files into a different config.
         set_external_config_dirs([])
+
+
+__all__ = [
+    "CONF_DIR",
+    "PACKAGE_ROOT",
+    "ConfigValidationError",
+    "RunInterrupted",
+    "compose_config",
+    "run_simulation",
+]

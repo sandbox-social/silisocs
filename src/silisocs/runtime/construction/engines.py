@@ -37,6 +37,8 @@ from silisocs.simulation_engines.policies.steps import (
     MultiGMStepStrategy,
     SequentialStepStrategy,
 )
+from silisocs.simulation_engines.recorders import DefaultEngineRecorder
+from silisocs.simulation_engines.worker_cap import resolve_configured_worker_cap
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -283,7 +285,6 @@ def build_engine(
         base=None,
         config_path="sim.engine",
         runtime_kwargs={
-            "config": cfg,
             "loop_strategy": _build_loop_strategy(loop_cfg),
             "step_strategy": _build_step_strategy(step_cfg, flow_chains, seed),
             "turn_policy": turn_policy,
@@ -295,5 +296,12 @@ def build_engine(
             "interventions": interventions,
             "seed": seed,
             "executor": executor,
+            "recorder": DefaultEngineRecorder(
+                output_dir=str(OmegaConf.select(cfg, "output_dir", default="") or ""),
+                record_active_agent_names=bool(
+                    OmegaConf.select(cfg, "sim.telemetry.record_active_agent_names", default=False)
+                ),
+            ),
+            "worker_cap": resolve_configured_worker_cap(cfg),
         },
     )

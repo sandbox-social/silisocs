@@ -69,26 +69,28 @@ class RoleSpec:
 _GM = "silisocs.environments.gm.components"
 
 
-def _default_observe(backend: Any) -> str:
-    """The observe built-in a slot naming none gets: a timeline only where one exists."""
+def _backend_default(backend: Any, role: str, fallback: str) -> str:
+    """The built-in a slot naming none gets, as the backend class declares it."""
     backend_cls = backend if isinstance(backend, type) else type(backend)
-    return "timeline_every_turn" if issubclass(backend_cls, SocialBackendApp) else "app_observation"
+    return str(dict(getattr(backend_cls, "default_components", None) or {}).get(role, fallback))
+
+
+def _default_observe(backend: Any) -> str:
+    """The observe built-in a slot naming none gets (``BackendApp.default_components``)."""
+    return _backend_default(backend, "observe", "app_observation")
 
 
 def default_resolve_built_in(backend: Any, *, action_mode: str = "custom") -> str:
-    """Return the resolve built-in for a slot naming none, chosen by backend capability.
+    """Return the resolve built-in for a slot naming none.
 
     ``backend`` is a backend instance or class. Generic action mode always reads
-    the domain-neutral ``generic_action`` (``ACTION: <name>`` / ``<param>: <value>``).
-    Custom mode's ACTION TYPE / TARGET ID / CONTENT format is the social custom
-    mode (``parsed_action``, dispatched through the backend's declared custom
-    verbs), so it is the default only on a SocialBackendApp; any other backend
-    gets ``generic_action`` too — the same capability rule as the observe default.
+    the domain-neutral ``generic_action`` (``ACTION: <name>`` / ``<param>: <value>``);
+    custom mode takes the backend's declared default (``default_components``:
+    ``parsed_action`` on a social backend, ``generic_action`` otherwise).
     """
     if str(action_mode or "custom").strip().lower() == "generic":
         return "generic_action"
-    backend_cls = backend if isinstance(backend, type) else type(backend)
-    return "parsed_action" if issubclass(backend_cls, SocialBackendApp) else "generic_action"
+    return _backend_default(backend, "resolve", "generic_action")
 
 
 def _context_kwargs(wiring: ComponentWiring, *names: str) -> dict[str, Any]:
@@ -351,3 +353,61 @@ def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none")
             else default_resolve_built_in(backend, action_mode="generic")
         ),
     }
+
+
+# Backend-agnostic built-ins for each slot, named in the error below so a run whose
+# backend lacks a component's required interface is told what to pick instead.
+_GENERIC_SLOT_ALTERNATIVES = {
+    "initialize": "app_initialize",
+    "observe": "app_observation",
+    "resolve": "generic_action or tool_calling",
+    "update": "app_update (or none)",
+}
+
+
+def required_backend(component: Any) -> type | None:
+    """The backend interface ``component`` declares it needs (None: any BackendApp).
+
+    Reads the ``required_backend`` class attribute. The deprecated
+    ``requires_social_backend`` flag is honoured where it is declared: the nearest
+    class in the MRO that declares either attribute decides (``required_backend``
+    wins when one class declares both), so ``requires_social_backend = True`` means
+    ``SocialBackendApp`` and an explicit ``requires_social_backend = False`` on a
+    subclass of a social component opts out (any backend).
+    """
+    is_class = isinstance(component, type)
+    owner = component if is_class else type(component)
+    instance_attrs = [] if is_class else [getattr(component, "__dict__", {})]
+    for attrs in (*instance_attrs, *(vars(klass) for klass in owner.__mro__)):
+        if "required_backend" in attrs:
+            return cast(type | None, attrs["required_backend"])
+        if "requires_social_backend" in attrs:
+            return SocialBackendApp if attrs["requires_social_backend"] else None
+    return None
+
+
+def validate_backend_compatibility(
+    registry: Mapping[str, Any],
+    *,
+    backend: Any,
+    backend_type: str,
+) -> None:
+    """Refuse a component whose declared ``required_backend`` this backend is not.
+
+    Without this check such a component fails on a method its backend lacks at run
+    time (an AttributeError deep in a step, or worse, at the first scheduled update),
+    long after the config that caused it. Custom components opt in by declaring the
+    same class attribute.
+    """
+    for key, component in registry.items():
+        required = required_backend(component)
+        if required is None or isinstance(backend, required):
+            continue
+        role = key.split("__", 1)[0]
+        alternative = _GENERIC_SLOT_ALTERNATIVES.get(role)
+        hint = f" Use a generic built-in for this slot ({alternative})." if alternative else ""
+        raise TypeError(
+            f"Component {key!r} ({type(component).__name__}) requires a "
+            f"{required.__name__} backend, but backend {backend_type!r} is "
+            f"{type(backend).__name__}.{hint}"
+        )

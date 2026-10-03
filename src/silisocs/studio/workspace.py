@@ -78,7 +78,6 @@ _ROOT_CATALOGS = {
     "silisocs.environments.gm.components.base.InitializeComponent": "component.initialize",
     "silisocs.environments.gm.components.base.NextActingComponent": "component.next_acting",
     "silisocs.environments.gm.components.base.ObservationComponent": "component.observe",
-    "silisocs.environments.gm.components.observe.ObservationComponent": "component.observe",
     "silisocs.environments.gm.components.base.ResolveComponent": "component.resolve",
     "silisocs.environments.gm.components.base.UpdateComponent": "component.update",
     "silisocs.runtime.construction.agent_builders.base.AgentBuilder": "agent.builders",

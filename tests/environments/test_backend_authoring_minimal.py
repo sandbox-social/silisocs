@@ -88,7 +88,7 @@ def test_minimal_custom_backend_end_to_end() -> None:
     assert metrics.counter("backend_action_errors") == 0
     assert [row["label"] for row in app.action_logger.rows] == ["add", "add"]
 
-    component = AppObservationComponent(model=None, agent_names=["Ada"], backend=app)
+    component = AppObservationComponent(backend=app)
     assert component.make_observation("Ada") == "Ada: 3"
     schema = app.generate_tool_schemas()
     add_schema = next(s for s in schema if s["function"]["name"] == "add")
@@ -145,7 +145,7 @@ def test_generic_observe_is_serialized_with_actions() -> None:
 def _race_errors() -> list[BaseException]:
     app = ResourceMarketApp(initial_inventory={"food": 10**6})
     app.initialize(["a", "b"])
-    component = AppObservationComponent(model=None, agent_names=["a", "b"], backend=app)
+    component = AppObservationComponent(backend=app)
     errors: list[BaseException] = []
 
     def write() -> None:
@@ -295,9 +295,7 @@ def test_custom_mode_and_timeline_observe_run_under_the_state_lock() -> None:
         active_agent="Ada", action="ACTION TYPE: POST\nTARGET ID:\nCONTENT: hi\n"
     )
     assert result == "Ada: hi"
-    TimelineMakeObservation(model=None, agent_names=["Ada"], backend=backend).make_observation(
-        "Ada"
-    )
+    TimelineMakeObservation(backend=backend).make_observation("Ada")
     assert backend.held == [True, True]
 
 
@@ -322,6 +320,7 @@ def test_backend_app_body_is_the_authoring_contract() -> None:
         "event_semantics",
         "non_replayable_labels",
         "replay_mapper",
+        "default_components",
     }
     own = {name for name in vars(BackendApp) if not name.startswith("__") and name != "_abc_impl"}
     assert own == contract

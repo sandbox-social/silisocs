@@ -101,8 +101,6 @@ def test_builtin_backend_classes_use_correct_base() -> None:
 def test_app_observation_component_delegates_to_environment_observe() -> None:
     app = _GenericTestApp()
     component = AppObservationComponent(
-        model=object(),
-        agent_names=("Alice",),
         backend=app,
         agent_flow_tags={"Alice": "market"},
         limit=4,

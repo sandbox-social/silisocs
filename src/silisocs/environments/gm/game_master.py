@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
 from silisocs.agents.harness.bridge import EVENT_TURN_COMPLETED, ToolSurface
@@ -14,12 +12,11 @@ from silisocs.environments.backends.factory import (
     backend_config_type,
     build_game_master_backend,
 )
-from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.base_game_master import BaseGameMaster
+from silisocs.environments.gm.checkpoint import game_master_state, restore_game_master_state
 from silisocs.environments.gm.components.base import (
     HARNESS_TURNS_COUNTER,
     ActionPromptComponent,
-    BaseComponent,
     InitializeComponent,
     NextActingComponent,
     ObservationComponent,
@@ -31,10 +28,12 @@ from silisocs.environments.gm.components.factory import (
     ComponentWiring,
     build_component,
     build_role_components,
+    validate_backend_compatibility,
 )
 from silisocs.environments.gm.components.observe import episode_observation
 from silisocs.environments.gm.components.roles import COMPONENT_ROLES, HOT_SWAPPABLE_ROLES
 from silisocs.environments.gm.context import GameMasterContext
+from silisocs.environments.gm.routing import build_flow_to_component_map, component_key
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
@@ -52,8 +51,6 @@ from silisocs.runtime.types import (
 
 _LOGGER = logging.getLogger(__name__)
 
-_SLOTS = COMPONENT_ROLES
-
 # The typed attribute each role's (default-flow) component is exposed on.
 _SLOT_ATTRS = {
     "initialize": "initialize_component",
@@ -63,12 +60,6 @@ _SLOT_ATTRS = {
     "resolve": "resolve_component",
     "update": "update_component",
 }
-
-
-def _class_id(obj: Any) -> str:
-    """Fully-qualified class name, used to detect a mid-run component swap on resume."""
-    cls = type(obj)
-    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _component_state(component: Any) -> Mapping[str, Any]:
@@ -141,18 +132,6 @@ def build_generic_action_prompt(
     )
 
 
-@dataclass(frozen=True)
-class GameMasterComponentSlots:
-    """Typed component slots owned by one game master."""
-
-    initialize: InitializeComponent
-    next_acting: NextActingComponent
-    action_prompt: ActionPromptComponent
-    observe: ObservationComponent
-    resolve: ResolveComponent
-    update: UpdateComponent
-
-
 class ComponentGameMaster(BaseGameMaster):
     """Default native game master backed by slottable components.
 
@@ -182,7 +161,6 @@ class ComponentGameMaster(BaseGameMaster):
         components: Mapping[str, Any] | None = None,
         backend: Any | None = None,
         backend_type: str | None = None,
-        component_slots: GameMasterComponentSlots | None = None,
         model: Any | None = None,
         agents: Sequence[Any] = (),
         action_prompt_template: str = "",
@@ -239,18 +217,14 @@ class ComponentGameMaster(BaseGameMaster):
             model=self.model,
             event_logger=getattr(self.backend, "action_logger", None),
         )
-        if component_slots is None:
-            registry, flow_map = self._build_components(dict(components or {}))
-        else:
-            registry = {role: getattr(component_slots, role) for role in _SLOTS}
-            flow_map = {}
+        registry, flow_map = self._build_components(dict(components or {}))
         self._component_registry = registry
         self.flow_to_component_map = flow_map
-        for role in _SLOTS:
+        for role in COMPONENT_ROLES:
             setattr(
                 self,
                 _SLOT_ATTRS[role],
-                registry[_component_key(flow_map, flow="default", role=role)],
+                registry[component_key(flow_map, flow="default", role=role)],
             )
         self._initialized = False
         # The step next_acting selects for; set by update(), which the engine runs
@@ -328,7 +302,7 @@ class ComponentGameMaster(BaseGameMaster):
         # bare role on a plain GM, or the default-flow-mapped key on a
         # MultiFlowGameMaster — so the swap reaches the agents the typed slot serves.
         # Flow-specialized instances of OTHER flows stay put (documented v1 limit).
-        target_key = _component_key(self.flow_to_component_map, flow="default", role=role)
+        target_key = component_key(self.flow_to_component_map, flow="default", role=role)
         outgoing = self._component_registry.get(target_key)
         if outgoing is not None and dict(_component_state(outgoing)):
             raise ValueError(
@@ -351,7 +325,7 @@ class ComponentGameMaster(BaseGameMaster):
         # here so a mid-run swap of a component whose required_backend this backend
         # is not fails at swap time with the actionable TypeError,
         # not with a deep AttributeError on the next scheduled turn/update.
-        _validate_backend_compatibility(
+        validate_backend_compatibility(
             {target_key: replacement}, backend=self.backend, backend_type=self.backend_type
         )
         self._component_registry[target_key] = replacement
@@ -392,7 +366,7 @@ class ComponentGameMaster(BaseGameMaster):
         groups: dict[str, list[str]] = {}
         for agent in candidate_agents:
             flow = self._flow_for_agent(agent.name)
-            key = _component_key(self.flow_to_component_map, flow=flow, role="next_acting")
+            key = component_key(self.flow_to_component_map, flow=flow, role="next_acting")
             groups.setdefault(key, []).append(agent.name)
         names: list[str] = []
         for key, candidates in groups.items():
@@ -512,145 +486,10 @@ class ComponentGameMaster(BaseGameMaster):
         return result if isinstance(result, str) else str(result)
 
     def get_state(self) -> dict[str, Any]:
-        component_states = {
-            key: component.get_state()
-            for key, component in self._component_registry.items()
-            if callable(getattr(component, "get_state", None))
-        }
-        state: dict[str, Any] = {
-            "initialized": self._initialized,
-            "components": component_states,
-            # All component identities are branch-compatibility metadata. The
-            # restore path still uses component_classes below only for stateful
-            # swap handling; a branch planner needs to detect stateless swaps too.
-            "component_types": {
-                key: _class_id(component) for key, component in self._component_registry.items()
-            },
-            # agent->flow tags are re-materialized from config on resume, not from
-            # the checkpoint. Record a fingerprint so a config change that would
-            # silently mis-route checkpoint replay (or diverge the second half of a
-            # run) is detected on restore. See set_state's validation below. The
-            # flow->GM routing topology (flow_chains) is engine config, not GM state.
-            "scheduling": {
-                "agent_flow_tags": dict(self.agent_flow_tags),
-                "owned_flows": list(self.owned_flows),
-            },
-        }
-        # Record the class of each STATEFUL component so set_state can detect a
-        # mid-run swap_component that replaced it and skip (not blind-apply) foreign
-        # state onto the wrong class. Only stateful entries need it.
-        stateful_classes = {
-            key: _class_id(self._component_registry[key])
-            for key, value in component_states.items()
-            if value
-        }
-        if stateful_classes:
-            state["component_classes"] = stateful_classes
-        # Use the explicit capability signal, not dict-truthiness: a backend that
-        # legitimately has empty state this step must still be marked authoritative,
-        # while a non-snapshotable backend (e.g. a live external server) must be
-        # left out so the restore path falls through to the configured restore
-        # strategy.
-        if getattr(self.backend, "provides_checkpoint_state", False):
-            state["backend"] = {
-                "backend_type": self.backend_type,
-                "backend_class": _class_id(self.backend),
-                "state": self.backend.checkpoint_state(),
-            }
-        return state
+        return game_master_state(self)
 
     def set_state(self, state: Mapping[str, Any]) -> None:
-        data = dict(state or {})
-        self._initialized = bool(data.get("initialized", self._initialized))
-        backend_payload = data.get("backend")
-        if backend_payload is not None:
-            self._restore_backend_state(backend_payload)
-        scheduling = data.get("scheduling")
-        if isinstance(scheduling, Mapping):
-            self._warn_on_scheduling_drift(scheduling)
-        component_states = data.get("components", {})
-        if not isinstance(component_states, Mapping):
-            return
-        saved_classes = data.get("component_classes")
-        saved_classes = saved_classes if isinstance(saved_classes, Mapping) else {}
-        for key, value in component_states.items():
-            component = self._component_registry.get(str(key))
-            if component is not None:
-                self._restore_component_state(key, component, value, saved_classes.get(str(key)))
-
-    def _restore_backend_state(self, backend_payload: Any) -> None:
-        """Apply a checkpoint's authoritative backend snapshot after checking it fits."""
-        if not isinstance(backend_payload, Mapping):
-            raise TypeError("Game master checkpoint backend state must be a mapping.")
-        backend_type = str(backend_payload.get("backend_type") or "")
-        if backend_type and backend_type != self.backend_type:
-            raise ValueError(
-                f"Checkpoint backend type {backend_type!r} does not match "
-                f"game master backend type {self.backend_type!r}."
-            )
-        # Compared only when present, like backend_type: checkpoints written
-        # before the class was recorded must still resume.
-        backend_class = str(backend_payload.get("backend_class") or "")
-        if backend_class and backend_class != _class_id(self.backend):
-            raise ValueError(
-                f"Checkpoint backend class {backend_class!r} does not match "
-                f"game master backend class {_class_id(self.backend)!r}."
-            )
-        backend_state = backend_payload.get("state")
-        if not isinstance(backend_state, Mapping):
-            raise TypeError("Game master checkpoint backend.state must be a mapping.")
-        self.backend.restore_checkpoint_state(backend_state)
-
-    def _restore_component_state(self, key: Any, component: Any, value: Any, expected: Any) -> None:
-        """Restore one component's checkpoint state (``expected``: its saved class id)."""
-        if expected and _class_id(component) != str(expected):
-            _LOGGER.warning(
-                "Skipping checkpoint state for component %r on game master %r: the "
-                "checkpoint saved %s but the live component is %s (a mid-run "
-                "swap_component changed it). The live component keeps its fresh state.",
-                key,
-                self.name,
-                expected,
-                _class_id(component),
-            )
-            return
-        if value and getattr(type(component), "set_state", None) is BaseComponent.set_state:
-            raise ValueError(
-                f"Component {key!r} on game master {self.name!r} saved non-empty state, "
-                f"but {type(component).__name__} only inherits the no-op set_state(); "
-                "implement set_state() so a resume restores it."
-            )
-        component.set_state(value)
-
-    def _warn_on_scheduling_drift(self, checkpointed: Mapping[str, Any]) -> None:
-        """Warn loudly if resume-time agent->flow tags diverge from the checkpoint.
-
-        The agent->flow mapping (this GM's component-routing surface) is rebuilt
-        from the live config, not restored from the checkpoint. If a tag changed,
-        checkpoint replay routes historical events by the *new* tag, which can
-        mis-route or raise. We warn rather than hard-fail because some changes
-        (e.g. adding agents) are legitimate, but the divergence must be visible.
-        We compare only agents present in BOTH maps, so a legitimate roster change
-        (an agent added or removed) does not warn — only a changed existing tag.
-        (The flow->GM routing topology is engine config, owned by the step strategy
-        and the restore router; it is not checkpointed here.)
-        """
-        saved_tags = dict(checkpointed.get("agent_flow_tags") or {})
-        live_tags = {str(k): str(v) for k, v in self.agent_flow_tags.items()}
-        changed_tags = {
-            agent: (saved_tags.get(agent), live_tags.get(agent))
-            for agent in set(saved_tags) & set(live_tags)
-            if str(saved_tags.get(agent)) != str(live_tags.get(agent))
-        }
-        if changed_tags:
-            _LOGGER.warning(
-                "Game master %r resumed with agent->flow tags that differ from the "
-                "checkpoint (changed: %s). Checkpoint replay routes historical events "
-                "by the current config, so this can mis-route actions. Resume with the "
-                "original flow configuration unless the change is intentional.",
-                self.name,
-                changed_tags,
-            )
+        restore_game_master_state(self, state)
 
     def _build_components(
         self, components: Mapping[str, Any]
@@ -672,20 +511,20 @@ class ComponentGameMaster(BaseGameMaster):
                 instances=self.routes_flows,
                 config_path=f"{self.components_path}.{role}",
             )
-            for role in _SLOTS
+            for role in COMPONENT_ROLES
         }
         if self.routes_flows:
-            flow_map = _build_flow_to_component_map(self.agent_flow_tags, built, components)
+            flow_map = build_flow_to_component_map(self.agent_flow_tags, built, components)
             routed = {key for role_map in flow_map.values() for key in role_map.values()}
         else:
-            flow_map, routed = {}, set(_SLOTS)
+            flow_map, routed = {}, set(COMPONENT_ROLES)
         registry = {
             key: component
             for role_components in built.values()
             for key, component in role_components.items()
             if key in routed
         }
-        _validate_backend_compatibility(
+        validate_backend_compatibility(
             registry, backend=self.backend, backend_type=self.backend_type
         )
         return registry, flow_map
@@ -720,7 +559,7 @@ class ComponentGameMaster(BaseGameMaster):
 
     def _component_for_agent_role(self, *, agent_name: str, role: str) -> Any:
         flow = self._flow_for_agent(agent_name)
-        key = _component_key(self.flow_to_component_map, flow=flow, role=role)
+        key = component_key(self.flow_to_component_map, flow=flow, role=role)
         return self._component_registry[key]
 
     def _components_for_role(self, *, role: str) -> list[Any]:
@@ -771,137 +610,3 @@ def _resolve_action_prompt_template(
 def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
     if not dict(components or {}).get(slot):
         raise ValueError(f"Native game masters require env.gm.components.{slot}.")
-
-
-# Backend-agnostic built-ins for each slot, named in the error below so a run whose
-# backend lacks a component's required interface is told what to pick instead.
-_GENERIC_SLOT_ALTERNATIVES = {
-    "initialize": "app_initialize",
-    "observe": "app_observation",
-    "resolve": "generic_action or tool_calling",
-    "update": "app_update (or none)",
-}
-
-
-def _required_backend(component: Any) -> type | None:
-    """The backend interface ``component`` declares it needs (None: any BackendApp).
-
-    Reads the ``required_backend`` class attribute. The deprecated
-    ``requires_social_backend`` flag is honoured where it is declared: the nearest
-    class in the MRO that declares either attribute decides (``required_backend``
-    wins when one class declares both), so ``requires_social_backend = True`` means
-    ``SocialBackendApp`` and an explicit ``requires_social_backend = False`` on a
-    subclass of a social component opts out (any backend).
-    """
-    is_class = isinstance(component, type)
-    owner = component if is_class else type(component)
-    instance_attrs = [] if is_class else [getattr(component, "__dict__", {})]
-    for attrs in (*instance_attrs, *(vars(klass) for klass in owner.__mro__)):
-        if "required_backend" in attrs:
-            return cast(type | None, attrs["required_backend"])
-        if "requires_social_backend" in attrs:
-            return SocialBackendApp if attrs["requires_social_backend"] else None
-    return None
-
-
-def _validate_backend_compatibility(
-    registry: Mapping[str, Any],
-    *,
-    backend: Any,
-    backend_type: str,
-) -> None:
-    """Refuse a component whose declared ``required_backend`` this backend is not.
-
-    Without this check such a component fails on a method its backend lacks at run
-    time (an AttributeError deep in a step, or worse, at the first scheduled update),
-    long after the config that caused it. Custom components opt in by declaring the
-    same class attribute.
-    """
-    for key, component in registry.items():
-        required = _required_backend(component)
-        if required is None or isinstance(backend, required):
-            continue
-        role = key.split("__", 1)[0]
-        alternative = _GENERIC_SLOT_ALTERNATIVES.get(role)
-        hint = f" Use a generic built-in for this slot ({alternative})." if alternative else ""
-        raise TypeError(
-            f"Component {key!r} ({type(component).__name__}) requires a "
-            f"{required.__name__} backend, but backend {backend_type!r} is "
-            f"{type(backend).__name__}.{hint}"
-        )
-
-
-def _component_key(
-    flow_map: Mapping[str, Mapping[str, str]],
-    *,
-    flow: str,
-    role: str,
-) -> str:
-    if not flow_map:
-        return role
-    role_map = flow_map.get(flow) or flow_map.get("default", {})
-    return str(role_map.get(role, role) or role)
-
-
-def _build_flow_to_component_map(
-    agent_flow_tags: Mapping[str, str],
-    components_by_role: Mapping[str, Mapping[str, Any]],
-    slot_cfg_by_role: Mapping[str, Any],
-) -> dict[str, dict[str, str]]:
-    flow_maps = {
-        role: _normalize_flow_map(dict(slot_cfg_by_role.get(role) or {}).get("flow_map"))
-        for role in _SLOTS
-    }
-    flows = {str(flow or "default") for flow in agent_flow_tags.values()}
-    for flow_map in flow_maps.values():
-        flows.update(flow_map)
-    flows.add("default")
-
-    # Sorted, not set order: _components_for_role runs initialize/update components
-    # in this mapping's order, which must not depend on PYTHONHASHSEED.
-    mapping: dict[str, dict[str, str]] = {}
-    for flow in sorted(flows):
-        mapping[flow] = {}
-        for role in _SLOTS:
-            available = set(components_by_role[role])
-            default_key = role if role in available else min(available)
-            requested = flow_maps[role].get(flow) or flow_maps[role].get("default") or default_key
-            mapping[flow][role] = _resolve_component_key(
-                role=role,
-                requested_key=requested,
-                available_keys=available,
-                flow=flow,
-            )
-    return mapping
-
-
-def _normalize_flow_map(raw_flow_map: Any) -> dict[str, str]:
-    if not isinstance(raw_flow_map, Mapping):
-        return {}
-    return {
-        str(flow).strip(): str(component_key).strip()
-        for flow, component_key in raw_flow_map.items()
-        if str(flow).strip() and str(component_key).strip()
-    }
-
-
-def _resolve_component_key(
-    *,
-    role: str,
-    requested_key: str,
-    available_keys: set[str],
-    flow: str,
-) -> str:
-    candidate = str(requested_key).strip()
-    candidates = [candidate]
-    prefix = f"{role}__"
-    if not candidate.startswith(prefix):
-        candidates.append(f"{prefix}{candidate}")
-        candidates.append(f"{prefix}{re.sub(r'(?<!^)(?=[A-Z])', '_', candidate).lower()}")
-    for item in candidates:
-        if item in available_keys:
-            return item
-    raise ValueError(
-        f"Invalid {role} flow_map for flow '{flow}': requested '{candidate}', "
-        f"available keys are {sorted(available_keys)}."
-    )

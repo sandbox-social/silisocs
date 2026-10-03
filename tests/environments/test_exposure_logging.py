@@ -69,10 +69,8 @@ def test_observation_text_identical_with_logging_on_off(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
 
-    on = TimelineMakeObservation(model=None, agent_names=["alice"], backend=app, log_exposures=True)
-    off = TimelineMakeObservation(
-        model=None, agent_names=["alice"], backend=app, log_exposures=False
-    )
+    on = TimelineMakeObservation(backend=app, log_exposures=True)
+    off = TimelineMakeObservation(backend=app, log_exposures=False)
     assert on.make_observation("alice") == off.make_observation("alice")
     platform.shutdown()
 
@@ -90,7 +88,7 @@ def _read_exposures(path: Path) -> list[dict[str, Any]]:
 def test_exposure_events_written_with_ids_source_rank(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(model=None, agent_names=["alice"], backend=app)
+    component = TimelineMakeObservation(backend=app)
 
     component.make_observation("alice")
     rows = _read_exposures(tmp_path / "exposure_events.jsonl")
@@ -109,9 +107,7 @@ def test_exposure_events_written_with_ids_source_rank(tmp_path) -> None:
 def test_exposure_toggle_off_writes_nothing(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(
-        model=None, agent_names=["alice"], backend=app, log_exposures=False
-    )
+    component = TimelineMakeObservation(backend=app, log_exposures=False)
     component.make_observation("alice")
     assert _read_exposures(tmp_path / "exposure_events.jsonl") == []
     platform.shutdown()
@@ -120,7 +116,7 @@ def test_exposure_toggle_off_writes_nothing(tmp_path) -> None:
 def test_exposure_event_index_monotonic_under_concurrent_observes(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(model=None, agent_names=["alice"], backend=app)
+    component = TimelineMakeObservation(backend=app)
 
     def observe() -> None:
         component.make_observation("alice")
@@ -229,9 +225,7 @@ def test_exposure_log_failure_is_counted_not_swallowed(tmp_path) -> None:
             raise RuntimeError("disk full")
 
     app.exposure_logger = _BrokenLogger()
-    component = TimelineMakeObservation(
-        model=None, agent_names=["alice"], backend=app, log_exposures=True
-    )
+    component = TimelineMakeObservation(backend=app, log_exposures=True)
 
     SimMetricsCollector.reset()
     observation = component.make_observation("alice")

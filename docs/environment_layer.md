@@ -222,7 +222,8 @@ subclassing only the public ABC gets it for free:
   `self.reject_filtered_action(agent, action)`. Harness Tool Bridges apply the
   same check.
 - **Episode-only flows.** Subclass
-  `silisocs.environments.gm.components.observe.ObservationComponent` and
+  `silisocs.environments.gm.components.base.ObservationComponent` (also importable
+  from `components.observe`) and
   implement `observe_agent(agent_name, flow)`; the base stores the backend and
   flow tags and applies the `episode_observation_flows` short-circuit.
 - **Retuning.** `ComponentGameMaster.set_component_params(params, *, role=None)`

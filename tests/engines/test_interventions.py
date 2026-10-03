@@ -426,8 +426,6 @@ def test_set_component_params_retunes_timeline_mode_on_real_observe_component() 
     )
 
     component = TimelineMakeObservation(
-        model=None,
-        agent_names=["Alice"],
         backend=_Backend(),
         timeline_mode="follower_chronological",
     )

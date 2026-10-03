@@ -20,13 +20,14 @@ verbatim so the dedup/fallback invariants can be asserted without invoking Hydra
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.runtime.construction.agent_builders import PersonaPipelineAgentBuilder
-from silisocs.runtime.construction.agent_builders.params import build_agent_params
+from silisocs.runtime.construction.agent_builders.params import ClassPlan, build_agent_params
 from silisocs.runtime.construction.models import (
     _effective_model_config,
     _effective_model_key,
@@ -233,21 +234,20 @@ def test_field_map_name_overrides_class_block_name() -> None:
 
 
 def test_build_agent_params_field_map_name_directly() -> None:
-    params = build_agent_params(
-        {"name": "Alex", "persona": "P.", "m": "rec-mdl"},
-        1,
-        "user",
-        {"name": "name", "context": "persona", "model": "m"},
-        {},
-        {},
-        None,
-        "user",
-        "silisocs.agents.native.NativeAgent",
-        [],
-        None,
-        {"name": "block-model", "temperature": 0.2},
-        resolve_file_path=lambda p: __import__("pathlib").Path(p),
+    plan = ClassPlan(
+        name="user",
+        class_path="silisocs.agents.native.NativeAgent",
+        sim_role="user",
+        field_map={"name": "name", "context": "persona", "model": "m"},
+        default_params={},
+        class_params={},
+        memories_field=None,
+        shared_memories=[],
+        news_posts=None,
+        model={"name": "block-model", "temperature": 0.2},
+        resolve_file_path=Path,
     )
+    params = build_agent_params({"name": "Alex", "persona": "P.", "m": "rec-mdl"}, 1, plan)
     assert params["model"] == {"name": "rec-mdl", "temperature": 0.2}
 
 

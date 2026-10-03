@@ -42,6 +42,8 @@ Core runtime layers:
 ### 3. Game Master Layer (Component-Slotted Architecture)
 - `src/silisocs/environments/gm/base_game_master.py` — Base coordinator
 - `src/silisocs/environments/gm/game_master.py` — ComponentGameMaster and MultiFlowGameMaster
+  (the turn pipeline); `gm/checkpoint.py` (its checkpoint payload) and
+  `gm/routing.py` (which component serves a flow) sit beside it
 - `src/silisocs/environments/gm/components/` — Pluggable components:
   - `next_acting.py` — Determine which agent acts next
   - `observe.py` — Generate timeline/episode observations
@@ -63,8 +65,10 @@ Core runtime layers:
   turn-ending signal as `ResolveReport(..., finished=...)` (`FINISH_TOKENS` in
   `runtime/types.py`); turn policies read it and fall back to scanning the text only
   for a plain-string custom resolve.
-- **Observe components share one base** (`observe.py::ObservationComponent`: backend,
-  flow tags, the `episode_observation_flows` short-circuit). No flow name is
+- **Observe components share one base** (`components/base.py::ObservationComponent`,
+  re-exported from `observe.py`: backend, flow tags, the `episode_observation_flows`
+  short-circuit; implement `observe_agent(agent_name, flow)`). A backend declares
+  which built-ins an empty slot gets (`default_components`). No flow name is
   special: an agent class declaring `wants_episode_observation = True` (FixedAgent)
   gets `EPISODE: <n>` from the game master whatever observe component serves it;
   other flows get it only when listed in `episode_observation_flows`.
@@ -140,8 +144,10 @@ Core runtime layers:
 - `src/silisocs/runtime/execution/cli.py` — CLI entrypoint: subcommand dispatch,
   help screens, and the `@hydra.main` app
 - `src/silisocs/runtime/execution/session.py` — `compose_config`/`run_simulation`:
-  runtime assembly, model creation, initialization, simulation execution,
-  checkpoint save/resume, and artifact writing
+  the top-down run script (build, initialize or restore, run, record). Its
+  pieces live beside it: `process.py` (project root, SIGTERM, cwd/stdout restore),
+  `output_dir.py` (validation, output directory, fresh vs resume, effective
+  config) and `run_record.py` (metrics, health warnings, run events, manifest)
 - `src/silisocs/runtime/configuration/` — Config projection, external config
   loading, and validation
 - **Failure policy**: prefer failing loudly. A condition the run cannot

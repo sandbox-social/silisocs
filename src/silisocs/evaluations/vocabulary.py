@@ -41,7 +41,7 @@ class RunStatus(StrEnum):
 
 # Degraded-run counters, in one place: incremented during the run through
 # ``SimMetricsCollector.increment_counter``, warned about at run end
-# (``session._warn_degraded_health``), written to ``run_manifest.json`` under
+# (``run_record.warn_degraded_health``), written to ``run_manifest.json`` under
 # ``health``, and read back by ``RunArtifact.health``. Registering a counter here is
 # what makes it visible on all of those surfaces.
 #

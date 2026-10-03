@@ -147,11 +147,12 @@ def test_multiflow_drops_components_no_flow_routes_to(tmp_path: Any) -> None:
 
 def test_component_order_does_not_depend_on_hash_seed() -> None:
     script = (
-        "from silisocs.environments.gm.game_master import _build_flow_to_component_map, _SLOTS\n"
-        "comps = {r: {r: 0} for r in _SLOTS}\n"
+        "from silisocs.environments.gm.routing import build_flow_to_component_map\n"
+        "from silisocs.environments.gm.components.roles import COMPONENT_ROLES\n"
+        "comps = {r: {r: 0} for r in COMPONENT_ROLES}\n"
         "comps['update'].update({f'update__{f}': 0 for f in 'abcdef'})\n"
         "cfg = {'update': {'flow_map': {f: f'update__{f}' for f in 'abcdef'}}}\n"
-        "m = _build_flow_to_component_map({}, comps, cfg)\n"
+        "m = build_flow_to_component_map({}, comps, cfg)\n"
         "print([rm['update'] for rm in m.values()])\n"
     )
     outputs = {

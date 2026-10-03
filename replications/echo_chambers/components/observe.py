@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 from replications.echo_chambers.components.app import observation_to_text
@@ -15,8 +14,6 @@ class EchoChamberObservation(ObservationComponent):
     def __init__(
         self,
         *,
-        model: Any,
-        agent_names: Sequence[str],
         backend: Any,
         call_to_make_observation: str = "{name}",
         timeline_mode: str | None = None,
@@ -25,11 +22,10 @@ class EchoChamberObservation(ObservationComponent):
         timeline_posts: int | None = None,
     ) -> None:
         del call_to_make_observation, timeline_mode, recsys_type, timeline_config, timeline_posts
-        super().__init__(model=model, agent_names=agent_names)
-        self._backend = backend
+        super().__init__(backend=backend)
 
     def make_observation(self, agent_name: str) -> str:
-        name = self._agent_name(agent_name)
+        name = str(agent_name or "").strip()
         # The base engine syncs the current step onto the app action logger.
         engine_episode = int(
             getattr(getattr(self._backend, "action_logger", None), "episode_idx", 0)

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from silisocs import compose_config, load_run, run_simulation
-from silisocs.runtime.execution import session
+from silisocs.runtime.execution import process, session
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 
 _BASE = ["num_agents=2", "sim.llm.provider=scripted", "sim.max_concurrent_actions=2"]
@@ -166,7 +166,7 @@ def test_sigterm_handler_installed_from_c_is_restored_as_default(
     original = signal.getsignal(signal.SIGTERM)
     monkeypatch.setattr(signal, "getsignal", lambda _signum: None)  # as for a C handler
     try:
-        with session._restored_process_state():
+        with process.restored_process_state():
             pass  # restoring must not call signal.signal(SIGTERM, None)
         assert signal.signal(signal.SIGTERM, original) == signal.SIG_DFL
     finally:

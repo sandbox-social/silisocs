@@ -10,8 +10,9 @@ from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
 from silisocs.environments.backends.social.app import SocialBackendApp
+from silisocs.environments.gm.components.factory import required_backend as _required_backend
 from silisocs.environments.gm.components.observe import AppObservationComponent
-from silisocs.environments.gm.game_master import ComponentGameMaster, _required_backend
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.io import flush_jsonl_writers
 from silisocs.runtime.types import ActionOutput, OutputType
 

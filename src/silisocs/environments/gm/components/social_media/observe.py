@@ -38,8 +38,6 @@ class TimelineMakeObservation(ObservationComponent):
         self,
         *,
         backend: Any,
-        model: Any = None,
-        agent_names: Sequence[str] = (),
         agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
         episode_observation_flow: str | None = None,
@@ -54,8 +52,6 @@ class TimelineMakeObservation(ObservationComponent):
             agent_flow_tags=agent_flow_tags,
             episode_observation_flows=episode_observation_flows,
             episode_observation_flow=episode_observation_flow,
-            model=model,
-            agent_names=agent_names,
         )
         self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
         self._default_recsys_type = str(recsys_type or "").strip() or None

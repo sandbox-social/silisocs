@@ -308,7 +308,7 @@ class _GameMaster:
 
 def test_a_backend_that_only_narrates_is_reported_at_run_end(tmp_path, caplog):
     """Narration fills the log with rows nothing can group by, which is not committing."""
-    from silisocs.runtime.execution.session import _warn_silent_backends
+    from silisocs.runtime.execution.run_record import warn_silent_backends as _warn_silent_backends
 
     backend = _build(_NarratingBackend, tmp_path)
     backend.mumble("Ada")
@@ -321,7 +321,7 @@ def test_a_backend_that_only_narrates_is_reported_at_run_end(tmp_path, caplog):
 
 
 def test_a_backend_that_commits_is_not_reported(tmp_path, caplog):
-    from silisocs.runtime.execution.session import _warn_silent_backends
+    from silisocs.runtime.execution.run_record import warn_silent_backends as _warn_silent_backends
 
     backend = _build(_PlainBackend, tmp_path)
     backend.ping("Ada")

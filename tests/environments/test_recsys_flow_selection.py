@@ -43,8 +43,6 @@ class _FakeApp:
 def test_timeline_observe_passes_configured_recsys_type() -> None:
     app = _FakeApp()
     component = TimelineMakeObservation(
-        model=object(),
-        agent_names=("alice",),
         backend=app,
         agent_flow_tags={"alice": "active"},
         timeline_mode="pure_recsys",

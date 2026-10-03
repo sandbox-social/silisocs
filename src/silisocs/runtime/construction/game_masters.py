@@ -246,109 +246,117 @@ def _gm_tool_calling_mode(explicit: Any, alias: Any, *, path: str) -> str:
 _DEFAULT_GM_CLASS_PATH = f"{ComponentGameMaster.__module__}.{ComponentGameMaster.__qualname__}"
 
 
+# Keys an entry of env.gm_orchestration.gms may set.
+GM_ALLOWED_KEYS = frozenset(
+    {
+        "gm_name",
+        "name",
+        "class_path",
+        "sequence",
+        "mode",
+        "backend",
+        "components",
+        "restore",
+        "action_mode",
+        "tool_calling_mode",
+        "tool_calling",
+    }
+)
+
+
+def _gm_spec(
+    *,
+    path: str,
+    index: int,
+    gm_name: str,
+    class_path: str,
+    sequence: int,
+    mode: str,
+    backend: Mapping[str, Any],
+    components: Mapping[str, Any],
+    initializer: dict[str, Any],
+    action_mode: Any,
+    tool_calling_mode: Any,
+    tool_calling: Any,
+) -> dict[str, Any]:
+    """One GM's resolved spec; ``path`` is where it sits in the config (for errors)."""
+    return {
+        "gm_name": gm_name,
+        "class_path": class_path,
+        "sequence": sequence,
+        "mode": mode,
+        "backend": dict(backend),
+        "backend_path": f"{path}.backend",
+        "components": dict(components),
+        "initializer": initializer,
+        "action_mode": str(action_mode or "").strip(),
+        "tool_calling_mode": _gm_tool_calling_mode(tool_calling_mode, tool_calling, path=path),
+        "index": index,
+        "resolve_path": f"{path}.components.resolve",
+    }
+
+
 def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
-    default_gm = cfg.env.gm
+    """The GM specs: the single ``env.gm``, or each ``env.gm_orchestration.gms`` entry."""
     default_class_path = str(
         OmegaConf.select(cfg, "env.gm.class_path", default=None) or _DEFAULT_GM_CLASS_PATH
     )
-    default_spec = {
-        "gm_name": str(getattr(default_gm, "name", "environment_gm") or "environment_gm"),
-        "class_path": default_class_path,
-        "sequence": 0,
-        "mode": "shared",
-        "backend": _plain_mapping(OmegaConf.select(cfg, "env.gm.backend", default={}) or {}),
-        "backend_path": "env.gm.backend",
-        "components": _gm_components_cfg(cfg),
-        "action_mode": str(OmegaConf.select(cfg, "env.gm.action_mode", default="") or "").strip(),
-        "tool_calling_mode": _gm_tool_calling_mode(
-            OmegaConf.select(cfg, "env.gm.tool_calling_mode"),
-            OmegaConf.select(cfg, "env.gm.tool_calling"),
-            path="env.gm",
-        ),
-        "index": 0,
-        "resolve_path": "env.gm.components.resolve",
-    }
-
-    gm_orchestration_cfg = getattr(cfg.env, "gm_orchestration", None)
-    gm_specs_raw = getattr(gm_orchestration_cfg, "gms", None)
-    if (
-        not isinstance(gm_specs_raw, Sequence)
-        or isinstance(gm_specs_raw, (str, bytes))
-        or not gm_specs_raw
-    ):
-        default_spec["initializer"] = _default_gm_initializer_cfg(cfg)
-        return [default_spec]
+    default_name = str(OmegaConf.select(cfg, "env.gm.name", default=None) or "environment_gm")
+    gm_specs_raw = OmegaConf.select(cfg, "env.gm_orchestration.gms", default=None)
+    if not isinstance(gm_specs_raw, Sequence) or isinstance(gm_specs_raw, str) or not gm_specs_raw:
+        return [
+            _gm_spec(
+                path="env.gm",
+                index=0,
+                gm_name=default_name,
+                class_path=default_class_path,
+                sequence=0,
+                mode="shared",
+                backend=_plain_mapping(OmegaConf.select(cfg, "env.gm.backend", default={}) or {}),
+                components=_gm_components_cfg(cfg),
+                initializer=_default_gm_initializer_cfg(cfg),
+                action_mode=OmegaConf.select(cfg, "env.gm.action_mode", default=""),
+                tool_calling_mode=OmegaConf.select(cfg, "env.gm.tool_calling_mode"),
+                tool_calling=OmegaConf.select(cfg, "env.gm.tool_calling"),
+            )
+        ]
 
     specs: list[dict[str, Any]] = []
     for idx, gm_raw in enumerate(gm_specs_raw):
+        path = f"env.gm_orchestration.gms[{idx}]"
         if not isinstance(gm_raw, Mapping):
-            raise ValueError(f"env.gm_orchestration.gms[{idx}] must be a mapping.")
-        unsupported = sorted(
-            set(gm_raw)
-            - {
-                "gm_name",
-                "name",
-                "class_path",
-                "sequence",
-                "mode",
-                "backend",
-                "components",
-                "restore",
-                "action_mode",
-                "tool_calling_mode",
-                "tool_calling",
-            }
-        )
+            raise ValueError(f"{path} must be a mapping.")
+        unsupported = sorted(set(gm_raw) - GM_ALLOWED_KEYS)
         if unsupported:
-            raise ValueError(
-                f"Unsupported config key(s) under env.gm_orchestration.gms[{idx}]: {unsupported}"
+            raise ValueError(f"Unsupported config key(s) under {path}: {unsupported}")
+        for required in ("backend", "components"):
+            if gm_raw.get(required) is None:
+                raise ValueError(f"{path}.{required} is required.")
+        components = _plain_mapping(gm_raw["components"])
+        _validate_components_cfg(components, path=f"{path}.components")
+        backend = _plain_mapping(gm_raw["backend"])
+        _backend_config(cfg, backend, path=f"{path}.backend")
+        gm_name = str(gm_raw.get("gm_name", gm_raw.get("name", default_name)) or "").strip()
+        if not gm_name:
+            raise ValueError(f"{path} is missing gm_name/name.")
+        specs.append(
+            _gm_spec(
+                path=path,
+                index=idx,
+                gm_name=gm_name,
+                class_path=str(gm_raw.get("class_path", default_class_path) or "").strip(),
+                sequence=int(gm_raw.get("sequence", idx)),
+                mode=str(gm_raw.get("mode", "shared") or "shared").strip(),
+                backend=backend,
+                components=components,
+                initializer=_normalise_gm_initializer_cfg(
+                    components.get("initialize"), path=f"{path}.components"
+                ),
+                action_mode=gm_raw.get("action_mode", ""),
+                tool_calling_mode=gm_raw.get("tool_calling_mode"),
+                tool_calling=gm_raw.get("tool_calling"),
             )
-        raw_backend = gm_raw.get("backend")
-        if raw_backend is None:
-            raise ValueError(f"env.gm_orchestration.gms[{idx}].backend is required.")
-        raw_components = gm_raw.get("components")
-        if raw_components is None:
-            raise ValueError(f"env.gm_orchestration.gms[{idx}].components is required.")
-        components = _plain_mapping(raw_components)
-        _validate_components_cfg(
-            components,
-            path=f"env.gm_orchestration.gms[{idx}].components",
         )
-        _backend_config(
-            cfg,
-            _plain_mapping(raw_backend),
-            path=f"env.gm_orchestration.gms[{idx}].backend",
-        )
-        spec: dict[str, Any] = {
-            "gm_name": str(
-                gm_raw.get("gm_name", gm_raw.get("name", default_spec["gm_name"])) or ""
-            ).strip(),
-            "mode": str(gm_raw.get("mode", "shared") or "shared").strip(),
-        }
-        spec["class_path"] = str(gm_raw.get("class_path", default_class_path) or "").strip()
-        spec.update(
-            {
-                "sequence": int(gm_raw.get("sequence", idx)),
-                "backend": _plain_mapping(raw_backend),
-                "backend_path": f"env.gm_orchestration.gms[{idx}].backend",
-                "components": components,
-                "initializer": _normalise_gm_initializer_cfg(
-                    components.get("initialize"),
-                    path=f"env.gm_orchestration.gms[{idx}].components",
-                ),
-                "action_mode": str(gm_raw.get("action_mode", "") or "").strip(),
-                "tool_calling_mode": _gm_tool_calling_mode(
-                    gm_raw.get("tool_calling_mode"),
-                    gm_raw.get("tool_calling"),
-                    path=f"env.gm_orchestration.gms[{idx}]",
-                ),
-                "index": idx,
-                "resolve_path": f"env.gm_orchestration.gms[{idx}].components.resolve",
-            }
-        )
-        if not spec["gm_name"]:
-            raise ValueError(f"env.gm_orchestration.gms[{idx}] is missing gm_name/name.")
-        specs.append(spec)
 
     names = [str(spec["gm_name"]) for spec in specs]
     duplicates = sorted({name for name in names if names.count(name) > 1})

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 from silisocs.environments.gm.components.observe import ObservationComponent
@@ -14,8 +13,6 @@ class EchoBeliefFilteredTimelineObservation(ObservationComponent):
     def __init__(
         self,
         *,
-        model: Any,
-        agent_names: Sequence[str],
         backend: Any,
         timeline_mode: str | None = None,
         recsys_type: str | None = None,
@@ -29,8 +26,7 @@ class EchoBeliefFilteredTimelineObservation(ObservationComponent):
         include_unclassified_posts: bool = False,
     ) -> None:
         del call_to_make_observation, timeline_posts
-        super().__init__(model=model, agent_names=agent_names)
-        self._backend = backend
+        super().__init__(backend=backend)
         self._timeline_mode = str(timeline_mode or "follower_chronological")
         self._recsys_type = str(recsys_type or "").strip() or None
         self._timeline_config = dict(timeline_config or {})
@@ -59,7 +55,7 @@ class EchoBeliefFilteredTimelineObservation(ObservationComponent):
         return distance <= self._threshold
 
     def make_observation(self, agent_name: str) -> str:
-        active_name = self._agent_name(agent_name)
+        active_name = str(agent_name or "").strip()
         limit = self._max_posts or 10
         raw_limit = max(limit, limit * self._fetch_multiplier)
         raw_timeline = self._backend.get_timeline_mode(

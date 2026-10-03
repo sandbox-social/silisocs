@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 from silisocs.environments.backends.base import ActionResult, BackendApp
@@ -78,6 +79,11 @@ class SocialBackendApp(BackendApp):
     :class:`PlatformBackedSocialApp` instead of re-writing it (twitter_like,
     reddit_like).
     """
+
+    # Social timelines and the ACTION TYPE / TARGET ID / CONTENT custom grammar.
+    default_components: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {"observe": "timeline_every_turn", "resolve": "parsed_action"}
+    )
 
     # ``initialize`` is the setup summary (setup redoes it on resume); the recsys
     # rows are diagnostics older runs logged before they left the action log.

@@ -15,6 +15,7 @@ import abc
 import dataclasses
 import typing
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from silisocs.environments.backends.action_surface import COLOR_TYPE, ActionSurface
@@ -115,6 +116,12 @@ class BackendApp(ActionSurface, EventLog, metaclass=abc.ABCMeta):
     replay_mapper: typing.ClassVar[
         staticmethod[[str, Mapping[str, Any]], ActionOutput | None] | None
     ] = None
+
+    # The component built-ins a game master uses for a slot its config leaves
+    # empty, by role. A tier with its own observation/action grammar overrides it.
+    default_components: typing.ClassVar[Mapping[str, str]] = MappingProxyType(
+        {"observe": "app_observation", "resolve": "generic_action"}
+    )
 
     @classmethod
     def replay_skipped_labels(cls) -> frozenset[str]:

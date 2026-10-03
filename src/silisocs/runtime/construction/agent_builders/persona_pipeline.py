@@ -28,6 +28,7 @@ from silisocs.runtime.construction.agent_builders.common import (
 )
 from silisocs.runtime.construction.agent_builders.fixed_actions import FixedActionBuilder
 from silisocs.runtime.construction.agent_builders.params import (
+    ClassPlan,
     build_agent_params,
     mark_lenient_params,
 )
@@ -234,33 +235,29 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
         class_model = class_cfg.get("model") or default_params.get("model")
         _validate_class_model(class_name, class_model)
         fixed_action_cfg = class_cfg.get("fixed_action") if isinstance(class_cfg, Mapping) else None
-        derive_name_from_context = bool(class_cfg.get("derive_name_from_context", False))
-        name_words = int(class_cfg.get("name_from_context_words", 2) or 2)
 
+        plan = ClassPlan(
+            name=class_name,
+            class_path=class_path,
+            sim_role=sim_role,
+            field_map=field_map,
+            default_params=default_params,
+            class_params=class_params,
+            memories_field=mem_field,
+            shared_memories=shared,
+            news_posts=news_posts,
+            model=class_model,
+            resolve_file_path=self._resolve_file_path,
+            derive_name_from_context=bool(class_cfg.get("derive_name_from_context", False)),
+            name_words=int(class_cfg.get("name_from_context_words", 2) or 2),
+        )
         agents: list[AgentConfig] = []
         for idx, record in enumerate(records, start=1):
             # When personas are recycled to satisfy a larger `count`, each extra
             # pass over the base records gets a numbered suffix so agent names
             # stay unique (e.g. `Alex` -> `Alex 2`).
             copy_index = (idx - 1) // base_record_count if base_record_count else 0
-            params = build_agent_params(
-                record,
-                idx,
-                class_name,
-                field_map,
-                default_params,
-                class_params,
-                mem_field,
-                sim_role,
-                class_path,
-                shared,
-                news_posts,
-                class_model,
-                resolve_file_path=self._resolve_file_path,
-                derive_name_from_context=derive_name_from_context,
-                name_words=name_words,
-                name_suffix_index=copy_index,
-            )
+            params = build_agent_params(record, idx, plan, name_suffix_index=copy_index)
             self._attach_fixed_action(
                 params,
                 class_cfg=fixed_action_cfg,

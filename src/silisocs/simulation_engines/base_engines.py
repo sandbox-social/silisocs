@@ -34,7 +34,6 @@ from silisocs.simulation_engines.runtime_base import (
     set_gm_episode_index,
 )
 from silisocs.simulation_engines.scheduling import SchedulingMixin, _ensure_gm_method
-from silisocs.simulation_engines.worker_cap import resolve_configured_worker_cap
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,7 +55,6 @@ class RuntimeEngine(SchedulingMixin):
     def __init__(
         self,
         *,
-        config: Any | None = None,
         loop_strategy: LoopStrategy | None = None,
         step_strategy: StepStrategy | None = None,
         turn_policy: TurnPolicy | None = None,
@@ -67,9 +65,12 @@ class RuntimeEngine(SchedulingMixin):
         seed: int = 0,
         probe_runner: ProbeRunner | None = None,
         recorder: EngineRecorder | None = None,
+        worker_cap: int | None = None,
         executor: str = "threads",
     ) -> None:
-        self.config = config
+        """Assemble the engine from built parts (``runtime.construction.build_engine``
+        reads the config); ``worker_cap`` is ``sim.max_concurrent_actions``.
+        """
         self.loop_strategy = loop_strategy or FixedStepsLoopStrategy()
         self.step_strategy = step_strategy or BaseStepStrategy()
         self.turn_policy = turn_policy or build_turn_policy(
@@ -90,21 +91,8 @@ class RuntimeEngine(SchedulingMixin):
         self.interventions = interventions
         self.seed = int(seed)
         self.probe_runner = probe_runner
-        output_dir = ""
-        record_active_agent_names = False
-        if config is not None:
-            output_dir = str(getattr(config, "output_dir", "") or "")
-            telemetry_cfg = getattr(getattr(config, "sim", None), "telemetry", None)
-            record_active_agent_names = bool(
-                getattr(telemetry_cfg, "record_active_agent_names", False)
-            )
-        self.recorder = recorder or DefaultEngineRecorder(
-            output_dir=output_dir,
-            record_active_agent_names=record_active_agent_names,
-        )
-        self._configured_worker_cap = (
-            resolve_configured_worker_cap(config) if config is not None else None
-        )
+        self.recorder = recorder or DefaultEngineRecorder(output_dir="")
+        self._configured_worker_cap = worker_cap
         self._action_phase_cap: int | None = None
         self._gm_locks: dict[int, threading.Lock] = {}
         self._gm_locks_guard = threading.Lock()

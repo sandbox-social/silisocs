@@ -6,11 +6,18 @@ import logging
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 from silisocs.environments.gm.components.action_filter import FlowActionFilter
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
-from silisocs.runtime.types import FINISH_TOKENS, ActionOutput, ActionSpec, ResolveReport
+from silisocs.runtime.types import (
+    FINISH_TOKENS,
+    ActionOutput,
+    ActionSpec,
+    ResolveReport,
+    flow_of,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -122,8 +129,20 @@ class ActionPromptComponent(BaseComponent, ABC):
         """Return an action spec for one agent."""
 
 
-class ObservationComponent(BaseComponent, ABC):
-    """Base class for components that build one agent observation."""
+def episode_observation(backend: Any) -> str:
+    """The bare ``EPISODE: <n>`` observation a fixed/pre-scripted agent parses."""
+    return f"EPISODE: {backend.current_episode()}"
+
+
+class ObservationComponent(BaseComponent):
+    """Base class for components that build one agent observation.
+
+    Implement :meth:`observe_agent` (the observation for an agent of a given flow)
+    and the base supplies the rest: the backend, the agent -> flow tags, and the
+    ``episode_observation_flows`` short-circuit — an agent whose flow is listed
+    receives the bare ``EPISODE: <n>`` observation instead. A component that needs
+    full control overrides :meth:`make_observation` itself.
+    """
 
     # Declare True when make_observation neither mutates GM/component state nor
     # performs backend writes; the engine then skips the per-GM lock around it,
@@ -131,10 +150,52 @@ class ObservationComponent(BaseComponent, ABC):
     # thread-local connections are safe alongside the single writer). Defaults
     # to False so custom components keep the serialized path unless they opt in.
     read_only: bool = False
+    # Defaults for a subclass whose own __init__ does not call super().__init__.
+    _backend: Any = None
+    _agent_flow_tags: Mapping[str, str] = MappingProxyType({})
+    _episode_observation_flows: frozenset[str] = frozenset()
 
-    @abstractmethod
+    def __init__(
+        self,
+        *,
+        backend: Any | None = None,
+        agent_flow_tags: Mapping[str, str] | None = None,
+        episode_observation_flows: Sequence[str] | None = None,
+        episode_observation_flow: str | None = None,
+    ) -> None:
+        self._backend = backend
+        self._agent_flow_tags = dict(agent_flow_tags or {})
+        flows = list(episode_observation_flows or ())
+        if episode_observation_flow is not None:
+            warnings.warn(
+                "observe param episode_observation_flow (singular) is deprecated; use "
+                "episode_observation_flows: [<flow>] instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            flows.append(episode_observation_flow)
+        self._episode_observation_flows = frozenset(
+            str(flow).strip() for flow in flows if str(flow).strip()
+        )
+
+    def flow_for(self, agent_name: str) -> str:
+        """The flow tag of ``agent_name`` (``default`` when untagged)."""
+        return flow_of(self._agent_flow_tags, agent_name)
+
     def make_observation(self, agent_name: str) -> str:
         """Return an observation for one agent."""
+        name = str(agent_name or "").strip()
+        flow = self.flow_for(name)
+        if flow in self._episode_observation_flows:
+            return episode_observation(self._backend)
+        return self.observe_agent(name, flow)
+
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        """Return ``agent_name``'s observation (its flow is not short-circuited)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement observe_agent(agent_name, flow) "
+            "or override make_observation(agent_name)."
+        )
 
 
 def is_finish_token(text: Any) -> bool:

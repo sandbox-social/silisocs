@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,79 +35,82 @@ def mark_lenient_params(params: dict[str, Any], own_keys: set[str]) -> None:
     params[LENIENT_PARAMS_KEY] = sorted(lenient)
 
 
+@dataclass(frozen=True)
+class ClassPlan:
+    """One persona class's resolved settings, built once and applied to each record."""
+
+    name: str
+    class_path: str
+    sim_role: str
+    field_map: Mapping[str, Any]
+    default_params: Mapping[str, Any]
+    class_params: Mapping[str, Any]
+    memories_field: str | None
+    shared_memories: list[str]
+    news_posts: dict[str, str] | None
+    model: Any
+    resolve_file_path: Callable[[str], Path]
+    derive_name_from_context: bool = False
+    name_words: int = 2
+
+
 def build_agent_params(
-    record: dict,
-    idx: int,
-    class_name: str,
-    field_map: dict,
-    default_params: dict,
-    class_params: dict,
-    mem_field: str | None,
-    sim_role: str,
-    class_path: str,
-    shared: list[str],
-    news_posts: dict[str, str] | None,
-    class_model: Any,
-    *,
-    resolve_file_path: Callable[[str], Path],
-    derive_name_from_context: bool = False,
-    name_words: int = 2,
-    name_suffix_index: int = 0,
+    record: dict, idx: int, plan: ClassPlan, *, name_suffix_index: int = 0
 ) -> dict[str, Any]:
     """Build one runtime agent params dict from one persona record."""
-    mapped = _map_record_fields(record, field_map)
+    mapped = _map_record_fields(record, dict(plan.field_map))
 
     params: dict[str, Any] = {}
-    params.update(default_params)
-    params.update(class_params)
+    params.update(plan.default_params)
+    params.update(plan.class_params)
     params.update({k: v for k, v in mapped.items() if v is not None})
 
     context = coerce_text(params.get("context"))
     if not context:
         raise ValueError(
-            f"Class `{class_name}` record {idx} missing `context` "
-            f"(field_map.context={field_map.get('context')!r}). "
+            f"Class `{plan.name}` record {idx} missing `context` "
+            f"(field_map.context={plan.field_map.get('context')!r}). "
             f"Fields: {_record_fields(record)}"
         )
 
     name = coerce_text(params.get("name"), joiner=" ")
-    if not name and derive_name_from_context:
-        name = derive_name(context, words=name_words)
+    if not name and plan.derive_name_from_context:
+        name = derive_name(context, words=plan.name_words)
     if not name:
         raise ValueError(
-            f"Class `{class_name}` record {idx} missing `name` "
+            f"Class `{plan.name}` record {idx} missing `name` "
             "(map one with field_map.name, or set derive_name_from_context: true to take "
             "it from the persona text) "
-            f"(field_map.name={field_map.get('name')!r}). Fields: {_record_fields(record)}"
+            f"(field_map.name={plan.field_map.get('name')!r}). Fields: {_record_fields(record)}"
         )
     if name_suffix_index > 0:
         # Recycled persona pass: disambiguate the repeated name (`Alex` -> `Alex 2`).
         name = f"{name} {name_suffix_index + 1}"
 
-    if "specific_memories" not in params and mem_field:
-        params["specific_memories"] = extract_path(record, mem_field)
+    if "specific_memories" not in params and plan.memories_field:
+        params["specific_memories"] = extract_path(record, plan.memories_field)
     params["specific_memories"] = normalize_memories(params.get("specific_memories", []))
 
-    if news_posts is not None:
-        params["posts"] = news_posts
+    if plan.news_posts is not None:
+        params["posts"] = plan.news_posts
 
     params["name"] = name
     params["context"] = context
-    params["sim_role"] = {"name": sim_role, "module_path": class_path}
+    params["sim_role"] = {"name": plan.sim_role, "module_path": plan.class_path}
     params["style"] = coerce_text(params.get("style", ""))
     params["seed_post"] = coerce_text(params.get("seed_post", ""))
     params["bio"] = coerce_text(params.get("bio", ""))
 
     plan_file = str(params.get("fixed_action_plan_file", "") or "").strip()
     if plan_file:
-        params["fixed_action_plan_file"] = str(resolve_file_path(plan_file))
+        params["fixed_action_plan_file"] = str(plan.resolve_file_path(plan_file))
 
     goal = params.get("goal")
     params["goal"] = coerce_text(goal) if goal is not None else None
-    if shared:
-        params["shared_memories"] = shared
+    if plan.shared_memories:
+        params["shared_memories"] = plan.shared_memories
 
-    model = _agent_model(mapped.get("model"), class_model)
+    model = _agent_model(mapped.get("model"), plan.model)
     if model is not None:
         params["model"] = model
 

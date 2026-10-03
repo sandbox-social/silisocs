@@ -12,7 +12,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from silisocs.runtime.execution.manifest import build_run_manifest
-from silisocs.runtime.execution.session import _resolved_llm_provider
+from silisocs.runtime.execution.run_record import resolved_llm_provider as _resolved_llm_provider
 
 
 @pytest.mark.parametrize(
