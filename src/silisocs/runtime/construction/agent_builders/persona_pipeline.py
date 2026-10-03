@@ -23,7 +23,6 @@ from silisocs.runtime.construction.agent_builders.common import (
     extract_path,
     normalize_memories,
     resolve_source,
-    safe_path_exists,
     to_plain,
     validate_unique_agent_names,
 )
@@ -235,7 +234,7 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
         class_model = class_cfg.get("model") or default_params.get("model")
         _validate_class_model(class_name, class_model)
         fixed_action_cfg = class_cfg.get("fixed_action") if isinstance(class_cfg, Mapping) else None
-        derive_name_from_context = self._should_derive_name(class_cfg, data_cfg)
+        derive_name_from_context = bool(class_cfg.get("derive_name_from_context", False))
         name_words = int(class_cfg.get("name_from_context_words", 2) or 2)
 
         agents: list[AgentConfig] = []
@@ -352,17 +351,6 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
         )
         return [records[idx % base] for idx in range(count)]
 
-    def _should_derive_name(
-        self, class_cfg: Mapping[str, Any], data_cfg: Mapping[str, Any]
-    ) -> bool:
-        """Return whether this class intentionally derives names from context."""
-        if bool(class_cfg.get("derive_name_from_context", False)):
-            return True
-        if str(data_cfg.get("source", "")).strip().lower() != "hf_dataset":
-            return False
-        dataset = str(data_cfg.get("dataset", "")).strip().lower()
-        return dataset == "nvidia/nemotron-personas-usa"
-
     def _normalize_compat(self, class_name: str, value: Any) -> str:
         compat = str(value or "").strip().lower()
         if compat and compat != "concordia":
@@ -428,19 +416,6 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
     def _load_fixed_action_sets(self) -> dict[str, list[dict[str, Any]]]:
         return self.fixed_actions.load_fixed_action_sets()
 
-    def _build_fixed_action_config(
-        self,
-        *,
-        class_cfg: Any,
-        fixed_action_sets: dict[str, list[dict[str, Any]]],
-        render_context: Mapping[str, Any],
-    ) -> dict[str, Any] | None:
-        return self.fixed_actions.build_fixed_action_config(
-            class_cfg=class_cfg,
-            fixed_action_sets=fixed_action_sets,
-            render_context=render_context,
-        )
-
     def _load_records(
         self,
         data_cfg: dict[str, Any],
@@ -455,10 +430,8 @@ class PersonaPipelineAgentBuilder(AgentBuilder):
     def _load_memories(self, value: Any) -> list[str]:
         return self.records.load_memories(value)
 
-    _to_plain = staticmethod(to_plain)
     _normalize_memories = staticmethod(normalize_memories)
     _coerce_text = staticmethod(coerce_text)
     _extract_path = staticmethod(extract_path)
     _resolve_source = staticmethod(resolve_source)
     _derive_name = staticmethod(derive_name)
-    _safe_path_exists = staticmethod(safe_path_exists)

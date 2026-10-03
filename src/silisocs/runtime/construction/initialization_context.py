@@ -3,31 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.initialization.context import InitializationContext
-from silisocs.runtime.construction.game_masters import DEFAULT_FLOW_TAG
+from silisocs.runtime.construction.agent_builders.common import normalize_memories
 from silisocs.runtime.construction.specs import RuntimeSpec
-
-
-def _normalize_memories(memories: Any) -> list[str]:
-    if memories is None:
-        return []
-    # A config list is a ListConfig, not a list: without this it would fail the
-    # isinstance check below and be str()-ed whole, turning the memories into one
-    # entry holding the list's repr with interpolations left unresolved.
-    if OmegaConf.is_config(memories):
-        memories = OmegaConf.to_container(memories, resolve=True)
-    if isinstance(memories, str):
-        lines = [line.strip() for line in memories.splitlines() if line.strip()]
-        if lines:
-            return lines
-        return [memories.strip()] if memories.strip() else []
-    if isinstance(memories, list):
-        return [str(item).strip() for item in memories if str(item).strip()]
-    return [str(memories).strip()] if str(memories).strip() else []
+from silisocs.runtime.types import DEFAULT_FLOW_TAG
 
 
 def build_initializer_context(
@@ -40,7 +22,7 @@ def build_initializer_context(
             cfg, "agents.persona_pipeline.defaults.shared_memories"
         )
 
-    shared_memories = tuple(_normalize_memories(shared_memories_cfg))
+    shared_memories = tuple(normalize_memories(shared_memories_cfg))
     player_shared_memories: dict[str, tuple[str, ...]] = {}
     player_specific_memories: dict[str, tuple[str, ...]] = {}
     player_specific_context: dict[str, str] = {}
@@ -51,7 +33,7 @@ def build_initializer_context(
     for agent in agent_configs:
         agent_name = str(agent.params["name"])
         player_specific_memories[agent_name] = tuple(
-            _normalize_memories(agent.params.get("specific_memories", []))
+            normalize_memories(agent.params.get("specific_memories", []))
         )
         player_specific_context[agent_name] = str(agent.params.get("context", ""))
         sim_role = agent.params.get("sim_role", {})
@@ -61,7 +43,7 @@ def build_initializer_context(
         agent_bios[agent_name] = str(agent.params.get("bio", ""))
         # An agent's ``shared_memories`` param is its class's block (persona defaults
         # plus class-level); it is shared within that class, not across the run.
-        own_shared = _normalize_memories(agent.params.get("shared_memories", []))
+        own_shared = normalize_memories(agent.params.get("shared_memories", []))
         player_shared_memories[agent_name] = tuple(dict.fromkeys((*shared_memories, *own_shared)))
 
     return InitializationContext(

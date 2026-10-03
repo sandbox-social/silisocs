@@ -11,19 +11,12 @@ from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.runtime.configuration.validation._persona import uses_persona_builder
 from silisocs.runtime.model_fields import MODEL_FIELDS
 
 # Shared config-key vocabularies (single source of truth for both the config
 # validator here and the GM-spec builder in construction/game_masters.py).
-COMPONENT_SLOT_NAMES: tuple[str, ...] = (
-    "initialize",
-    "next_acting",
-    "action_prompt",
-    "observe",
-    "resolve",
-    "update",
-)
 BACKEND_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"type", "class_path", "params", "enabled_actions", "excluded_actions", "action_aliases"}
 )
@@ -92,8 +85,8 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
     _assert_allowed_keys(cfg, "env.gm.backend", set(BACKEND_ALLOWED_KEYS))
     _assert_allowed_keys(cfg, "env.gm_orchestration", {"gms", "flow_bindings"})
     _assert_allowed_keys(cfg, "env.gm_orchestration.flow_bindings", {"flow_to_gms"})
-    _assert_allowed_keys(cfg, "env.gm.components", set(COMPONENT_SLOT_NAMES))
-    for slot in COMPONENT_SLOT_NAMES:
+    _assert_allowed_keys(cfg, "env.gm.components", set(COMPONENT_ROLES))
+    for slot in COMPONENT_ROLES:
         _assert_component_slot(cfg, f"env.gm.components.{slot}")
 
     _assert_allowed_keys(
@@ -345,6 +338,7 @@ def _validate_engine_slots(cfg: DictConfig) -> None:
     ``sim.engine.step.buit_in`` or a bogus ``step.params`` key) would silently fall
     back to defaults instead of failing loudly.
     """
+    _reject_retired_engine_path(OmegaConf.select(cfg, "sim.engine.class_path"))
     for slot in ("step", "loop", "turn_policy", "participation"):
         _assert_allowed_keys(cfg, f"sim.engine.{slot}", set(_POLICY_SLOT_KEYS))
 
@@ -367,6 +361,30 @@ def _validate_engine_slots(cfg: DictConfig) -> None:
         _assert_allowed_keys(cfg, "sim.engine.step.params", set(ENGINE_STEP_PARAM_KEYS))
 
     _validate_gm_scoped_maps(cfg)
+
+
+# Engine presets retired in the strategy-based refactor; a stale
+# ``sim.engine.class_path`` naming one gets this migration hint, not an ImportError.
+_RETIRED_ENGINE_PATHS = frozenset(
+    {
+        "silisocs.simulation_engines.base_engines.BaseRuntimeEngine",
+        "silisocs.simulation_engines.base_engines.FlowRuntimeEngine",
+        "silisocs.simulation_engines.base_engines.MultiGMRuntimeEngine",
+    }
+)
+_RETIRED_ENGINE_MODULE = "silisocs.simulation_engines.multi_gm"
+
+
+def _reject_retired_engine_path(class_path: Any) -> None:
+    path = str(class_path or "")
+    if path in _RETIRED_ENGINE_PATHS or path.split(".")[:3] == _RETIRED_ENGINE_MODULE.split("."):
+        raise ValueError(
+            f"Retired engine class_path {path!r}. The BaseRuntimeEngine/FlowRuntimeEngine/"
+            "MultiGMRuntimeEngine presets and the silisocs.simulation_engines.multi_gm "
+            "module were removed: traversal is now selected by sim.engine.step.built_in "
+            "(base | flow | multi_gm | multi_gm_serial | multi_gm_staged) with no engine "
+            "class_path. Drop sim.engine.class_path and set sim.engine.step.built_in instead."
+        )
 
 
 def _validate_activity_transition_rates(cfg: DictConfig) -> None:

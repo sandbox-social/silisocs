@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from silisocs.evaluations.action_events import RUN_COMPLETE_MARKER
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.evaluations.study_matrix import matrix_cell
 from silisocs.runtime.checkpointing import resolve_checkpoint_source
@@ -48,7 +49,6 @@ from silisocs.studies.study_types import (
 )
 
 PROCESS_TIMEOUT_RC = 124
-RUN_COMPLETE_MARKER = "RUN_COMPLETE.json"
 OUTPUT_DIR_PREFIX = "Output directory:"
 
 # The execution surface the CLI drives. Everything else — subprocess plumbing,

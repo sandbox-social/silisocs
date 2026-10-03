@@ -311,8 +311,9 @@ cycle. The kinds, their fields, and validation rules are documented in
 
 The invariants a contributor must preserve:
 
-- **Dispatch runs at the single-threaded loop boundary** (`simulation_engines/
-  interventions.py`, called from `FixedStepsLoopStrategy`), so handlers mutate
+- **Dispatch runs at the single-threaded loop boundary**
+  (`simulation_engines/interventions/schedule.py`, called from
+  `FixedStepsLoopStrategy`), so handlers mutate
   engine/GM/backend state without locks. Do not move dispatch into a concurrent
   phase.
 - **Fired-ness is a pure function of `(schedule, step)`** — no checkpoint-schema
@@ -342,8 +343,12 @@ The invariants a contributor must preserve:
   `action_prompt` / `initialize` are out of scope.
 - **Adding a kind:** subclass `InterventionHandler` (declare `kind`,
   `persistent`, `allowed_keys`, `validate`, `apply`; `retired_keys` maps a removed
-  key to its migration hint) and reference it via `kind: custom` (loaded through
-  `build_slot`; a class that is not an `InterventionHandler` raises `TypeError`).
+  key to its migration hint; `turn_policy_slot` if it installs a turn policy) and
+  either register it with `@register_intervention` (the built-ins do, one module
+  per family under `simulation_engines/interventions/`) or reference it per action
+  via `kind: custom` + `class_path` (loaded through `build_slot`; a class that is
+  not an `InterventionHandler` raises `TypeError`). The package exports the target
+  helpers a handler needs (`resolve_gm`, `validate_gm_target`, ...).
   Action keys are strict: an undeclared key fails validation. `ctx.config_path`
   names the action being applied, so a handler's build errors point at it.
 - **Custom loops drive interventions through the helpers.** A custom
@@ -720,11 +725,11 @@ there is no backend-level replay method.
    directly. Every shipped backend does this.
 2. *Action-event replay.* A **mechanism owned by the pluggable
    `sim.checkpoint.restore` strategy**, not by the backend. The built-in
-   `social_action_event_replay` strategy keeps per-backend event→action mappings in
-   a registry keyed by `backend_type` (`runtime/checkpointing/replay_mappers.py`);
-   a backend "supports replay" exactly when a mapper is registered for its
-   `backend_type`. Opt in with `register_replay_mapper(backend_type, mapper)`
-   (mirrors `register_llm_provider`) — no core edit. A custom
+   `social_action_event_replay` strategy asks each backend for its event→action
+   mapper: the class's `replay_mapper` ClassVar (declared like
+   `replay_mapper = staticmethod(fn)`, inherited by subclasses), or one registered
+   for its `backend_type` with `register_replay_mapper` (a registration wins); a
+   backend "supports replay" exactly when it has one — no core edit. A custom
    `sim.checkpoint.restore` strategy implements `restore(self, context:
    RestoreContext)`; new restore inputs go on `RestoreContext`, never on the
    signature. Each backend class declares

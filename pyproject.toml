@@ -248,7 +248,7 @@ ignore_imports = [
   # Mutual lazy pair, both sides commented in code: `swap_component` reuses the
   # config-layer slot-shape validator, while validation imports this module to
   # check intervention schedules.
-  "silisocs.simulation_engines.interventions -> silisocs.runtime.configuration.validation",
+  "silisocs.simulation_engines.interventions.components -> silisocs.runtime.configuration.validation",
   # `NativeAgent.__init__` takes an `AgentInitializationContext`; the type lives
   # with the initializer that produces it.
   "silisocs.agents.native -> silisocs.initialization.context",

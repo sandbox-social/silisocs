@@ -15,6 +15,7 @@ from silisocs.environments.backends.base import ActionResult, VisualizerSpec, ap
 from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
+from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 
 # Custom-mode verbs (ACTION TYPE: ...) and the action each performs.
 _REPOST = CustomVerb(
@@ -45,6 +46,8 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     action_logger: Any = None
     # The SQLite engine the inherited lifecycle builds over db_path (and checkpoints).
     platform_class = TwitterLikePlatform
+    # Action-event replay: the logged-event -> action mapping lives beside this app.
+    replay_mapper = staticmethod(microblog_event_to_replay_action)
     # Setup and read rows this app logs (replay skips them).
     non_replayable_labels = frozenset(
         {"init_follow", "get_own_timeline", "get_trending", "do_nothing"}

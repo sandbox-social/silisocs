@@ -671,21 +671,24 @@ A backend supports checkpoint restore in either (or both) of two ways.
 2. **Action-event replay.** This is a mechanism owned by the pluggable
    `sim.checkpoint.restore` strategy, **not** by the backend. Backends implement
    no replay method. Instead, the built-in `social_action_event_replay` strategy
-   consults a registry keyed by `backend_type` that maps a backend family's
-   logged action vocabulary to the actions that reconstruct it. A backend
-   "supports replay" exactly when a mapper is registered for its `backend_type`.
-   Register one with `register_replay_mapper` (mirrors `register_llm_provider`)
-   — no core edit and no backend method required:
+   asks the backend for a *replay mapper*: a plain function that maps the
+   backend's logged action vocabulary to the actions that reconstruct it. A
+   backend "supports replay" exactly when it has one. Declare it on the class
+   (subclasses inherit it), the way `TwitterLikeApp` does:
 
     ```python
-    from silisocs.runtime.checkpointing import register_replay_mapper
-
     def my_event_to_action(label, data):
         # return an ActionOutput that replays (label, data), or None to skip
         ...
 
-    register_replay_mapper("your_backend", my_event_to_action)
+    class YourApp(BackendApp):
+        replay_mapper = staticmethod(my_event_to_action)
     ```
+
+    To add one without touching the class, call
+    `register_replay_mapper("your_backend_type", my_event_to_action)` from
+    `silisocs.runtime.checkpointing` before the resume runs; a registration for
+    the GM's `backend_type` wins over the declared mapper.
 
     The strategy pre-filters the rows: a label the backend class declares in
     `non_replayable_labels` (a `ClassVar[frozenset[str]]`; declare only your

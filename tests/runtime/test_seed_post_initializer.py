@@ -155,7 +155,7 @@ def test_seed_posts_use_the_backend_post_action_with_post_args() -> None:
 
 def test_seed_posts_on_a_backend_without_a_post_action_fail_loudly() -> None:
     gm = _GM("market", ("default",), backend=object())
-    with pytest.raises(ValueError, match=r"seed posts: .*declares no post action.*inject_action"):
+    with pytest.raises(ValueError, match=r"seed posts: .*does not provide post_action"):
         _seed(SeedPostsSimulationInitializer(seed_post_provider=_Provider()), ["A"], [gm])
 
 

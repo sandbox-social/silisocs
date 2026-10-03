@@ -33,7 +33,7 @@ __all__ = [
 _REMOVED_BUILDER = (
     "build_game_master_initializer was removed: a GM initializer is built by the game "
     "master's `initialize` component slot (env.gm.components.initialize; builder: "
-    "silisocs.environments.gm.components.factory.build_initialize_component)."
+    'silisocs.environments.gm.components.factory.build_component("initialize", ...)).'
 )
 
 

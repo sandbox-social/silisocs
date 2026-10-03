@@ -30,6 +30,7 @@ from silisocs.environments.backends.viewer_source import (
     ViewerSource,
     load_viewer_factory,
 )
+from silisocs.evaluations.action_events import is_run_dir
 from silisocs.evaluations.run_artifact import load_run
 
 _log = logging.getLogger("silisocs.studio")
@@ -128,7 +129,7 @@ def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) ->
     to the conventional ``<backend_type>.db`` (:func:`_legacy_database`).
     """
     root = Path(run_dir).resolve()
-    if not (root / "run_manifest.json").is_file():
+    if not is_run_dir(root):
         return []
     found: dict[tuple[str, Path | str], RunViewer] = {}
     for gm in load_run(root).game_masters:

@@ -218,49 +218,6 @@ def test_native_agent_set_state_caps_restored_memory() -> None:
     assert memories[0] == "old 95"
 
 
-def test_native_game_master_contract_uses_plain_actor_names() -> None:
-    from silisocs.environments.gm.runtime import GameMasterProtocol
-
-    class _GM:
-        name = "gm"
-
-        def acting_agents(self, candidate_agents: Sequence[Any]) -> list[str]:
-            assert [agent.name for agent in candidate_agents] == ["Alice"]
-            return ["Alice"]
-
-        def initialize(self, *, agents: Sequence[Any], context: Any) -> None:
-            del agents, context
-
-        def update(self, *, step: int, agents: Sequence[Any], context: Any | None = None) -> None:
-            del step, agents, context
-
-        def action_prompt(self, agent_name: str) -> ActionSpec:
-            return ActionSpec(f"Do one thing, {agent_name}", OutputType.TEXT)
-
-        def make_observation(self, agent_name: str) -> str:
-            return f"obs:{agent_name}"
-
-        def resolve_action(self, agent_name: str, action: ActionOutput) -> str:
-            return f"resolved:{agent_name}:{action.text}"
-
-    gm: GameMasterProtocol = _GM()
-
-    assert gm.acting_agents([SimpleNamespace(name="Alice")]) == ["Alice"]
-    assert gm.action_prompt("Alice").prompt == "Do one thing, Alice"
-    assert gm.make_observation("Alice") == "obs:Alice"
-    assert gm.resolve_action("Alice", ActionOutput.from_text("hello")) == "resolved:Alice:hello"
-
-
-def test_native_game_master_protocol_uses_canonical_methods_only() -> None:
-    from silisocs.environments.gm.runtime import GameMasterProtocol
-
-    assert "initialize" in GameMasterProtocol.__dict__
-    assert "update" in GameMasterProtocol.__dict__
-    assert "action_prompt" in GameMasterProtocol.__dict__
-    assert "initialize_backend" not in GameMasterProtocol.__dict__
-    assert "post_seed_posts" not in GameMasterProtocol.__dict__
-
-
 def test_non_native_agent_class_requires_explicit_concordia_compat() -> None:
     instance = AgentConfig(
         class_path="types.SimpleNamespace",

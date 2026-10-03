@@ -18,7 +18,6 @@ from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.environments.gm.components.base import (
     HARNESS_TURNS_COUNTER,
-    HOT_SWAPPABLE_ROLES,
     ActionPromptComponent,
     BaseComponent,
     InitializeComponent,
@@ -29,12 +28,12 @@ from silisocs.environments.gm.components.base import (
     is_finish_token,
 )
 from silisocs.environments.gm.components.factory import (
-    COMPONENT_ROLES,
     ComponentWiring,
     build_component,
     build_role_components,
 )
 from silisocs.environments.gm.components.observe import episode_observation
+from silisocs.environments.gm.components.roles import COMPONENT_ROLES, HOT_SWAPPABLE_ROLES
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
@@ -48,6 +47,7 @@ from silisocs.runtime.types import (
     ActionSpec,
     OutputType,
     ResolveReport,
+    flow_of,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -716,7 +716,7 @@ class ComponentGameMaster(BaseGameMaster):
         )
 
     def _flow_for_agent(self, agent_name: str) -> str:
-        return str(self.agent_flow_tags.get(agent_name, "default") or "default")
+        return flow_of(self.agent_flow_tags, agent_name)
 
     def _component_for_agent_role(self, *, agent_name: str, role: str) -> Any:
         flow = self._flow_for_agent(agent_name)

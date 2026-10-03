@@ -25,7 +25,6 @@ from silisocs.runtime.configuration.validation.data_files import validate_data_f
 from silisocs.runtime.configuration.validation.run_dir import RunDirInterpolationCheck
 from silisocs.runtime.configuration.validation.runtime_structure import (
     BACKEND_ALLOWED_KEYS,
-    COMPONENT_SLOT_NAMES,
     ENGINE_STEP_PARAM_KEYS,
     validate_component_slot_shape,
     validate_runtime_structure,
@@ -34,7 +33,6 @@ from silisocs.runtime.configuration.validation.structure import validate_scenari
 
 __all__ = [
     "BACKEND_ALLOWED_KEYS",
-    "COMPONENT_SLOT_NAMES",
     "ENGINE_STEP_PARAM_KEYS",
     "RunDirInterpolationCheck",
     "validate_class_paths",

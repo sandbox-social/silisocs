@@ -16,6 +16,7 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
+from silisocs.exceptions import ConfigurationError
 from silisocs.runtime.language_models import LanguageModel, select_large_language_model
 from silisocs.runtime.model_fields import MODEL_FIELDS
 
@@ -60,8 +61,13 @@ def _effective_model_config(
             eff[field] = override[field]
     if not eff.get("name"):
         eff["name"] = global_llm.get("name")
-    temp_val = eff.get("temperature")
-    eff["temperature"] = 0.5 if temp_val is None else float(temp_val)
+    if eff.get("temperature") is None:
+        # The packaged sim.llm sets one; null here would be an invented default.
+        raise ConfigurationError(
+            "sim.llm.temperature (or the per-agent model block's temperature) is null; "
+            "set a number."
+        )
+    eff["temperature"] = float(eff["temperature"])
     eff["disabled"] = bool(eff.get("disabled", False))
     eff["api_base"] = eff.get("api_base") or None
     eff["api_key"] = eff.get("api_key") or None

@@ -97,11 +97,11 @@ persona_pipeline:
         source: hf_dataset
         dataset: nvidia/Nemotron-Personas-USA
         split: train
+      # Nemotron records have no name field: derive it from the persona text.
+      # Datasets with a name column map it with field_map.name instead.
+      derive_name_from_context: true
       field_map:
         context: persona
-        # Name is derived for nvidia/Nemotron-Personas-USA by the default builder.
-        # Other HF datasets should map a real name field or set
-        # derive_name_from_context: true intentionally.
       params:
         goal: "Have a good day and vote in the election"
       shared_memories:

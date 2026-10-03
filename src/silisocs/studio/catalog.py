@@ -9,13 +9,18 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from silisocs.evaluations.action_events import EVENT_STREAMS, resolve_stream_files
+from silisocs.evaluations.action_events import (
+    EVENT_STREAMS,
+    RUN_MANIFEST_FILENAME,
+    is_run_dir,
+    resolve_stream_files,
+)
 from silisocs.evaluations.run_artifact import RunArtifact, load_run
 
 # A run is defined by its manifest: the run root is the one directory that holds
 # ``run_manifest.json`` (per-GM event-log subdirectories never do), and it is the
 # only shape ``load_run`` can read.
-_RUN_MARKERS = frozenset({"run_manifest.json"})
+_RUN_MARKERS = frozenset({RUN_MANIFEST_FILENAME})
 
 # Discovery walks the whole output tree, which is slow when outputs live on a
 # network filesystem, and every list page plus the command palette asks for it.
@@ -48,7 +53,7 @@ def _action_events_signature(resolved: Path) -> _ArtifactSignature:
     """
     signature: list[tuple[str, float, int]] = []
     paths = [path for key in EVENT_STREAMS for path in resolve_stream_files(resolved, key)]
-    paths.append(resolved / "run_manifest.json")
+    paths.append(resolved / RUN_MANIFEST_FILENAME)
     for path in paths:
         try:
             stat = path.stat()
@@ -158,10 +163,7 @@ def find_run(root: Path, run_id: str, *, use_cache: bool = True) -> RunRecord:
     resolved = (root / run_id).resolve()
     # Only a manifest-backed run directory is a run — never a per-GM shard,
     # a checkpoints folder, or the output root itself.
-    if (
-        not resolved.is_relative_to(root.resolve())
-        or not (resolved / "run_manifest.json").is_file()
-    ):
+    if not resolved.is_relative_to(root.resolve()) or not is_run_dir(resolved):
         raise KeyError(run_id)
     signature = _action_events_signature(resolved)
     if use_cache:

@@ -33,6 +33,7 @@ from silisocs.evaluations.action_events import (
     resolve_action_event_files,
     resolve_stream_files,
 )
+from silisocs.evaluations.action_events import RUN_MANIFEST_FILENAME as MANIFEST_FILENAME
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.checkpointing import (
     CheckpointRestoreStrategy,
@@ -52,7 +53,6 @@ from silisocs.runtime.io import close_jsonl_writers, rewrite_jsonl
 EFFECTIVE_CONFIG_FILENAME = "effective_config.yaml"
 PROMPTS_FILENAME = "prompts_and_responses.jsonl"
 SIM_METRICS_FILENAME = "sim_metrics.json"
-MANIFEST_FILENAME = "run_manifest.json"
 
 # Paths a continuation may legitimately change: extending the run, where it is
 # written, the checkpoint cadence, and interactive run control (a Studio run may be

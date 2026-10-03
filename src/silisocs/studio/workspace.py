@@ -7,6 +7,7 @@ import contextlib
 import functools
 import hashlib
 import importlib
+import inspect
 import pkgutil
 import sys
 import threading
@@ -249,26 +250,62 @@ def _installed_base_catalog(base: ast.expr, imports: Mapping[str, str]) -> str |
     return next(iter(catalogs)) if len(catalogs) == 1 else None
 
 
-def _method_parameters(node: ast.ClassDef, name: str) -> set[str]:
+# Policies are structural Protocols (nothing inherits from them), so a project class
+# is recognised by implementing the Protocol's method. The required parameters are
+# read from the Protocol itself, never restated here, so Studio cannot drift from it.
+_STRUCTURAL_CATALOGS = {
+    "policy.probe": (
+        "silisocs.simulation_engines.runtime_base.ProbeSchedulePolicy",
+        "should_run_probe_phase",
+    ),
+    "policy.turn": ("silisocs.simulation_engines.runtime_base.TurnPolicy", "run"),
+    "policy.step": ("silisocs.simulation_engines.runtime_base.StepStrategy", "run"),
+    "policy.loop": ("silisocs.simulation_engines.runtime_base.LoopStrategy", "run"),
+    "policy.router": ("silisocs.simulation_engines.policies.routers.Router", "__call__"),
+}
+
+
+@dataclass(frozen=True)
+class _ProtocolShape:
+    method: str
+    keywords: frozenset[str]  # required named parameters
+    positional: int  # required positional-only parameters (named freely)
+
+
+@functools.cache
+def _protocol_shapes() -> dict[str, _ProtocolShape]:
+    shapes: dict[str, _ProtocolShape] = {}
+    for catalog, (protocol_path, method) in _STRUCTURAL_CATALOGS.items():
+        parameters = list(
+            inspect.signature(getattr(load_attr(protocol_path), method)).parameters.values()
+        )[1:]
+        required = [p for p in parameters if p.default is inspect.Parameter.empty]
+        shapes[catalog] = _ProtocolShape(
+            method,
+            frozenset(p.name for p in required if p.kind is not inspect.Parameter.POSITIONAL_ONLY),
+            sum(p.kind is inspect.Parameter.POSITIONAL_ONLY for p in required),
+        )
+    return shapes
+
+
+def _implements(node: ast.ClassDef, shape: _ProtocolShape) -> bool:
     method = next(
         (
             item
             for item in node.body
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == name
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and item.name == shape.method
         ),
         None,
     )
     if method is None:
-        return set()
+        return False
     arguments = method.args
-    return {
-        argument.arg
-        for argument in (
-            *arguments.posonlyargs,
-            *arguments.args,
-            *arguments.kwonlyargs,
-        )
-    }
+    positional = [*arguments.posonlyargs, *arguments.args][1:]  # drop self
+    named = {argument.arg for argument in (*positional, *arguments.kwonlyargs)}
+    return shape.keywords <= named and (
+        len(positional) >= shape.positional or bool(arguments.vararg)
+    )
 
 
 def _is_abstract(node: ast.ClassDef) -> bool:
@@ -295,24 +332,13 @@ def _is_abstract(node: ast.ClassDef) -> bool:
     )
 
 
-def _class_catalog_from_shape(  # noqa: PLR0911
-    node: ast.ClassDef, imports: Mapping[str, str]
-) -> str | None:
+def _class_catalog_from_shape(node: ast.ClassDef, imports: Mapping[str, str]) -> str | None:
     for base in node.bases:
         if catalog := _installed_base_catalog(base, imports):
             return catalog
-    if _method_parameters(node, "should_run_probe_phase"):
-        return "policy.probe"
-    run_parameters = _method_parameters(node, "run")
-    if {"engine", "agent", "action_spec"}.issubset(run_parameters):
-        return "policy.turn"
-    if {"engine", "step_index", "game_masters", "agents"}.issubset(run_parameters):
-        return "policy.step"
-    if {"engine", "game_masters", "agents", "max_steps"}.issubset(run_parameters):
-        return "policy.loop"
-    if {"agents", "gms", "ctx"}.issubset(_method_parameters(node, "__call__")):
-        return "policy.router"
-    return None
+    matches = [catalog for catalog, shape in _protocol_shapes().items() if _implements(node, shape)]
+    # The most specific Protocol wins (a loop's run() also satisfies a looser shape).
+    return max(matches, key=lambda c: len(_protocol_shapes()[c].keywords), default=None)
 
 
 def _class_catalogs(module_name: str, source: str) -> dict[str, set[str]]:

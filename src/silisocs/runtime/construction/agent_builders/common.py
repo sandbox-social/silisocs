@@ -38,9 +38,13 @@ def to_plain(data: Any, *, where: str = "the agents config") -> Any:
 
 
 def normalize_memories(memories: Any) -> list[str]:
-    """Normalize memory input into non-empty strings."""
+    """Normalize memory input (text, list, or a config list) into non-empty strings."""
     if memories is None:
         return []
+    # A config list is a ListConfig, not a list: without this it would be str()-ed
+    # whole into one entry holding the list's repr.
+    if OmegaConf.is_config(memories):
+        memories = OmegaConf.to_container(memories, resolve=True)
     if isinstance(memories, str):
         lines = [line.strip() for line in memories.splitlines() if line.strip()]
         return lines or ([memories.strip()] if memories.strip() else [])

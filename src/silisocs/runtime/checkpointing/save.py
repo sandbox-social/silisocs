@@ -32,6 +32,7 @@ from typing import Any
 from silisocs.environments.backends.sqlite_state import SQLITE_SNAPSHOT_KEY
 from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.io.atomic import write_json_atomic
+from silisocs.runtime.io.jsonl_read import iter_jsonl
 
 # Marker replacing a value extracted to a sidecar file in the sharded layout.
 FILE_REF_KEY = "__checkpoint_file_ref__"
@@ -195,22 +196,12 @@ def reassemble_sharded_checkpoint(manifest: dict[str, Any], directory: Path) -> 
         shard_path = directory / shard_name
         if not shard_path.is_file():
             raise ValueError(f"Sharded checkpoint is missing object shard: {shard_path}")
-        with shard_path.open(encoding="utf-8") as f:
-            for line_number, line in enumerate(f, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(
-                        f"Malformed checkpoint shard line {shard_path}:{line_number}"
-                    ) from exc
-                if not isinstance(row, Mapping) or "name" not in row or "object" not in row:
-                    raise ValueError(
-                        f"Checkpoint shard line {shard_path}:{line_number} must be "
-                        '{"name": ..., "object": ...}.'
-                    )
-                objects[str(row["name"])] = _resolve_file_refs(row["object"], directory)
+        for row in iter_jsonl(shard_path):
+            if "name" not in row or "object" not in row:
+                raise ValueError(
+                    f'Checkpoint shard {shard_path} rows must be {{"name": ..., "object": ...}}.'
+                )
+            objects[str(row["name"])] = _resolve_file_refs(row["object"], directory)
     payload = {
         key: value for key, value in manifest.items() if key not in ("format", "objects_shards")
     }

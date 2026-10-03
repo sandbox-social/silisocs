@@ -28,12 +28,9 @@ from silisocs.environments.gm.game_master import (
     build_generic_action_prompt,
 )
 from silisocs.initialization.game_masters import NoOpGameMasterInitializer
+from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.language_models import NoLanguageModel
-from silisocs.runtime.prompts.action_prompts import (
-    PromptAdditions,
-    build_complete_action_prompt_for_runner,
-    compile_action_prompt,
-)
+from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
 from silisocs.runtime.types import ActionOutput
 
 
@@ -127,9 +124,7 @@ class TestPromptCompilationMatrixIntegration:
             action_prompt="Take an action.",
             output_style="Use ACTION TYPE format",
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "Take an action." in result
         assert "[ActNum]" in result
         assert "[OUTPUT STYLE]" in result
@@ -141,9 +136,7 @@ class TestPromptCompilationMatrixIntegration:
             output_style="Ignored",
             sim={"prompt_additions": {"action_count_guidance": True}},
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
         assert "Take an action." in result
@@ -154,9 +147,7 @@ class TestPromptCompilationMatrixIntegration:
             action_prompt="Take action.",
             output_style="Format: ACTION TYPE: ...",
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "[OUTPUT STYLE]" in result
         assert "Format: ACTION TYPE:" in result
         assert "Take action." in result
@@ -168,9 +159,7 @@ class TestPromptCompilationMatrixIntegration:
             output_style="Format: ACTION TYPE: ...",
             sim={"prompt_additions": {"action_count_guidance": True}},
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="single"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="single")
         # Should have action guidance and action prompt
         assert "[ActNum]" in result
         assert "Only take one action" in result
@@ -182,9 +171,7 @@ class TestPromptCompilationMatrixIntegration:
     def test_generic_mode_runner_compiler_ignores_config_prompt_text(self):
         """Runner-side generic compile should not consume user-authored generic prompts."""
         cfg = _prompt_cfg(action_prompt="Ignored", output_style="Runner style")
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="none")
         assert "[OUTPUT STYLE]" in result
 
     def test_generic_mode_runner_compiler_can_disable_action_guidance(self):
@@ -193,9 +180,7 @@ class TestPromptCompilationMatrixIntegration:
             output_style="Runner style",
             sim={"prompt_additions": {"action_count_guidance": False}},
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="none")
         assert "[ActNum]" not in result
         assert "[OUTPUT STYLE]" in result
 
@@ -205,9 +190,7 @@ class TestPromptCompilationMatrixIntegration:
             output_style="Style ignored under tool-calling",
             sim={"prompt_additions": {"action_count_guidance": True}},
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="multi"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="multi")
         assert "[ActNum]" in result
         assert "You are allowed to output multiple tool calls" in result
         assert "[OUTPUT STYLE]" not in result
@@ -219,9 +202,7 @@ class TestPromptCompilationMatrixIntegration:
             output_style="Format instructions",
             sim={"prompt_additions": {"action_count_guidance": True}},
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         # Should have proper ordering: base -> actnum -> output_style
         base_idx = result.index("Base prompt.")
         actnum_idx = result.index("[ActNum]")
@@ -234,7 +215,7 @@ class TestPromptCompilationMatrixIntegration:
             action_prompt="Default base prompt.",
             output_style="Default style",
         )
-        result = build_complete_action_prompt_for_runner(
+        result = build_action_prompt(
             cfg=cfg,
             action_mode="custom",
             tool_calling_mode="none",
@@ -414,7 +395,7 @@ class TestPromptPipelineEndToEnd:
         )
 
         # Step 1: Runner builds prompt
-        compiled_prompt = build_complete_action_prompt_for_runner(
+        compiled_prompt = build_action_prompt(
             cfg=cfg, action_mode="custom", tool_calling_mode="none"
         )
         assert "[ActNum]" in compiled_prompt
@@ -445,7 +426,7 @@ class TestPromptPipelineEndToEnd:
         )
 
         # Step 1: Runner builds prompt (note: output style stripped for tool-calling)
-        compiled_prompt = build_complete_action_prompt_for_runner(
+        compiled_prompt = build_action_prompt(
             cfg=cfg, action_mode="custom", tool_calling_mode="single"
         )
         assert "[ActNum]" in compiled_prompt
@@ -502,9 +483,7 @@ class TestPromptStateTransitions:
 
         # Run multiple times
         results = [
-            build_complete_action_prompt_for_runner(
-                cfg=cfg, action_mode="custom", tool_calling_mode="none"
-            )
+            build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
             for _ in range(5)
         ]
 

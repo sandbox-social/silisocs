@@ -8,9 +8,11 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from silisocs.environments.backends.factory import resolve_backend_class, resolve_backend_db_path
+from silisocs.environments.gm.components.roles import COMPONENT_ROLES
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.configuration.projection import (
     RuntimeProjection,
     normalize_action_mode,
@@ -20,15 +22,14 @@ from silisocs.runtime.configuration.projection import (
 )
 from silisocs.runtime.configuration.validation import (
     BACKEND_ALLOWED_KEYS,
-    COMPONENT_SLOT_NAMES,
     validate_component_slot_shape,
-    validate_runtime_structure,
 )
+from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.construction.specs import GameMasterConfig
+from silisocs.runtime.types import DEFAULT_FLOW_TAG
+from silisocs.simulation_engines.interventions.schedule import intervention_turn_policy_slots
 from silisocs.simulation_engines.policies.factory import turn_policy_class
 from silisocs.simulation_engines.policies.routers import BranchSpec
-
-DEFAULT_FLOW_TAG = "default"
 
 
 def _collect_declared_flow_tags(cfg: DictConfig) -> set[str]:
@@ -63,13 +64,11 @@ def _build_action_prompt(
     tool_calling_mode: str,
     action_prompt_params: Mapping[str, Any] | None = None,
 ) -> str:
-    from silisocs.runtime.prompts.action_prompts import build_action_prompt_with_app_instance
-
     action_mode = str(action_mode or "custom").strip().lower()
     if action_mode == "generic":
         return ""
 
-    return build_action_prompt_with_app_instance(
+    return build_action_prompt(
         cfg=cfg,
         action_mode=action_mode,
         tool_calling_mode=tool_calling_mode,
@@ -114,7 +113,7 @@ def _plain_mapping(value: Any) -> dict[str, Any]:
 
 
 def _validate_components_cfg(components: Mapping[str, Any], *, path: str) -> None:
-    extras = sorted(str(key) for key in components if str(key) not in COMPONENT_SLOT_NAMES)
+    extras = sorted(str(key) for key in components if str(key) not in COMPONENT_ROLES)
     if extras:
         raise ValueError(f"Unsupported config key(s) under {path}: {extras}")
     for slot, slot_cfg in components.items():
@@ -131,8 +130,8 @@ def _may_use_finish_action(cfg: DictConfig, gm_name: str) -> bool:
     """Whether any turn policy that can drive ``gm_name`` declares ``uses_finish_action``.
 
     Covers the global policy, this GM's ``gm_turn_policies`` entry, every per-flow
-    policy (a flow may hop onto any GM), and ``set_turn_policy`` interventions that
-    can reach this GM — the FINISHED control action must stay callable for all of
+    policy (a flow may hop onto any GM), and every scheduled intervention that can
+    install a turn policy on this GM — the FINISHED control action must stay callable for all of
     them. Each slot's policy class (built-in or ``class_path``) is asked for the
     flag, so a custom multi-action policy keeps FINISHED by declaring it.
     """
@@ -149,13 +148,7 @@ def _may_use_finish_action(cfg: DictConfig, gm_name: str) -> bool:
             for flow, slot in _plain_mapping(step_params.get("flow_turn_policies")).items()
         ),
     ]
-    raw_interventions = OmegaConf.select(cfg, "interventions", default=None)
-    if isinstance(raw_interventions, ListConfig):
-        raw_interventions = OmegaConf.to_container(raw_interventions, resolve=True)
-    for i, entry in enumerate(raw_interventions or []):
-        for j, action in enumerate(dict(entry or {}).get("actions") or []):
-            if action.get("kind") == "set_turn_policy" and action.get("gm") in (None, gm_name):
-                slots.append((f"interventions[{i}].actions[{j}].slot", action.get("slot")))
+    slots += intervention_turn_policy_slots(cfg, gm_name)
     # Read the class-level flag without constructing the policy: the engine builds
     # (and validates the params of) each policy later.
     return any(
@@ -250,15 +243,13 @@ def _gm_tool_calling_mode(explicit: Any, alias: Any, *, path: str) -> str:
     return str(alias).strip()
 
 
+_DEFAULT_GM_CLASS_PATH = f"{ComponentGameMaster.__module__}.{ComponentGameMaster.__qualname__}"
+
+
 def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
     default_gm = cfg.env.gm
     default_class_path = str(
-        OmegaConf.select(
-            cfg,
-            "env.gm.class_path",
-            default="silisocs.environments.gm.game_master.ComponentGameMaster",
-        )
-        or "silisocs.environments.gm.game_master.ComponentGameMaster"
+        OmegaConf.select(cfg, "env.gm.class_path", default=None) or _DEFAULT_GM_CLASS_PATH
     )
     default_spec = {
         "gm_name": str(getattr(default_gm, "name", "environment_gm") or "environment_gm"),
@@ -573,8 +564,7 @@ def _parse_branch(flow_name: str, raw: Any, gm_names: set[str]) -> BranchSpec:
 
 
 def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
-    validate_runtime_structure(cfg)
-
+    """Build the GM specs from a config the session has already validated."""
     gm_specs = _resolve_gm_specs(cfg)
     declared_flows = _collect_declared_flow_tags(cfg)
     flow_chains = _resolve_flow_chains(cfg, gm_specs, declared_flows)

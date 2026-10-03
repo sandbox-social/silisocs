@@ -1,0 +1,192 @@
+"""The intervention mechanism: the handler contract, its fire-time context, the
+kind registry, and the target helpers custom handlers share.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, TypeVar
+
+from silisocs.simulation_engines.runtime_base import set_gm_episode_index
+
+
+@dataclass(frozen=True)
+class InterventionContext:
+    """Live runtime handed to a handler at fire time (single-threaded boundary)."""
+
+    engine: Any
+    game_masters: Sequence[Any]
+    agents: Sequence[Any]
+    sim_roles: Mapping[str, str]
+    step: int
+    # Config path of the action being applied (``interventions[i].actions[j]``), so a
+    # handler's build errors name the intervention that caused them.
+    config_path: str = "interventions"
+
+    def stamp_episode(self, game_master: Any) -> None:
+        """Stamp this intervention's step on the GM backend's event loggers.
+
+        Interventions fire BEFORE ``run_step`` stamps the episode index, so a
+        handler that logs backend events (directly or via ``resolve_action``)
+        must stamp first — otherwise its rows land under the previous step's
+        index (or step 0 on resume). Delegates to the backend's
+        ``set_episode_index`` (every logger it owns), same as the engine's
+        per-step stamping.
+        """
+        set_gm_episode_index(game_master, self.step)
+
+    def resolve_action(self, game_master: Any, agent_name: str, output: Any) -> None:
+        """Resolve an injected action through the GM's resolve pipeline at this step.
+
+        The resolve component is the generic action seam agents themselves speak
+        (catalog validation + runtime actor injection), so injections reuse it
+        rather than calling backend methods; the episode index is stamped first.
+        """
+        self.stamp_episode(game_master)
+        game_master.resolve_action(agent_name, output)
+
+
+class InterventionHandler(ABC):
+    """One action kind. Stateless: the action config is passed to each method."""
+
+    kind: ClassVar[str]
+    persistent: ClassVar[bool]
+    # Action keys this kind reads besides ``kind`` (and ``class_path``/``params`` for
+    # ``kind: custom``, and the ``agent_keys``/``account_keys`` below). Any other key fails the parse,
+    # so a misspelled key is never silently ignored.
+    allowed_keys: ClassVar[frozenset[str]] = frozenset()
+    # Action keys naming agents (a name or a list of names); checked against the
+    # live roster before the run's first step, so a misspelled name fails loudly.
+    agent_keys: ClassVar[tuple[str, ...]] = ()
+    # Action keys naming an account that need not be an agent: a name no agent has
+    # is legal, so it is warned about (a likely typo) instead of refused.
+    account_keys: ClassVar[tuple[str, ...]] = ()
+    # Keys this kind no longer takes, each mapped to its migration hint: the parser
+    # refuses them with that hint instead of the generic unknown-key error.
+    retired_keys: ClassVar[Mapping[str, str]] = {}
+
+    def validate(
+        self,
+        action: Mapping[str, Any],
+        *,
+        gm_names: Collection[str],
+        flow_names: Collection[str] = (),
+    ) -> None:
+        """Raise ``ValueError`` on a malformed action config. Default: no-op."""
+
+    @abstractmethod
+    def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        """Apply the action to live runtime state."""
+
+    def turn_policy_slot(self, action: Mapping[str, Any], gm_name: str) -> Any:
+        """The turn-policy slot this action may install on ``gm_name``, or None.
+
+        Construction asks every scheduled action so a policy that ends turns on the
+        FINISHED control action keeps it in the catalog of each GM it can drive.
+        """
+        del action, gm_name
+        return None
+
+
+_HANDLERS: dict[str, InterventionHandler] = {}
+_H = TypeVar("_H", bound=type[InterventionHandler])
+
+
+def register_intervention(handler_cls: _H) -> _H:
+    """Register a handler class under its ``kind`` (a class decorator).
+
+    Built-in kinds register this way where they are defined; a project kind can
+    too (imported before the run, e.g. via ``plugins:``), or stay unregistered and
+    be selected per action with ``kind: custom`` + ``class_path``.
+    """
+    kind = str(getattr(handler_cls, "kind", "") or "").strip()
+    if not kind or kind == "custom":
+        raise ValueError(f"{handler_cls.__name__} needs a 'kind' other than 'custom'.")
+    existing = _HANDLERS.get(kind)
+    if existing is not None and type(existing) is not handler_cls:
+        raise ValueError(
+            f"Intervention kind {kind!r} is already registered by {type(existing).__name__}."
+        )
+    _HANDLERS[kind] = handler_cls()
+    return handler_cls
+
+
+def registered_intervention_kinds() -> list[str]:
+    """The registered intervention kinds, sorted."""
+    return sorted(_HANDLERS)
+
+
+def registered_handler(kind: str) -> InterventionHandler | None:
+    """The registered handler for ``kind``, or None."""
+    return _HANDLERS.get(kind)
+
+
+def resolve_gm(action: Mapping[str, Any], ctx: InterventionContext) -> Any:
+    name = action.get("gm")
+    gms = list(ctx.game_masters)
+    if name is None:
+        if len(gms) != 1:
+            raise ValueError(
+                f"intervention needs an explicit 'gm' name ({len(gms)} game masters present)."
+            )
+        return gms[0]
+    for gm in gms:
+        if str(getattr(gm, "name", "")) == str(name):
+            return gm
+    raise ValueError(f"intervention references unknown game master '{name}'.")
+
+
+def validate_gm_target(action: Mapping[str, Any], gm_names: Collection[str]) -> None:
+    if not gm_names:
+        return  # GM names not declared in config; deferred to fire-time resolution.
+    name = action.get("gm")
+    if name is None:
+        if len(gm_names) != 1:
+            raise ValueError(
+                f"this intervention needs an explicit 'gm' (declared: {sorted(gm_names)})."
+            )
+    elif str(name) not in gm_names:
+        raise ValueError(
+            f"intervention references unknown game master '{name}' (declared: {sorted(gm_names)})."
+        )
+
+
+def validate_flow_target(action: Mapping[str, Any], flow_names: Collection[str]) -> None:
+    if not flow_names:
+        return  # Flow names not declared in config; deferred to fire-time resolution.
+    flow = action.get("flow")
+    if flow is not None and str(flow).strip() not in flow_names:
+        raise ValueError(
+            f"intervention references unknown flow '{flow}' (declared: {sorted(flow_names)})."
+        )
+
+
+def require_name_list(action: Mapping[str, Any], key: str, kind: str) -> None:
+    value = action.get(key)
+    if not isinstance(value, (list, tuple)) or not value or not all(str(v).strip() for v in value):
+        raise ValueError(f"{kind} requires a non-empty '{key}' list of agent names.")
+
+
+def apply_component_params(gm: Any, params: Mapping[str, Any], *, kind: str) -> set[str]:
+    """Retune ``gm``'s components through its ``set_component_params`` seam."""
+    set_component_params = getattr(gm, "set_component_params", None)
+    if not callable(set_component_params):
+        raise ValueError(
+            f"{kind}: game master '{getattr(gm, 'name', '')}' does not support runtime "
+            "component retuning (no set_component_params method)."
+        )
+    return set(set_component_params(dict(params)))
+
+
+def step_strategy_setter(ctx: InterventionContext, name: str, *, kind: str, needs: str) -> Any:
+    """The active step strategy's ``name`` setter, or a clear error naming what is needed."""
+    strategy = getattr(ctx.engine, "step_strategy", None)
+    setter = getattr(strategy, name, None)
+    if not callable(setter):
+        raise ValueError(
+            f"{kind}: the active step strategy '{getattr(strategy, 'name', '?')}' has no "
+            f"{name}() ({needs}); a custom step strategy opts in by defining it."
+        )
+    return setter

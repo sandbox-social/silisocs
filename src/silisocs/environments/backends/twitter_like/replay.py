@@ -1,9 +1,9 @@
 """Checkpoint replay for twitter_like: a logged action event -> the tool call that redoes it.
 
-The built-in ``social_action_event_replay`` restore strategy registers this mapper for
-``backend_type: twitter_like`` (``runtime/checkpointing/replay_mappers.py``). A custom
-backend that wants replay writes the same kind of function next to itself and registers
-it with ``register_replay_mapper``.
+``TwitterLikeApp`` declares this as its ``replay_mapper``, which the built-in
+``social_action_event_replay`` restore strategy reads. A custom backend that wants
+replay writes the same kind of function next to itself and declares it the same way
+(or registers it for its ``backend_type`` with ``register_replay_mapper``).
 """
 
 from __future__ import annotations

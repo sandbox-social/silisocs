@@ -10,7 +10,7 @@ from silisocs.evaluations.run_artifact import RunArtifact, StudyArtifact
 
 # Cost is surfaced ONLY when the run already priced its usage — no invented rates.
 # Telemetry writes ``estimated_cost_usd`` at the ``llm_usage`` TOP level (see
-# runtime/telemetry/engine_metrics.py ``collect_usage_summary``), so ``_cost`` is
+# runtime/telemetry/model_metrics.py ``collect_usage_summary``), so ``_cost`` is
 # called on the top-level usage dict, not its ``totals`` sub-dict.
 _COST_KEYS = ("estimated_cost_usd", "cost", "cost_usd", "estimated_cost", "total_cost")
 

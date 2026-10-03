@@ -21,7 +21,7 @@ from silisocs.environments.backends.event_semantics import (
     register_event_semantics,
 )
 from silisocs.environments.backends.factory import build_game_master_backend, create_backend_app
-from silisocs.environments.gm.components.factory import build_observe_component
+from silisocs.environments.gm.components.factory import ComponentWiring, build_component
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.runtime.io.jsonl import flush_jsonl_writers
@@ -279,13 +279,13 @@ def _context(backend: Any) -> GameMasterContext:
 
 def test_a_generic_backend_omitting_observe_gets_the_generic_component(tmp_path):
     backend = _build(_PlainBackend, tmp_path)
-    component = build_observe_component(None, context=_context(backend))
+    component = build_component("observe", None, ComponentWiring(_context(backend)))
     assert type(component).__name__ == "AppObservationComponent"
 
 
 def test_a_social_backend_omitting_observe_keeps_the_timeline_default(tmp_path):
     backend = create_backend_app("twitter_like", db_path=str(tmp_path / "t.db"))
-    component = build_observe_component(None, context=_context(backend))
+    component = build_component("observe", None, ComponentWiring(_context(backend)))
     assert type(component).__name__ == "TimelineMakeObservation"
 
 

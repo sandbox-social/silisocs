@@ -22,7 +22,7 @@ from silisocs.runtime.language_models import (
     OpenAILanguageModel,
     ScriptedLanguageModel,
 )
-from silisocs.runtime.telemetry.engine_metrics import (
+from silisocs.runtime.telemetry.model_metrics import (
     capture_retry_counters,
     collect_retry_telemetry,
     collect_usage_summary,

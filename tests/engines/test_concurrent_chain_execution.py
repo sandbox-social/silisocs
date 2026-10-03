@@ -12,7 +12,6 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 
-import pytest
 from omegaconf import OmegaConf
 
 from silisocs.runtime.construction.engines import build_engine
@@ -149,22 +148,6 @@ def test_multi_gm_staged_selects_staged_strategy() -> None:
     engine = _engine(mode="staged")
     assert isinstance(engine.step_strategy, MultiGMStagedStepStrategy)
     assert engine.step_strategy.name == "multi_gm_staged"
-
-
-def test_retired_chain_execution_param_raises_with_migration_hint() -> None:
-    # The knob was replaced by dedicated step strategies; a stale config must fail
-    # loudly rather than be silently ignored (which would change scheduling).
-    cfg = OmegaConf.create(
-        {
-            "sim": {
-                "engine": {
-                    "step": {"built_in": "multi_gm", "params": {"chain_execution": "sequential"}}
-                }
-            }
-        }
-    )
-    with pytest.raises(ValueError, match="chain_execution has been removed"):
-        build_engine(cfg)
 
 
 def test_concurrent_mode_keeps_single_agent_chain_serial() -> None:

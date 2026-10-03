@@ -16,12 +16,12 @@ from typing import Any
 from silisocs.evaluations.probes.agent_speech import deploy_probes
 from silisocs.evaluations.probes.types import build_probe, iter_probe_configs
 from silisocs.runtime.io import EventLogger
+from silisocs.runtime.types import DEFAULT_FLOW_TAG
 from silisocs.simulation_engines.policies.factory import build_probe_schedule_policy
 from silisocs.simulation_engines.runtime_base import ProbeSchedulePolicy
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FLOW_TAG = "default"
 
 # Loop positions a probe may fire at (see the loop strategy's run_probe_phase):
 # before a step, after a step, or once after the whole run. Unset -> pre_step.

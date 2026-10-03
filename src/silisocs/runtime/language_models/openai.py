@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import threading
 from collections.abc import Collection, Sequence
@@ -20,6 +21,7 @@ from silisocs.runtime.language_models.base import (
     LanguageModel,
     extract_choice_response,
 )
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ToolCall
 
 _MAX_MULTIPLE_CHOICE_ATTEMPTS = 20
@@ -42,10 +44,19 @@ def _is_retryable(exc: Exception, *, catch_all: bool) -> bool:
     return catch_all
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 def _rejects_schema(exc: openai.BadRequestError) -> bool:
     """Whether a 400 is the provider refusing ``response_format``/``json_schema``."""
     text = str(exc).lower()
     return any(marker in text for marker in ("response_format", "json_schema", "schema"))
+
+
+def _rejects_schema_mode(exc: openai.BadRequestError) -> bool:
+    """Whether a 400 refuses json_schema mode itself (sticky), not one schema's content."""
+    text = str(exc).lower()
+    return "response_format" in text or "json_schema" in text
 
 
 def dynamically_adjust_temperature(attempt: int, max_attempts: int) -> float:
@@ -56,6 +67,10 @@ def dynamically_adjust_temperature(attempt: int, max_attempts: int) -> float:
 
 class OpenAILanguageModel(LanguageModel):
     """Language model backed by the official OpenAI chat-completions API."""
+
+    # Set once the provider rejects json_schema structured output; later calls go
+    # straight to json_object mode instead of paying for a rejected request each time.
+    _json_schema_rejected: bool = False
 
     def __init__(
         self,
@@ -498,10 +513,14 @@ class OpenAILanguageModel(LanguageModel):
             {"role": "user", "content": prompt},
         ]
 
-        response_format: dict[str, Any] = {
-            "type": "json_schema",
-            "json_schema": {"name": safe_schema_name, "schema": schema, "strict": False},
-        }
+        response_format: dict[str, Any] = (
+            {"type": "json_object"}
+            if self._json_schema_rejected
+            else {
+                "type": "json_schema",
+                "json_schema": {"name": safe_schema_name, "schema": schema, "strict": False},
+            }
+        )
 
         def _create() -> Any:
             return cast(Any, self._client.chat.completions.create)(
@@ -526,7 +545,10 @@ class OpenAILanguageModel(LanguageModel):
                 # context-length overflow) fails the same way in json_object mode.
                 if response_format["type"] == "json_object" or not _rejects_schema(exc):
                     raise
-                # The provider rejects json_schema: use plain json_object mode from now on.
+                # The provider rejects json_schema: use plain json_object mode from now
+                # on (for this model), counted as a degradation the run survived.
+                if _rejects_schema_mode(exc):
+                    self._note_json_schema_rejected(exc)
                 response_format = {"type": "json_object"}
                 response = _create()
             usage = self._record_usage(response)  # before parsing: the call was billed
@@ -538,6 +560,18 @@ class OpenAILanguageModel(LanguageModel):
 
     def _is_retryable(self, exc: Exception, *, catch_all: bool) -> bool:
         return _is_retryable(exc, catch_all=catch_all)
+
+    def _note_json_schema_rejected(self, exc: Exception) -> None:
+        if self._json_schema_rejected:
+            return
+        self._json_schema_rejected = True
+        SimMetricsCollector.get().increment_counter("structured_output_downgrades")
+        _LOGGER.warning(
+            "%s rejected json_schema structured output (%s); using json_object mode "
+            "for the rest of the run.",
+            self._model_name,
+            exc,
+        )
 
 
 def _choice_prompt(prompt: str, responses: Sequence[str]) -> str:

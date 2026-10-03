@@ -152,7 +152,6 @@ def _build_step_strategy(
     constructor declares them. Every other ``params`` key is the user's and strict.
     """
     built_in, class_path, params = slot_parts(step_cfg)
-    _reject_retired_chain_execution(params)
     # StepStrategy is a structural Protocol: no base-class check.
     strategy_cls = slot_class(
         step_cfg,
@@ -203,19 +202,15 @@ def _build_step_strategy(
     )
 
 
-_DEFAULT_FLOW_ORDER: tuple[str, ...] = ("fixed_pre", "default")
-
-
 def _resolve_flow_order(params: Mapping[str, Any]) -> tuple[str, ...]:
     """Resolve ``sim.engine.step.params.flow_order``, honoring an explicit ``[]``.
 
-    An ABSENT ``flow_order`` gets the documented default serial prefix. An
-    explicitly empty list means "no serial prefix" (docs/configuration.md) and must
-    be preserved: collapsing it back to the default silently reintroduces a
-    barrier the scenario deliberately removed.
+    The packaged default (``sim/base.yaml``) lists the serial prefix; an absent or
+    empty ``flow_order`` means "no serial prefix". No flow name is special to the
+    engine.
     """
     if params.get("flow_order") is None:
-        return _DEFAULT_FLOW_ORDER
+        return ()
     flow_order = params["flow_order"]
     if isinstance(flow_order, str) or not isinstance(flow_order, (list, tuple, ListConfig)):
         raise ValueError(
@@ -223,21 +218,6 @@ def _resolve_flow_order(params: Mapping[str, Any]) -> tuple[str, ...]:
             f"(use [] for no serial prefix); got {type(flow_order).__name__}."
         )
     return tuple(str(item) for item in flow_order)
-
-
-def _reject_retired_chain_execution(params: Mapping[str, Any]) -> None:
-    """Fail loudly if a config still sets the removed ``chain_execution`` knob.
-
-    ``chain_execution`` was replaced by dedicated step strategies; a stale config
-    that still sets it would otherwise be silently ignored and change scheduling.
-    """
-    if "chain_execution" in params:
-        raise ValueError(
-            "sim.engine.step.params.chain_execution has been removed. Select the "
-            "traversal via sim.engine.step.built_in instead: 'multi_gm' (concurrent, "
-            "the default), 'multi_gm_serial' (legacy flow-by-flow), or 'multi_gm_staged' "
-            "(global per-stage barrier)."
-        )
 
 
 def build_engine(
@@ -292,7 +272,7 @@ def build_engine(
         )
     # One engine; the traversal is chosen entirely by the step strategy.
     # ``_build_step_strategy`` resolves base/sequential/flow/multi_gm* (and any custom
-    # ``class_path``) and rejects the retired ``chain_execution`` knob; ``base`` yields
+    # ``class_path``); ``base`` yields
     # None, so the engine falls back to its default ``BaseStepStrategy``. A custom
     # engine (``sim.engine.class_path``) gets its strict ``params`` plus whichever of
     # these standard kwargs its constructor declares.

@@ -1,43 +1,33 @@
-"""FIX C17: a stale ``sim.engine.class_path`` pointing at a retired engine preset
-must raise a curated migration error (not a bare ImportError/AttributeError), while
-normal import failures stay untouched.
+"""A stale ``sim.engine.class_path`` naming a retired engine preset fails validation
+with a migration hint; ordinary import failures stay plain.
 """
 
 from __future__ import annotations
 
 import pytest
+from omegaconf import OmegaConf
 
-from silisocs.runtime.class_loading import load_attr, load_class
-
-_RETIRED = [
-    "silisocs.simulation_engines.base_engines.BaseRuntimeEngine",
-    "silisocs.simulation_engines.base_engines.FlowRuntimeEngine",
-    "silisocs.simulation_engines.base_engines.MultiGMRuntimeEngine",
-    "silisocs.simulation_engines.multi_gm.MultiGMRuntimeEngine",
-    "silisocs.simulation_engines.multi_gm",
-]
+from silisocs.runtime.class_loading import load_attr
+from silisocs.runtime.configuration.validation.runtime_structure import (
+    _reject_retired_engine_path,
+)
 
 
-@pytest.mark.parametrize("path", _RETIRED)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "silisocs.simulation_engines.base_engines.FlowRuntimeEngine",
+        "silisocs.simulation_engines.multi_gm.MultiGMRuntimeEngine",
+        "silisocs.simulation_engines.multi_gm",
+    ],
+)
 def test_retired_engine_path_raises_migration_hint(path: str) -> None:
     with pytest.raises(ValueError, match="sim.engine.step.built_in"):
-        load_attr(path)
-    with pytest.raises(ValueError, match="sim.engine.step.built_in"):
-        load_class(path)
+        _reject_retired_engine_path(OmegaConf.create({"p": path}).p)
 
 
-def test_missing_attr_still_raises_plain_error() -> None:
-    # A genuinely absent attribute in a live module is NOT in the allowlist, so it
-    # surfaces the ordinary AttributeError rather than the migration hint.
+def test_live_engine_path_passes_and_missing_attr_is_plain() -> None:
+    _reject_retired_engine_path("silisocs.simulation_engines.base_engines.RuntimeEngine")
+    _reject_retired_engine_path(None)
     with pytest.raises(AttributeError):
         load_attr("silisocs.simulation_engines.base_engines.NoSuchEngine")
-
-
-def test_missing_module_still_raises_plain_error() -> None:
-    with pytest.raises(ModuleNotFoundError):
-        load_attr("silisocs.nonexistent_pkg.Thing")
-
-
-def test_valid_engine_class_still_loads() -> None:
-    cls = load_class("silisocs.simulation_engines.base_engines.RuntimeEngine")
-    assert cls.__name__ == "RuntimeEngine"

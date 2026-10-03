@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from silisocs.runtime.language_models import OpenAILanguageModel
-from silisocs.runtime.telemetry.engine_metrics import (
+from silisocs.runtime.telemetry.model_metrics import (
     collect_retry_telemetry,
     collect_usage_summary,
 )

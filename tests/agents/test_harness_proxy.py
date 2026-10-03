@@ -14,7 +14,7 @@ from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.agents.harness.proxy import HarnessModelProxy, UsageAccumulator
 from silisocs.agents.harness.runtime import _upstream_from_model, setup_harness_proxy
 from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
-from silisocs.runtime.telemetry.engine_metrics import (
+from silisocs.runtime.telemetry.model_metrics import (
     _read_retry_counters,
     capture_retry_counters,
     collect_usage_summary,

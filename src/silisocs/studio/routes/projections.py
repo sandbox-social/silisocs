@@ -12,6 +12,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from silisocs.evaluations.action_events import is_run_dir
 from silisocs.studio.form_schema import ChoiceContext
 from silisocs.studio.routes.lookups import STUDY_RUN_PREFIX, discover_all_runs
 from silisocs.studio.studies import evaluation_presets
@@ -45,7 +46,7 @@ def job_run_id(state: StudioState, job: Job) -> str | None:
 
     Output-root runs win the namespace, exactly as ``record_or_404`` resolves.
     """
-    if not job.output_dir or not (Path(job.output_dir) / "run_manifest.json").is_file():
+    if not job.output_dir or not is_run_dir(job.output_dir):
         return None
     path = Path(job.output_dir)
     for root, prefix in ((state.output_root, ""), (state.studies.root, STUDY_RUN_PREFIX)):

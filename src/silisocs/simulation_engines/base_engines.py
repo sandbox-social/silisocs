@@ -17,7 +17,6 @@ from typing import Any
 
 from silisocs.runtime.class_loading import drop_undeclared_optional
 from silisocs.runtime.language_models.base import model_turn_context
-from silisocs.runtime.telemetry import resolve_configured_worker_cap
 from silisocs.runtime.types import ActionOutput, ActionSpec
 from silisocs.simulation_engines.executors import build_turn_executor
 from silisocs.simulation_engines.policies.factory import build_turn_policy
@@ -29,13 +28,13 @@ from silisocs.simulation_engines.runtime_base import (
     EngineRecorder,
     LoopStrategy,
     ProbeRunner,
-    RuntimeEngineBase,
     StepResult,
     StepStrategy,
     TurnPolicy,
     set_gm_episode_index,
 )
 from silisocs.simulation_engines.scheduling import SchedulingMixin, _ensure_gm_method
+from silisocs.simulation_engines.worker_cap import resolve_configured_worker_cap
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,7 +45,7 @@ def _gm_episode_index(game_master: Any) -> int:
     return -1 if episode is None else int(episode)
 
 
-class RuntimeEngine(SchedulingMixin, RuntimeEngineBase):
+class RuntimeEngine(SchedulingMixin):
     """Strategy-driven runtime engine.
 
     Turn-scheduling behavior comes from :class:`SchedulingMixin`; this class owns the

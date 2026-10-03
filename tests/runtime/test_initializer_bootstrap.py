@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 from silisocs.agents.base_agent import Agent
+from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 from silisocs.initialization.agents import AgentInitializer
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.game_masters import (
@@ -75,6 +76,9 @@ class _Action:
 
 
 class _ReplayBackend:
+    # Declares the shared microblog mapper (post -> create_tweet), as TwitterLikeApp does.
+    replay_mapper = staticmethod(microblog_event_to_replay_action)
+
     def __init__(self, actions: list[_Action]) -> None:
         self._actions = actions
 
@@ -92,7 +96,6 @@ class _ReplayGameMaster:
         owned_flows: tuple[str, ...] = (),
     ) -> None:
         self.name = name
-        # twitter_like routes to the shared microblog mapper (post -> create_tweet).
         self.backend_type = "twitter_like"
         self.backend = _ReplayBackend(actions)
         self.agent_flow_tags = agent_flow_tags or {}

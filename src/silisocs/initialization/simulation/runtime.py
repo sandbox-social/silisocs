@@ -6,13 +6,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
 from silisocs.agents.base_agent import Agent
-from silisocs.environments.backends.social.app import backend_post_call
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation.seed_posts import (
     SeedPostProvider,
     build_seed_post_provider,
 )
-from silisocs.runtime.class_loading import build_slot
+from silisocs.runtime.class_loading import build_slot, call_capability
 from silisocs.runtime.language_models import LanguageModel
 from silisocs.runtime.types import ActionOutput
 
@@ -88,8 +87,14 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
             if not post_text:
                 continue
             game_master = _owning_game_master(agent.name, game_masters, context)
-            call = backend_post_call(
-                game_master.backend, agent.name, post_text, self.post_args, requester="seed posts"
+            call = call_capability(
+                game_master.backend,
+                "post_action",
+                agent.name,
+                post_text,
+                kwargs=self.post_args,
+                requester="seed posts",
+                hint="Seed posts need a backend that can take a post.",
             )
             game_master.resolve_action(agent.name, ActionOutput.from_tool_calls([call]))
 

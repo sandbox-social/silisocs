@@ -11,7 +11,6 @@ import re
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from silisocs.environments.gm.components.action_filter import DEFAULT_FLOW_TAG
 from silisocs.environments.gm.components.base import (
     ACTION_FLOW_FILTERED_COUNTER,
     HARNESS_TURNS_COUNTER,
@@ -20,6 +19,7 @@ from silisocs.environments.gm.components.base import (
 )
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
+    DEFAULT_FLOW_TAG,
     RUNTIME_AGENT_PARAM,
     RUNTIME_OWNED_ACTION_PARAMS,
     ActionFormat,

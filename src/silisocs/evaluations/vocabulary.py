@@ -63,6 +63,10 @@ _HEALTH_COUNTER_REGISTRY: dict[str, str] = {
     "probe_failures": "probe questions raised and were logged without an answer",
     "recsys_update_failures": "scheduled recommendation updates failed",
     "routing_fallbacks": "branch routing calls fell back to a default choice",
+    "structured_output_downgrades": (
+        "models whose provider rejected json_schema structured output and fell back "
+        "to json_object mode"
+    ),
 }
 # A LIVE read-only view: registrations made before a run's end are visible to
 # every consumer (degraded warning, manifest health block, RunArtifact.health)

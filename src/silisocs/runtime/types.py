@@ -41,6 +41,15 @@ RUNTIME_OWNED_ACTION_PARAMS = frozenset({RUNTIME_AGENT_PARAM})
 # agent activity apart from it; see ``silisocs.evaluations.normalize.is_agent_event``.
 SYSTEM_ACTOR = "system"
 
+# The flow every agent belongs to unless its class declares a ``flow_tag``.
+DEFAULT_FLOW_TAG = "default"
+
+
+def flow_of(agent_flow_tags: Mapping[str, str], agent_name: str) -> str:
+    """Return ``agent_name``'s flow tag from the materialized map, else the default flow."""
+    return str(agent_flow_tags.get(agent_name) or DEFAULT_FLOW_TAG)
+
+
 # The agent outputs / action names that signal "done for this step" (the backend's
 # ``FINISHED`` control action and its spellings), upper-cased. Resolve components
 # recognise them and report ``ResolveReport.finished``; per-flow action filters never

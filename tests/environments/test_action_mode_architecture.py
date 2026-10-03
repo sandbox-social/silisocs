@@ -20,7 +20,7 @@ from silisocs.environments.gm.components.resolve import (
     ToolCallingResolveComponent,
 )
 from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
-from silisocs.runtime.prompts.action_prompts import build_complete_action_prompt_for_runner
+from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.types import ActionOutput, ResolveReport, ToolCall
 
 # from silisocs.runtime.runner import _validate_action_tool_calling_contract
@@ -52,9 +52,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "Please decide what action to take" in result
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
@@ -84,9 +82,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="single"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="single")
         assert "Please decide what action to take" in result
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
@@ -116,9 +112,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="multi"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="multi")
         assert "Please decide what action to take" in result
         assert "Only take one action in this step" not in result
         assert "[ActNum]" in result
@@ -149,9 +143,7 @@ class TestActionCallToActionBuilder:
                 }
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="none")
         assert "[OUTPUT STYLE]" in result
 
     def test_custom_mode_defaults_include_action_guidance_and_output_style(self):
@@ -172,9 +164,7 @@ class TestActionCallToActionBuilder:
                 }
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "Please take an action." in result
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
@@ -199,9 +189,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="none")
         assert "[ActNum]" in result
         assert "Only take one action in this step" in result
 
@@ -223,9 +211,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="generic", tool_calling_mode="multi"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="generic", tool_calling_mode="multi")
         assert "[ActNum]" in result
         assert "You are allowed to output multiple tool calls" in result
         assert "Only take one action" not in result
@@ -248,9 +234,7 @@ class TestActionCallToActionBuilder:
                 }
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert "Take action" in result
         assert "[OUTPUT STYLE]" in result
         assert "Format as: ACTION" in result
@@ -279,9 +263,7 @@ class TestActionCallToActionBuilder:
                 },
             }
         )
-        result = build_complete_action_prompt_for_runner(
-            cfg=cfg, action_mode="custom", tool_calling_mode="none"
-        )
+        result = build_action_prompt(cfg=cfg, action_mode="custom", tool_calling_mode="none")
         assert prompt in result
         assert "[ActNum]" not in result
         assert "[OUTPUT STYLE]" in result

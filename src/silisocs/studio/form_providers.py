@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.studio.compose import field_values
 from silisocs.studio.form_schema import (
     ChoiceContext,
@@ -231,14 +232,7 @@ register_form_schema(
                     advanced=True,
                     choices_from=f"component.{role}",
                 )
-                for role in (
-                    "initialize",
-                    "next_acting",
-                    "update",
-                    "observe",
-                    "resolve",
-                    "action_prompt",
-                )
+                for role in COMPONENT_ROLES
             ),
             *(
                 Field(
@@ -249,14 +243,7 @@ register_form_schema(
                     advanced=True,
                     choices_from=f"component.{role}.classes",
                 )
-                for role in (
-                    "initialize",
-                    "next_acting",
-                    "update",
-                    "observe",
-                    "resolve",
-                    "action_prompt",
-                )
+                for role in COMPONENT_ROLES
             ),
             Field(
                 "env.gm_orchestration",

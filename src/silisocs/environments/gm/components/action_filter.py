@@ -14,11 +14,10 @@ from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from silisocs.runtime.types import FINISH_TOKENS
+from silisocs.runtime.types import DEFAULT_FLOW_TAG, FINISH_TOKENS
 
 _LOGGER = logging.getLogger(__name__)
 
-DEFAULT_FLOW_TAG = "default"
 
 _FINISH_TOKENS_LOWER = frozenset(token.lower() for token in FINISH_TOKENS)
 

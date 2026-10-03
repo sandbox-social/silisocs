@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import platform
 import threading
@@ -10,6 +9,8 @@ import time
 from typing import Any
 
 import psutil
+
+from silisocs.runtime.io.atomic import write_json_atomic
 
 
 def _snapshot_resources() -> dict[str, Any]:
@@ -185,5 +186,5 @@ class SimMetricsCollector:
     def write_json(self, output_dir: str, filename: str = "sim_metrics.json") -> None:
         path = os.path.join(output_dir, filename)
         os.makedirs(output_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2, default=str)
+        # Atomic: Studio may read sim_metrics.json while the run is finishing.
+        write_json_atomic(path, self.to_dict(), default=str)

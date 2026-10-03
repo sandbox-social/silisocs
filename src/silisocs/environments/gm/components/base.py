@@ -20,11 +20,6 @@ HARNESS_TURNS_COUNTER = "harness_turns"
 
 ComponentState = Mapping[str, Any]
 
-# Roles the ``swap_component`` intervention may hot-swap (stateless components only).
-# ``resolve``/``action_prompt`` are coupled to per-GM tool-calling compat and
-# ``initialize`` is meaningless mid-run. Single source for the GM and the validator.
-HOT_SWAPPABLE_ROLES: tuple[str, ...] = ("observe", "next_acting", "update")
-
 
 class BaseComponent:
     """Small native component base with optional checkpoint + runtime-tuning hooks."""

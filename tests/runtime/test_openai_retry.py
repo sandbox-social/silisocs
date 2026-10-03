@@ -17,6 +17,7 @@ import openai
 import pytest
 
 from silisocs.runtime.language_models import OpenAICompatibleLanguageModel
+from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 
 def _model(max_retries: int = 2) -> OpenAICompatibleLanguageModel:
@@ -85,9 +86,17 @@ def test_sample_structured_falls_back_to_json_object_on_bad_request(monkeypatch)
     model._client = MagicMock()
     model._client.chat.completions.create = create
 
+    collector = SimMetricsCollector.get()
+    before = collector.counter("structured_output_downgrades")
     out = model.sample_structured("prompt", {"title": "t", "type": "object"})
     assert out == {"k": 1}
     assert create.call_count == 2  # schema attempt + fallback attempt, no extra retries
+    assert collector.counter("structured_output_downgrades") == before + 1
+    # The downgrade sticks: the next call goes straight to json_object mode.
+    create.side_effect = [_text_response(json.dumps({"k": 2}))]
+    assert model.sample_structured("prompt", {"title": "t", "type": "object"}) == {"k": 2}
+    assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+    assert collector.counter("structured_output_downgrades") == before + 1
 
 
 def _status_error(cls: type[openai.APIStatusError], status: int) -> openai.APIStatusError:

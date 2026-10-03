@@ -142,10 +142,10 @@ class BranchPlan:
         }
         if self.continuation_seed is not None:
             assignments["seed"] = self.continuation_seed
-        return [f"{key}={override_scalar(value)}" for key, value in assignments.items()]
+        return [f"{key}={_override_scalar(value)}" for key, value in assignments.items()]
 
 
-def override_scalar(value: Any) -> str:
+def _override_scalar(value: Any) -> str:
     """Render a value as Hydra-safe JSON syntax (quoted strings, ``null``, lists)."""
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 

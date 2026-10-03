@@ -24,6 +24,33 @@ RUN_EVENTS_FILENAME = "run_events.jsonl"
 RUN_EVENTS_SCHEMA_VERSION = 1
 
 
+# Enough of the feed's end to hold its newest (small) row.
+_TAIL_BYTES = 4096
+
+
+def last_run_event(output_dir: str | Path) -> dict[str, Any] | None:
+    """The newest row of a run's ``run_events.jsonl``; None before the runner wrote one.
+
+    Readers key on this (``kind == "held"`` while the step gate blocks) instead of
+    inferring run state from control files or checkpoints.
+    """
+    path = Path(output_dir) / RUN_EVENTS_FILENAME
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, path.stat().st_size - _TAIL_BYTES))
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # a torn last line, or the cut-off first one
+        if isinstance(row, dict):
+            return row
+    return None
+
+
 class RunEventLog:
     """Append-only JSONL feed of run lifecycle events (never raises).
 

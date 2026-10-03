@@ -24,8 +24,6 @@ from silisocs.environments.gm.components.base import (
 from silisocs.environments.gm.components.factory import (
     ComponentWiring,
     build_component,
-    build_observe_component,
-    build_resolve_component,
     build_role_components,
 )
 from silisocs.environments.gm.components.observe import EpisodeObservation
@@ -181,14 +179,18 @@ def market() -> Any:
     ],
 )
 def test_generic_resolve_reports_finished(market: Any, text: str, finished: bool) -> None:
-    resolve = build_resolve_component({"built_in": "generic_action"}, context=_context(market))
+    resolve = build_component(
+        "resolve", {"built_in": "generic_action"}, ComponentWiring(_context(market))
+    )
     assert (
         _report(resolve.resolve_action("Alice", ActionOutput.from_text(text))).finished is finished
     )
 
 
 def test_tool_calling_resolve_reports_finished_among_other_calls(market: Any) -> None:
-    resolve = build_resolve_component({"built_in": "tool_calling"}, context=_context(market))
+    resolve = build_component(
+        "resolve", {"built_in": "tool_calling"}, ComponentWiring(_context(market))
+    )
     calls = [ToolCall("FINISHED", {})]
     assert (
         _report(resolve.resolve_action("Alice", ActionOutput.from_tool_calls(calls))).finished
@@ -211,14 +213,15 @@ def test_finish_tokens_are_the_backend_control_action() -> None:
 
 
 def test_flow_filter_rejection_is_not_finished(market: Any) -> None:
-    resolve = build_resolve_component(
+    resolve = build_component(
+        "resolve",
         {
             "built_in": "generic_action",
             "params": {
                 "flow_action_filters": {"default": {"excluded_actions": ["PRODUCE_RESOURCE"]}}
             },
         },
-        context=_context(market),
+        ComponentWiring(_context(market)),
     )
     report = _report(
         resolve.resolve_action("Alice", ActionOutput.from_text("ACTION: PRODUCE_RESOURCE"))
@@ -241,12 +244,14 @@ def test_observe_default_short_circuits_no_flow(market: Any) -> None:
     )
     # No injected fixed_pre default: only configured flows see "EPISODE: <n>".
     assert (
-        not build_observe_component(None, context=context)
+        not build_component("observe", None, ComponentWiring(context))
         .make_observation("Alice")
         .startswith("EPISODE")
     )
-    configured = build_observe_component(
-        {"params": {"episode_observation_flows": ["fixed_pre"]}}, context=context
+    configured = build_component(
+        "observe",
+        {"params": {"episode_observation_flows": ["fixed_pre"]}},
+        ComponentWiring(context),
     )
     assert configured.make_observation("Alice") == "EPISODE: 0"
 
@@ -308,13 +313,17 @@ def test_singular_episode_flow_is_a_deprecated_alias(market: Any) -> None:
 
 
 def test_app_observation_params_are_checked_against_backend_observe(market: Any) -> None:
-    component = build_observe_component(
-        {"built_in": "app_observation", "params": {"limit": 2}}, context=_context(market)
+    component = build_component(
+        "observe",
+        {"built_in": "app_observation", "params": {"limit": 2}},
+        ComponentWiring(_context(market)),
     )
     assert "Alice" in component.make_observation("Alice")
     with pytest.raises(ConfigurationError, match="limt"):
-        build_observe_component(
-            {"built_in": "app_observation", "params": {"limt": 2}}, context=_context(market)
+        build_component(
+            "observe",
+            {"built_in": "app_observation", "params": {"limt": 2}},
+            ComponentWiring(_context(market)),
         )
 
 

@@ -10,6 +10,7 @@ from silisocs.environments.gm.components.base import (
     ObservationComponent as ObservationComponentBase,
 )
 from silisocs.runtime.class_loading import reject_unsupported_kwargs, supported_kwargs
+from silisocs.runtime.types import flow_of
 
 
 def episode_observation(backend: Any) -> str:
@@ -61,7 +62,7 @@ class ObservationComponent(ObservationComponentBase):
 
     def flow_for(self, agent_name: str) -> str:
         """The flow tag of ``agent_name`` (``default`` when untagged)."""
-        return str(self._agent_flow_tags.get(agent_name, "default") or "default")
+        return flow_of(self._agent_flow_tags, agent_name)
 
     def make_observation(self, agent_name: str) -> str:
         name = self._agent_name(agent_name)

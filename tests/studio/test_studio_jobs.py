@@ -11,7 +11,6 @@ from pathlib import Path
 import psutil
 
 from silisocs.studio.jobs import TERMINAL_STATUSES, Job, JobEventTail, JobManager, JobStore
-from silisocs.studio.jobs.tail import checkpoint_finished_step
 
 TIMEOUT = 20.0  # generous: a loaded CI box spawns Python slowly
 
@@ -161,10 +160,11 @@ def test_a_playing_interactive_run_takes_its_slot(tmp_path):
     assert manager.store.get(first.id).status == "running"
     assert manager.store.get(second.id).status == "queued"
 
-    # Paused at its boundary (target reached by its per-step checkpoint): slot freed.
-    (tmp_path / "outputs" / "a" / "checkpoints").mkdir(parents=True)
-    (tmp_path / "outputs" / "a" / "run.control").write_text(json.dumps({"target": 1}))
-    (tmp_path / "outputs" / "a" / "checkpoints" / "step_1_checkpoint.json").write_text("{}")
+    # The runner reports it is holding at its boundary: slot freed.
+    (tmp_path / "outputs" / "a").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "outputs" / "a" / "run_events.jsonl").write_text(
+        json.dumps({"v": 1, "ts": time.time() + 1, "kind": "held", "step": 1}) + "\n"
+    )
     manager._start_ready_jobs()
     assert manager.store.get(second.id).status == "running"
     manager.stop(first.id, grace_seconds=0.2)
@@ -370,33 +370,6 @@ def test_terminal_event_stream_reports_growth_and_labelled_steps(tmp_path):
     # 0-based episode indices are worded 1-based, exactly as the ribbon renders them.
     assert _of(events, "step_started", "label") == ["Episode 3/4 running"]
     assert _of(events, "step_finished", "label") == ["Episode 3/4 complete"]
-
-
-def test_checkpoint_completes_step_for_a_holding_interactive_run(tmp_path):
-    """A saved step checkpoint emits step_finished without a next episode.
-
-    An interactive run holding at the boundary never starts episode N+1, so the
-    stream-derived boundary detection alone would report episode N as running
-    forever; the per-step checkpoint is the completion signal.
-    """
-    run = tmp_path / "run"
-    (run / "checkpoints").mkdir(parents=True)
-    assert checkpoint_finished_step(run) == -1
-    (run / "checkpoints" / "step_1_checkpoint.json").write_text("{}", encoding="utf-8")
-    assert checkpoint_finished_step(run) == 0  # step_1 saved => episode 0 done
-    (run / "checkpoints" / "step_3_checkpoint.json").write_text("{}", encoding="utf-8")
-    assert checkpoint_finished_step(run) == 2
-
-    manager = JobManager(tmp_path / "state", output_root=tmp_path / "outputs")
-    (run / "action_events.jsonl").write_text(
-        json.dumps({"episode": 2, "source_user": "A", "label": "move"}) + "\n",
-        encoding="utf-8",
-    )
-    job = manager.submit(
-        kind="run", command=[sys.executable, "-c", "pass"], cwd=tmp_path, output_dir=run
-    )
-
-    assert 2 in _of(_drain(JobEventTail(manager.store, job.id)), "step_finished")
 
 
 def test_event_stream_reads_only_appended_records(tmp_path):

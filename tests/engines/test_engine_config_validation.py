@@ -263,9 +263,12 @@ def _step_strategy(step_params: dict | None) -> Any:
     return build_engine(cfg).step_strategy
 
 
-def test_absent_flow_order_gets_the_default_serial_prefix() -> None:
-    assert _step_strategy(None).flow_order == ("fixed_pre", "default")
-    assert _step_strategy({}).flow_order == ("fixed_pre", "default")
+def test_absent_flow_order_means_no_serial_prefix() -> None:
+    """No flow name is special to the engine: the packaged sim/base.yaml declares
+    the default prefix as config, so an absent key means none.
+    """
+    assert _step_strategy(None).flow_order == ()
+    assert _step_strategy({}).flow_order == ()
 
 
 def test_explicit_empty_flow_order_means_no_serial_prefix() -> None:

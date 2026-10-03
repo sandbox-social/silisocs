@@ -321,7 +321,7 @@ def test_unknown_action_name_raises_for_catalog_bound_modes(component_cls) -> No
 def test_build_resolve_component_threads_filter_and_flow_tags() -> None:
     # Integration: params.flow_action_filters + context.agent_flow_tags must reach
     # the resolve component through the factory seam.
-    from silisocs.environments.gm.components.factory import build_resolve_component
+    from silisocs.environments.gm.components.factory import ComponentWiring, build_component
     from silisocs.environments.gm.context import GameMasterContext
 
     SimMetricsCollector.reset()
@@ -335,13 +335,13 @@ def test_build_resolve_component_threads_filter_and_flow_tags() -> None:
         model=None,
         event_logger=None,
     )
-    component = build_resolve_component(
+    component = build_component(
+        "resolve",
         {
             "built_in": "parsed_action",
             "params": {"flow_action_filters": {"lurker": {"enabled_actions": ["like"]}}},
         },
-        context=context,
-        action_prompt_template="",
+        ComponentWiring(context),
     )
     blocked = component.resolve_action("Bob", ActionOutput.from_text(_parsed_action("post")))
     assert "not permitted" in blocked

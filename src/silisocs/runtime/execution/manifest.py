@@ -22,13 +22,13 @@ from silisocs.evaluations.action_events import (
     RUN_ARTIFACT_FILES,
     resolve_stream_files,
 )
+from silisocs.evaluations.action_events import RUN_MANIFEST_FILENAME as MANIFEST_FILENAME
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, EventSemantics, RunStatus
 from silisocs.runtime.io.atomic import write_json_atomic
 from silisocs.runtime.provenance import environment_provenance
 
 logger = logging.getLogger(__name__)
 
-MANIFEST_FILENAME = "run_manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
 
 # Degraded-run counters surfaced as run health: iterate the live registry

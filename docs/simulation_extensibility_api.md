@@ -208,14 +208,10 @@ Every role is one entry in `ROLE_SPECS` (base class, built-ins, default, runtime
 kwargs) and builds through `build_component(role, slot, wiring, config_path=...)` /
 `build_role_components(...)` on `runtime.class_loading.build_slot`
 (`build_role_components` also builds a multi-instance slot's named instances).
-Public single-component builders:
-
-- `build_initialize_component(...)`
-- `build_action_prompt_component(...)`
-- `build_observe_component(...)`
-- `build_resolve_component(...)`
-- `build_next_acting_component(...)`
-- `build_update_component(...)`
+To build one component outside a game master, call
+`build_component("observe", slot_cfg, ComponentWiring(context))`; the wiring carries
+the GM-level inputs a role may draw on (`action_prompt_template`, `action_mode`,
+`sim_roles`, tool-calling mode).
 
 Config schema pattern:
 

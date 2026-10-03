@@ -133,7 +133,7 @@ def test_running_manifest_discovers_event_files_live(tmp_path: Path) -> None:
 def test_load_run_rejects_malformed_manifest(tmp_path: Path) -> None:
     run = _manifestless_run(tmp_path)
     (run / "run_manifest.json").write_text("{not-json", encoding="utf-8")
-    with pytest.raises(ValueError, match="valid JSON object"):
+    with pytest.raises(ValueError, match="Malformed JSON artifact"):
         load_run(run)
 
 

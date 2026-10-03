@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from silisocs.agents.base_agent import Agent
-from silisocs.runtime.types import ActionSpec
+from silisocs.runtime.types import DEFAULT_FLOW_TAG, ActionSpec
 from silisocs.simulation_engines.policies.routers import BranchSpec
 from silisocs.simulation_engines.runtime_base import (
     BranchHop,
@@ -68,7 +68,7 @@ class BaseStepStrategy(StepStrategy):
         gm = game_masters[0]
         turns = engine.selected_turns(game_master=gm, candidate_agents=cast(list[Agent], agents))
         return engine.execute_batches(
-            batches=[StepBatch(flow_name="default", game_master=gm, turns=turns)],
+            batches=[StepBatch(flow_name=DEFAULT_FLOW_TAG, game_master=gm, turns=turns)],
         )
 
 
@@ -107,7 +107,7 @@ class FlowStepStrategy(StepStrategy):
     Flows absent from the map run under the engine's global turn policy.
     """
 
-    flow_order: tuple[str, ...] = ("fixed_pre", "default")
+    flow_order: tuple[str, ...] = ()
     name: str = "flow"
     flow_turn_policies: Mapping[str, TurnPolicy] = field(default_factory=dict)
 
@@ -181,7 +181,7 @@ class MultiGMStepStrategy(StepStrategy):
     how the non-prefix flows traverse their chains.
     """
 
-    flow_order: tuple[str, ...] = ("fixed_pre", "default")
+    flow_order: tuple[str, ...] = ()
     name: str = "multi_gm"
     flow_turn_policies: Mapping[str, TurnPolicy] = field(default_factory=dict)
     # The flow -> GM-sequence routing topology, resolved from config and supplied

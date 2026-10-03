@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from omegaconf import OmegaConf
 
-from silisocs.runtime.construction.initialization_context import _normalize_memories
+from silisocs.runtime.construction.agent_builders.common import (
+    normalize_memories as _normalize_memories,
+)
 
 
 def _select(data, path):

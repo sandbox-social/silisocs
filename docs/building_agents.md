@@ -95,9 +95,8 @@ field_map:
 `context` is required. The final `AgentConfig` records must also contain a
 unique `name`; SiliSocS uses agent names as runtime identities for observations,
 backend state, flows, probes, logs, and checkpoints. Most data sources should map
-`field_map.name` explicitly. The default builder also derives names for the
-known `nvidia/Nemotron-Personas-USA` persona dataset, and classes can opt into
-the same behavior with `derive_name_from_context: true`. Custom builders may
+`field_map.name` explicitly; a source with persona text but no name field (such
+as `nvidia/Nemotron-Personas-USA`) sets `derive_name_from_context: true`. Custom builders may
 derive names however they need, but runtime construction rejects unnamed or
 duplicate specs.
 

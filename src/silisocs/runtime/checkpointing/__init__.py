@@ -7,8 +7,8 @@ from silisocs.runtime.checkpointing.policy import (
 )
 from silisocs.runtime.checkpointing.replay_mappers import (
     get_replay_mapper,
-    microblog_event_to_replay_action,
     register_replay_mapper,
+    replay_mapper_for,
 )
 from silisocs.runtime.checkpointing.restore import (
     CheckpointRestoreStrategy,
@@ -66,8 +66,8 @@ __all__ = [
     "load_checkpoint_file",
     "load_checkpoint_into_runtime",
     "make_checkpoint_data",
-    "microblog_event_to_replay_action",
     "register_replay_mapper",
+    "replay_mapper_for",
     "resolve_checkpoint_source",
     "restore_rng_state_from_metadata",
     "run_checkpoint_restores",

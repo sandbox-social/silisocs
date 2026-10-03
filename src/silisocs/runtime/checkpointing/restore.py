@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from omegaconf import OmegaConf
 
-from silisocs.runtime.checkpointing.replay_mappers import get_replay_mapper
+from silisocs.runtime.checkpointing.replay_mappers import replay_mapper_for
 from silisocs.runtime.class_loading import build_slot
+from silisocs.runtime.io.jsonl_read import iter_jsonl
 from silisocs.runtime.types import ActionOutput
 
 
@@ -116,7 +116,7 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
         for events_file in context.action_events_files:
-            for row in _read_jsonl(events_file):
+            for row in iter_jsonl(events_file):
                 fields = _replay_event_fields(row, context.checkpoint_step)
                 if fields is None:
                     continue
@@ -163,24 +163,23 @@ def _replay_event_fields(
 
 
 def _assert_backends_replayable(game_masters: Sequence[Any]) -> None:
-    """Reject backends whose ``backend_type`` has no registered replay mapper.
+    """Reject backends without a replay mapper (declared ``replay_mapper`` or registered).
 
-    A backend "supports replay" exactly when a mapper is registered for its
-    ``backend_type`` (see ``replay_mappers.register_replay_mapper``). Backends
-    without one must restore from an authoritative snapshot or a custom strategy.
+    Backends without one must restore from an authoritative snapshot or a custom
+    strategy.
     """
     for game_master in game_masters:
         if getattr(game_master, "backend", None) is None:
             continue
         backend_type = str(getattr(game_master, "backend_type", "") or "")
-        if get_replay_mapper(backend_type) is None:
+        if replay_mapper_for(game_master) is None:
             gm_name = str(getattr(game_master, "name", "")) or "<unnamed>"
             raise ValueError(
                 f"Game master {gm_name!r} uses backend {backend_type or 'unknown'!r}, which "
-                "has no registered replay mapper, so the built-in "
+                "has no replay mapper, so the built-in "
                 "'social_action_event_replay' strategy cannot reconstruct it. Restore it "
-                "from an authoritative snapshot (provides_checkpoint_state=True), register a "
-                "replay mapper (replay_mappers.register_replay_mapper), or configure a custom "
+                "from an authoritative snapshot (provides_checkpoint_state=True), declare a "
+                "replay_mapper on the backend class (or register_replay_mapper), or configure a custom "
                 "sim.checkpoint.restore.class_path strategy."
             )
 
@@ -256,24 +255,6 @@ def run_checkpoint_restores(
         strategy.restore(replace(context, authoritative_gm_names=others))
 
 
-def _read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    """Stream JSONL rows one at a time — replay logs grow with the whole run's
-    action history, so materializing them as a list is O(total actions) memory.
-    """
-    try:
-        with path.open(encoding="utf-8") as f:
-            for line_no, line in enumerate(f, start=1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                parsed = json.loads(stripped)
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"JSONL row {line_no} must be an object.")
-                yield parsed
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Malformed action_events JSONL: {path}") from exc
-
-
 def _route_and_map_event(
     agent_name: str,
     label: str,
@@ -309,7 +290,7 @@ def _route_and_map_event(
         if str(getattr(game_master, "name", "")) not in replay_names:
             # Owned by an authoritative GM already restored from its snapshot.
             return None, None
-        if get_replay_mapper(str(getattr(game_master, "backend_type", "") or "")) is None:
+        if replay_mapper_for(game_master) is None:
             continue
         action = _map_event_for_gm(game_master, label, data)
         if action is None:
@@ -322,7 +303,7 @@ def _route_and_map_event(
 
 
 def _map_event_for_gm(game_master: Any, label: str, data: Mapping[str, Any]) -> ActionOutput | None:
-    """Map one event using the mapper registered for a GM's ``backend_type``.
+    """Map one event using the GM backend's replay mapper.
 
     A label the GM's backend declares non-replayable (its setup/read rows, see
     ``BackendApp.non_replayable_labels``) is skipped before the mapper sees it.
@@ -331,7 +312,7 @@ def _map_event_for_gm(game_master: Any, label: str, data: Mapping[str, Any]) -> 
     skipped: frozenset[str] = getattr(type(backend), "replay_skipped_labels", frozenset)()
     if label in skipped:
         return None
-    mapper = get_replay_mapper(str(getattr(game_master, "backend_type", "") or ""))
+    mapper = replay_mapper_for(game_master)
     return mapper(label, data) if mapper is not None else None
 
 

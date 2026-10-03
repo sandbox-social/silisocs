@@ -13,6 +13,7 @@ from silisocs.runtime.types import (
     ActionFormat,
     ActionSpec,
     OutputType,
+    flow_of,
 )
 
 
@@ -67,7 +68,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
     def _prompt_template(self, agent_name: str) -> str:
         if agent_name in self._agent_prompt_templates:
             return self._agent_prompt_templates[agent_name]
-        flow = str(self._agent_flow_tags.get(agent_name, "default") or "default")
+        flow = flow_of(self._agent_flow_tags, agent_name)
         return self._flow_prompt_templates.get(flow, self._action_prompt_template)
 
     def action_prompt(self, agent_name: str) -> ActionSpec:

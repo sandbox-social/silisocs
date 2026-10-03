@@ -18,6 +18,10 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
+# A run root is the directory holding its manifest (per-GM subfolders never do).
+RUN_MANIFEST_FILENAME = "run_manifest.json"
+# Written by the study runner beside a run it finished (resume skips it).
+RUN_COMPLETE_MARKER = "RUN_COMPLETE.json"
 ACTION_EVENTS_FILENAME = "action_events.jsonl"
 EXPOSURE_EVENTS_FILENAME = "exposure_events.jsonl"
 PROBE_EVENTS_FILENAME = "probe_events.jsonl"
@@ -104,3 +108,8 @@ def resolve_stream_files(run_dir: str | Path, key: str) -> list[Path]:
 LIVE_STREAM_RESOLVERS: dict[str, Callable[[str | Path], list[Path]]] = {
     key: partial(resolve_event_files, filename=filename) for key, filename in EVENT_STREAMS.items()
 }
+
+
+def is_run_dir(path: str | Path) -> bool:
+    """Whether ``path`` is a run root (it holds ``run_manifest.json``)."""
+    return (Path(path) / RUN_MANIFEST_FILENAME).is_file()

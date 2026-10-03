@@ -31,6 +31,7 @@ from silisocs.runtime.types import (
     RUNTIME_AGENT_PARAM,
     RUNTIME_OWNED_ACTION_PARAMS,
     SYSTEM_ACTOR,
+    ActionOutput,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -479,9 +480,8 @@ class BackendApp(metaclass=abc.ABCMeta):
     # state, so a checkpoint restores this backend directly from its snapshot.
     # Backends that leave it False (e.g. live external servers) must rely on a
     # configured ``sim.checkpoint.restore`` strategy instead. Action-event replay
-    # is one such strategy; it owns its per-backend event->action mapping in a
-    # registry (runtime/checkpointing/replay_mappers.py) keyed by backend_type, so
-    # backends themselves carry no replay-specific method.
+    # is one such strategy: a backend opts in by declaring ``replay_mapper`` below
+    # (or registering one for its backend_type, runtime/checkpointing/replay_mappers.py).
     # Declared on the base (not left to each subclass), so every read is a plain
     # attribute access: `backend.provides_checkpoint_state`, never a getattr default.
     provides_checkpoint_state: typing.ClassVar[bool] = False
@@ -503,6 +503,12 @@ class BackendApp(metaclass=abc.ABCMeta):
     # every label in replay_skipped_labels() (the union over the class's MRO)
     # before a replay mapper sees the row.
     non_replayable_labels: typing.ClassVar[frozenset[str]] = frozenset({"finish_action_episode"})
+    # Replay opt-in for the built-in action-event replay restore strategy: a plain
+    # function ``(label, data) -> ActionOutput | None`` mapping one logged event to
+    # the action that redoes it (declare with ``staticmethod``). Subclasses inherit it.
+    replay_mapper: typing.ClassVar[
+        "staticmethod[[str, Mapping[str, Any]], ActionOutput | None] | None"
+    ] = None
 
     @classmethod
     def replay_skipped_labels(cls) -> frozenset[str]:

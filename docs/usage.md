@@ -302,6 +302,7 @@ data:
   source: hf_dataset
   dataset: nvidia/Nemotron-Personas-USA
   split: train
+derive_name_from_context: true  # Nemotron records have persona text but no name
 ```
 
 ### Method 2: Custom Builder (Programmatic)
@@ -668,6 +669,7 @@ raises and fails the run instead of being counted.
 | `probe_failures` | Probe questions that raised; the row is logged with `probe_error` and no answer (the run continued) |
 | `recsys_update_failures` | Scheduled recommendation refreshes that failed (the run continued on the previous rows) |
 | `routing_fallbacks` | Branch routing calls that fell back to a default choice |
+| `structured_output_downgrades` | Models whose provider rejected `json_schema` structured output; they use `json_object` mode for the rest of the run |
 
 These rows are the whole registry
 (`silisocs.evaluations.vocabulary.HEALTH_COUNTERS`), so a new counter reaches the

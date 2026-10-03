@@ -231,54 +231,8 @@ def test_field_map_template_combines_multiple_fields() -> None:
     )
 
 
-def test_nemotron_hf_dataset_derives_name_from_persona(monkeypatch) -> None:
-    """The default builder preserves Nemotron-specific name derivation."""
-
-    def fake_load_dataset(dataset: str, split: str):
-        assert dataset == "nvidia/Nemotron-Personas-USA"
-        assert split == "train"
-        return [
-            {
-                "persona": "Jordan Rivera is a civic-minded resident focused on local policy.",
-            }
-        ]
-
-    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=fake_load_dataset))
-
-    world_cfg = OmegaConf.create(
-        {
-            "scenario_name": "election",
-            "persona_pipeline": {
-                "classes": {
-                    "voter": {
-                        "count": 1,
-                        "class_path": "silisocs.agents.native.NativeAgent",
-                        "data": {
-                            "source": "hf_dataset",
-                            "dataset": "nvidia/Nemotron-Personas-USA",
-                            "split": "train",
-                        },
-                        "field_map": {
-                            "context": "persona",
-                        },
-                    }
-                },
-            },
-        }
-    )
-
-    builder = _TestBuilder(world_cfg)
-    agents = builder.build_agent_configs()
-
-    assert len(agents) == 1
-    assert agents[0].params["name"] == "Jordan Rivera"
-    assert agents[0].params["context"] == (
-        "Jordan Rivera is a civic-minded resident focused on local policy."
-    )
-
-
 def test_unknown_hf_dataset_requires_mapped_or_derived_name(monkeypatch) -> None:
-    """Other HF datasets fail unless they map or explicitly derive a name."""
+    """An HF dataset without a name field fails unless the class maps or derives one."""
 
     def fake_load_dataset(dataset: str, split: str):
         assert dataset == "example/UnnamedPersonas"

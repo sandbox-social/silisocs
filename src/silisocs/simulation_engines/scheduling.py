@@ -32,12 +32,10 @@ from silisocs.runtime.telemetry import (
     capture_retry_counters,
     collect_retry_telemetry,
     collect_unique_models,
-    compute_dynamic_worker_limit,
     set_model_retry_phase,
     summarize_retry_delta,
-    update_adaptive_worker_cap,
 )
-from silisocs.runtime.types import ActionSpec
+from silisocs.runtime.types import ActionSpec, flow_of
 from silisocs.simulation_engines.executors import TurnExecutor
 from silisocs.simulation_engines.policies.routers import RouteInfo
 from silisocs.simulation_engines.recorders import probe_empty, retry_empty
@@ -47,6 +45,10 @@ from silisocs.simulation_engines.runtime_base import (
     StepBatch,
     StepResult,
     TurnPolicy,
+)
+from silisocs.simulation_engines.worker_cap import (
+    compute_dynamic_worker_limit,
+    update_adaptive_worker_cap,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -233,7 +235,7 @@ class SchedulingMixin:
         step, so copying the full tag dict here would be O(N^2) per step.
         """
         flow_map = getattr(game_master, "agent_flow_tags", None) or {}
-        return str(flow_map.get(agent_name, "default") or "default")
+        return flow_of(flow_map, agent_name)
 
     def selected_turns(
         self,

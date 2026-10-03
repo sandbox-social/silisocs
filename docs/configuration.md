@@ -639,9 +639,10 @@ persona_pipeline:
 top of the defaults; the sections below document every key they may set.
 
 Every final agent spec must have a unique `name`. For most persona-pipeline
-sources, map it with `field_map.name`. The default builder can derive names for
-the known `nvidia/Nemotron-Personas-USA` persona dataset, and custom builders can
-derive names as part of their own config-to-spec logic. Runtime construction
+sources, map it with `field_map.name`. A source whose records carry persona text
+but no name (such as `nvidia/Nemotron-Personas-USA`) sets
+`derive_name_from_context: true` on the class, and custom builders can derive
+names as part of their own config-to-spec logic. Runtime construction
 still rejects unnamed or duplicate specs before the simulation starts. Agent
 names are the runtime identities used by GMs, backends, flows, probes, logs, and
 checkpoints.
@@ -1862,7 +1863,7 @@ env:
 
 ### How Action Prompts Are Constructed
 
-1. **Runner startup**: `build_action_prompt_with_app_instance()` compiles the base prompt from the world config or backend action catalog (`action_mode: custom` vs `generic`)
+1. **Runner startup**: `runtime.construction.prompts.build_action_prompt()` compiles the base prompt from the world config or backend action catalog (`action_mode: custom` vs `generic`)
 2. **GM (`GameMaster.action_prompt`)**: returns a typed `ActionSpec` and includes tool schemas in `extra_args` when `tool_calling.mode != none`
 3. **Agent**: calls the LLM in tool-calling or free-text mode from typed `ActionSpec.output_type` and `extra_args`
 
@@ -2142,13 +2143,13 @@ A backend supports either (or both) of two restore paths (see
   do not deliver, and restore would quietly apply nothing.
 - Action-event replay — a restore *mechanism* owned by the `sim.checkpoint.restore`
   strategy, **not** a backend method. The built-in `social_action_event_replay`
-  strategy keeps its per-backend event→action mappings in a registry keyed by
-  `backend_type` (`runtime/checkpointing/replay_mappers.py`); a backend "supports
-  replay" exactly when a mapper is registered for its `backend_type`. Any backend
-  routed to replay whose `backend_type` has no mapper fails loudly. The registry
-  ships `twitter_like` → `microblog_event_to_replay_action` (defined next to its
-  backend in `environments/backends/twitter_like/replay.py`); `reddit_like` has none
-  (no valid microblog mapping) and relies on its snapshot instead.
+  strategy asks each backend for its event→action mapper: the class's
+  `replay_mapper` ClassVar (inherited by subclasses), or one registered for its
+  `backend_type` with `register_replay_mapper` (a registration wins). A backend
+  "supports replay" exactly when it has one; any backend routed to replay without
+  one fails loudly. `twitter_like` declares `microblog_event_to_replay_action`
+  (`environments/backends/twitter_like/replay.py`); `reddit_like` has none (no
+  valid microblog mapping) and relies on its snapshot instead.
 
 Every shipped backend self-restores via `set_state`. The SQL backends snapshot
 their database; **`mastodon`** can't snapshot its external live server, so its
@@ -2168,9 +2169,9 @@ their original users, in order). It therefore restores through the same default
   `perform_operations=true` for the actions to actually reach the server.
 
 A **custom** non-snapshot backend (`provides_checkpoint_state=False`) can either
-do the same (implement `get_state`/`set_state`) or call
-`register_replay_mapper(backend_type, mapper)` (before the resume runs) to let the
-built-in strategy replay its logged events. A backend that supports neither fails
+do the same (implement `get_state`/`set_state`) or declare a `replay_mapper` (or
+call `register_replay_mapper(backend_type, mapper)` before the resume runs) to let
+the built-in strategy replay its logged events. A backend that supports neither fails
 loudly; supply a custom restore strategy:
 
 ```yaml
@@ -2475,10 +2476,11 @@ scheduling.
 `sim.engine.step.params.flow_order` is the serial prefix these strategies (and
 `flow`) run first. It distinguishes ABSENT from EMPTY:
 
-- Omitted (or `null`) → the default prefix `[fixed_pre, default]`.
-- `flow_order: []` → **no serial prefix**: every flow runs in the concurrent /
-  staged group. This is honored exactly as written; it is not collapsed back to
-  the default.
+- The packaged `sim/base.yaml` sets `[fixed_pre, default]`; that is config, not
+  engine code — no flow name is special to the engine.
+- `flow_order: []` (or `null`, or omitted from a config that does not compose the
+  packaged default) → **no serial prefix**: every flow runs in the concurrent /
+  staged group.
 - Anything that is not a list (e.g. `flow_order: default`) fails at engine build.
 
 `sim.engine.step.built_in` selects how flow chains traverse their GMs, via three

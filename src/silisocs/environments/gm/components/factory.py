@@ -24,6 +24,7 @@ from silisocs.environments.gm.components.base import (
     ResolveComponent,
     UpdateComponent,
 )
+from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.runtime.class_loading import build_slot, slot_class, slot_parts
 
@@ -212,7 +213,8 @@ ROLE_SPECS: dict[str, RoleSpec] = {
     ),
 }
 
-COMPONENT_ROLES: tuple[str, ...] = tuple(ROLE_SPECS)
+if tuple(ROLE_SPECS) != COMPONENT_ROLES:  # pragma: no cover - import-time contract
+    raise RuntimeError(f"ROLE_SPECS {tuple(ROLE_SPECS)} must list roles.COMPONENT_ROLES in order.")
 
 # Keys of a role slot that are not instance names (flat multi-instance form).
 _MULTI_INSTANCE_RESERVED_KEYS = frozenset(
@@ -300,47 +302,6 @@ def build_role_components(
     return built
 
 
-# --------------------------------------------------------------------------- #
-# Per-role wrappers (public API kept for tests, docs and programmatic callers)
-# --------------------------------------------------------------------------- #
-
-
-def build_initialize_component(
-    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext | None = None
-) -> InitializeComponent:
-    """Build one GM initialize component."""
-    return cast(
-        InitializeComponent, build_component("initialize", slot_cfg, ComponentWiring(context))
-    )
-
-
-def build_action_prompt_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None = None,
-    action_prompt_template: str,
-    enable_tool_calling: bool,
-    tool_calling_mode: str = "single",
-) -> ActionPromptComponent:
-    """Build one action-prompt component."""
-    wiring = ComponentWiring(
-        context,
-        action_prompt_template=action_prompt_template,
-        enable_tool_calling=enable_tool_calling,
-        tool_calling_mode=tool_calling_mode,
-    )
-    return cast(ActionPromptComponent, build_component("action_prompt", slot_cfg, wiring))
-
-
-def build_observe_component(
-    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext
-) -> ObservationComponent:
-    """Build a single observe component from slot config."""
-    return cast(
-        ObservationComponent, build_component("observe", slot_cfg, ComponentWiring(context))
-    )
-
-
 def resolve_component_class(
     slot_cfg: Mapping[str, Any] | None,
     *,
@@ -365,38 +326,6 @@ def resolve_component_class(
             default=default_resolve_built_in(backend, action_mode=action_mode),
         ),
     )
-
-
-def build_resolve_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext,
-    action_prompt_template: str = "",
-    action_mode: str = "custom",
-) -> ResolveComponent:
-    """Build resolve component from slot config."""
-    wiring = ComponentWiring(
-        context, action_prompt_template=action_prompt_template, action_mode=action_mode
-    )
-    return cast(ResolveComponent, build_component("resolve", slot_cfg, wiring))
-
-
-def build_next_acting_component(
-    slot_cfg: Mapping[str, Any] | None = None,
-    *,
-    context: GameMasterContext | None,
-    sim_roles: Mapping[str, str] | None = None,
-) -> NextActingComponent:
-    """Build next-acting component from slot config."""
-    wiring = ComponentWiring(context, sim_roles=dict(sim_roles or {}))
-    return cast(NextActingComponent, build_component("next_acting", slot_cfg, wiring))
-
-
-def build_update_component(
-    slot_cfg: Mapping[str, Any] | None = None, *, context: GameMasterContext | None = None
-) -> UpdateComponent:
-    """Build update component from slot config."""
-    return cast(UpdateComponent, build_component("update", slot_cfg, ComponentWiring(context)))
 
 
 def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none") -> dict[str, str]:

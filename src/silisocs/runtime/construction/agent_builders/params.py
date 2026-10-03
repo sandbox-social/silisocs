@@ -75,7 +75,8 @@ def build_agent_params(
     if not name:
         raise ValueError(
             f"Class `{class_name}` record {idx} missing `name` "
-            "(the builder must map or derive a unique Agent Name) "
+            "(map one with field_map.name, or set derive_name_from_context: true to take "
+            "it from the persona text) "
             f"(field_map.name={field_map.get('name')!r}). Fields: {_record_fields(record)}"
         )
     if name_suffix_index > 0:

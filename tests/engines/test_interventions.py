@@ -844,7 +844,7 @@ def test_inject_post_on_a_backend_without_a_post_action_names_inject_action() ->
     gm = _GM()
     gm.backend = _PlainBackend()
     sched = _inject_post_schedule()
-    with pytest.raises(ValueError, match=r"declares no post action.*inject_action"):
+    with pytest.raises(ValueError, match=r"does not provide post_action\(\).*inject_action"):
         sched.apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[_Agent("NewsBot")])
     assert gm.resolved == []
 
@@ -868,7 +868,7 @@ def test_retired_inject_post_keys_raise_a_migration_error(key: str, value: Any, 
 def test_generic_migration_hints_name_no_backend_vocabulary() -> None:
     """The engine and initialization layers keep social words out of their hints."""
     from silisocs.initialization.simulation.runtime import SeedPostsSimulationInitializer
-    from silisocs.simulation_engines.interventions import _InjectPost
+    from silisocs.simulation_engines.interventions.inject import _InjectPost
 
     hints = [*_InjectPost.retired_keys.values()]
     hints += [*SeedPostsSimulationInitializer.retired_params.values()]

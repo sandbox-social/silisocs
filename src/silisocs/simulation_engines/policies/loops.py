@@ -6,7 +6,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from silisocs.runtime.telemetry.engine_metrics import (
+from silisocs.runtime.telemetry import (
     capture_retry_counters,
     collect_unique_models,
     set_model_retry_phase,

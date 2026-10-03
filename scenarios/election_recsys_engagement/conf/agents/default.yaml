@@ -54,6 +54,8 @@ persona_pipeline:
         source: hf_dataset
         dataset: nvidia/Nemotron-Personas-USA
         split: train
+      # Nemotron records carry no name field: take it from the persona text.
+      derive_name_from_context: true
       field_map:
         context: persona
       params:

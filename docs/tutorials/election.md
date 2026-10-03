@@ -79,6 +79,7 @@ classes:
       source: hf_dataset
       dataset: nvidia/Nemotron-Personas-USA
       split: train
+    derive_name_from_context: true
     field_map:
       context: persona
     params:
@@ -95,10 +96,10 @@ time. This distinction is documented in full at
 [`num_agents` vs. per-class `count`](../configuration.md#num_agents-vs-per-class-count),
 along with what happens when `count` exceeds the records the source supplies.
 
-Every final agent spec must have a unique `name`. This scenario relies on the
-default builder's built-in name derivation for `nvidia/Nemotron-Personas-USA`;
-other persona-only datasets should map a name field, set
-`derive_name_from_context: true`, or provide a custom Agent Builder.
+Every final agent spec must have a unique `name`. Nemotron records have persona
+text but no name field, so the class sets `derive_name_from_context: true` to take
+the name from the persona's opening words. Other datasets map a name field with
+`field_map.name`, or provide a custom Agent Builder.
 
 **Candidates** are defined inline via `config_path` referencing the `candidates`
 section of the same file:

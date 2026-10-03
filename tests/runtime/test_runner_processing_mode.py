@@ -5,12 +5,19 @@ from omegaconf import OmegaConf
 
 pytest.importorskip("psutil")
 
+from silisocs.runtime.configuration.validation import validate_runtime_structure
 from silisocs.runtime.construction.initialization_context import (
     build_initializer_context,
     populate_agent_data,
 )
 from silisocs.runtime.construction.specs import AgentConfig, GameMasterConfig
 from silisocs.runtime.execution.session import build_game_masters, resolve_flow_chains
+
+
+def _validated_build(cfg):
+    """Validate then build, as the session does."""
+    validate_runtime_structure(cfg)
+    return build_game_masters(cfg)
 
 
 def _base_cfg(processing_mode: str):
@@ -106,7 +113,7 @@ def test_processing_mode_is_rejected() -> None:
     cfg.agents.persona_pipeline.processing_mode = "raw"
 
     with pytest.raises(ValueError, match="processing_mode"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_old_env_seed_posts_config_is_rejected() -> None:
@@ -114,7 +121,7 @@ def test_old_env_seed_posts_config_is_rejected() -> None:
     cfg.env.seed_posts = {"type": "none"}
 
     with pytest.raises(ValueError, match="seed_posts"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_old_gm_initializer_config_is_rejected() -> None:
@@ -122,7 +129,7 @@ def test_old_gm_initializer_config_is_rejected() -> None:
     cfg.env.gm.components.initializer = {"built_in": "backend_default"}
 
     with pytest.raises(ValueError, match="initializer"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_unknown_env_structure_key_is_rejected() -> None:
@@ -130,7 +137,7 @@ def test_unknown_env_structure_key_is_rejected() -> None:
     cfg.env.extra = {"backend": {"type": "twitter_like"}}
 
     with pytest.raises(ValueError, match="extra"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_old_env_backend_config_is_rejected() -> None:
@@ -138,7 +145,7 @@ def test_old_env_backend_config_is_rejected() -> None:
     cfg.env.backend = {"type": "twitter_like"}
 
     with pytest.raises(ValueError, match="backend"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_old_env_app_config_is_rejected() -> None:
@@ -146,7 +153,7 @@ def test_old_env_app_config_is_rejected() -> None:
     cfg.env.app = {"class_path": "tests.fake.App", "params": {}}
 
     with pytest.raises(ValueError, match="app"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_removed_local_llm_provider_is_rejected() -> None:
@@ -154,7 +161,7 @@ def test_removed_local_llm_provider_is_rejected() -> None:
     cfg.sim.llm = {"provider": "local"}
 
     with pytest.raises(ValueError, match="Unsupported sim.llm.provider"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_build_game_masters_supports_per_gm_prompt_overrides() -> None:
@@ -239,7 +246,7 @@ def test_multi_gm_specs_require_own_backend_and_components() -> None:
     }
 
     with pytest.raises(ValueError, match="backend is required"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
     cfg = _base_cfg("raw")
     cfg.env.gm_orchestration = {
@@ -253,7 +260,7 @@ def test_multi_gm_specs_require_own_backend_and_components() -> None:
     }
 
     with pytest.raises(ValueError, match="components is required"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_multi_gm_specs_can_use_distinct_backends() -> None:
@@ -326,7 +333,7 @@ def test_multi_gm_nested_backend_and_component_keys_are_strict() -> None:
     }
 
     with pytest.raises(ValueError, match="legacy_app"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
     cfg = _base_cfg("raw")
     components = cast(dict[str, Any], OmegaConf.to_container(cfg.env.gm.components, resolve=True))
@@ -343,7 +350,7 @@ def test_multi_gm_nested_backend_and_component_keys_are_strict() -> None:
     }
 
     with pytest.raises(ValueError, match="legacy_slot"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_multi_gm_flow_bindings_validate_unknown_duplicate_and_sequence() -> None:
@@ -359,15 +366,15 @@ def test_multi_gm_flow_bindings_validate_unknown_duplicate_and_sequence() -> Non
     }
 
     with pytest.raises(ValueError, match="Unknown GMs"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
     cfg.env.gm_orchestration.flow_bindings.flow_to_gms.review = ["first", "first"]
     with pytest.raises(ValueError, match="duplicate GMs"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
     cfg.env.gm_orchestration.flow_bindings.flow_to_gms.review = ["first", "second"]
     with pytest.raises(ValueError, match="strictly serial"):
-        build_game_masters(cfg)
+        _validated_build(cfg)
 
 
 def test_multi_gm_flow_chain_empty_slots_are_preserved_and_validated() -> None:

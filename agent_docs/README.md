@@ -31,7 +31,7 @@ Follow only the focused guides relevant to the behavior being changed:
 | Prompting, observation, resolution, updates, and actor selection | Individual GM component slots | `src/silisocs/environments/gm/components/` | [`simulation_extensibility_api.md`](../docs/simulation_extensibility_api.md) |
 | Turns, participation, step traversal, loops, and multi-GM routing | Policy and engine slots | `src/silisocs/simulation_engines/` | [`multi_gm_architecture.md`](../docs/multi_gm_architecture.md) |
 | Initial state and formative memory | Initialization slots | `src/silisocs/initialization/` | [`memory_initialization.md`](../docs/memory_initialization.md) |
-| Timed changes and injected events | Intervention handler slots | `src/silisocs/simulation_engines/interventions.py` | [`configuration.md`](../docs/configuration.md#mid-run-interventions) |
+| Timed changes and injected events | Intervention handler slots | `src/silisocs/simulation_engines/interventions/` | [`configuration.md`](../docs/configuration.md#mid-run-interventions) |
 | Checkpoint, resume, and branch behavior | Save/restore strategies and runtime execution | `src/silisocs/runtime/checkpointing/`, `src/silisocs/runtime/execution/branching.py` | [`configuration.md`](../docs/configuration.md#checkpoint-restore) |
 | Probes, event semantics, and run artifacts | Evaluation extensions | `src/silisocs/evaluations/` | [`probes.md`](../docs/probes.md) |
 | Conditions, replication, and aggregation | Study schema and runner | `src/silisocs/studies/` | [`study_guide.md`](../docs/study_guide.md) |

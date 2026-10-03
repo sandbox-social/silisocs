@@ -21,6 +21,9 @@ from silisocs.evaluations.action_events import (
     EVENT_STREAMS,
     LIVE_STREAM_RESOLVERS,
     RUN_ARTIFACT_FILES,
+    RUN_COMPLETE_MARKER,
+    RUN_MANIFEST_FILENAME,
+    is_run_dir,
 )
 from silisocs.evaluations.study_matrix import (
     STUDIES_ROOT,
@@ -35,6 +38,7 @@ from silisocs.evaluations.vocabulary import (
     event_semantics_for,
     parse_event_semantics,
 )
+from silisocs.runtime.io.jsonl_read import iter_jsonl as _iter_jsonl
 
 __all__ = [
     "GameMasterRecord",
@@ -44,6 +48,7 @@ __all__ = [
     "iter_jsonl",
     "load_run",
     "load_study",
+    "run_is_complete",
 ]
 
 # NOTE: iterate HEALTH_COUNTERS at use time — it is a live registry
@@ -51,27 +56,23 @@ __all__ = [
 
 
 def iter_jsonl(files: list[Path]) -> Iterator[dict[str, Any]]:
-    """Stream event rows from JSONL files, skipping blank/malformed lines."""
-    for path in files:
-        with path.open(encoding="utf-8") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict):
-                    yield row
+    """Stream event rows from a run's JSONL files (a live run's torn last row is skipped)."""
+    return _iter_jsonl(files, tolerate_torn_tail=True)
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
+    """A JSON-object file's payload, or None when the file is absent. A present but
+    malformed file raises: an artifact is written atomically, so corruption is real.
+    """
+    if not path.is_file():
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    except ValueError as exc:
+        raise ValueError(f"Malformed JSON artifact: {path}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"JSON artifact must be an object: {path}")
+    return data
 
 
 @dataclass(frozen=True)
@@ -166,7 +167,7 @@ class RunArtifact:
 
     @cached_property
     def metrics(self) -> dict[str, Any] | None:
-        """The run's ``sim_metrics.json`` payload, or None when absent/malformed."""
+        """The run's ``sim_metrics.json`` payload, or None when absent (malformed raises)."""
         path = self.artifact_path("sim_metrics")
         return _load_json(path) if path is not None else None
 
@@ -381,10 +382,22 @@ class RunArtifact:
         return list(self.iter_probes())
 
 
+def run_is_complete(output_dir: str | Path) -> bool:
+    """Whether an output finished: the study runner's marker, or a ``success`` manifest.
+
+    A directory with neither is not (yet) complete; a present but corrupt manifest
+    raises rather than reading as incomplete.
+    """
+    root = Path(output_dir)
+    if (root / RUN_COMPLETE_MARKER).is_file():
+        return True
+    return is_run_dir(root) and load_run(root).is_complete
+
+
 def load_run(run_dir: str | Path) -> RunArtifact:
     """Load a run from its required ``run_manifest.json``."""
     run = Path(run_dir)
-    manifest_path = run / "run_manifest.json"
+    manifest_path = run / RUN_MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Run manifest not found: {manifest_path}")
     manifest = _load_json(manifest_path)
@@ -496,7 +509,7 @@ class StudyArtifact:
         elif run_dir is None:
             status = "skipped"
         else:
-            status = "complete" if (run_dir / "RUN_COMPLETE.json").is_file() else "pending"
+            status = "complete" if (run_dir / RUN_COMPLETE_MARKER).is_file() else "pending"
         return {
             "hypothesis": row.get("hypothesis"),
             "condition": row.get("condition"),
@@ -526,7 +539,7 @@ class StudyArtifact:
         run_dir = self.study_dir / default_run_dir(
             cell.hypothesis, cell.condition, str(cell.scenario), cell.seed
         )
-        if (run_dir / "RUN_COMPLETE.json").is_file():
+        if (run_dir / RUN_COMPLETE_MARKER).is_file():
             status = "complete"
         elif cell.custom_output:
             status = "skipped"

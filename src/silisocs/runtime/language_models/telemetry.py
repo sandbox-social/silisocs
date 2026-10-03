@@ -3,7 +3,7 @@
 Every :class:`~silisocs.runtime.language_models.base.LanguageModel` owns a
 :class:`ModelTelemetry` (created lazily, so providers need not call
 ``super().__init__``), and the harness Model Proxy's usage accumulators are the same
-class. The run-level readers (``runtime/telemetry/engine_metrics.py``) therefore read
+class. The run-level readers (``runtime/telemetry/model_metrics.py``) therefore read
 one public surface off every model: ``get_usage_counters(phase)``,
 ``get_retry_counters(phase)``, ``retry_history()`` and ``max_retries``.
 

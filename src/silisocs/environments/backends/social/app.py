@@ -10,7 +10,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 from silisocs.environments.backends.base import ActionResult, BackendApp
 from silisocs.environments.backends.social.identity import username_for, username_mapping
@@ -625,31 +625,3 @@ class PlatformBackedSocialApp(SocialBackendApp):
                 "scoped": active_user_ids is not None,
             },
         )
-
-
-def backend_post_call(
-    backend: Any,
-    author: str,
-    text: str,
-    arguments: Mapping[str, Any] | None = None,
-    *,
-    requester: str,
-) -> ToolCall:
-    """Build the typed tool call that posts ``text`` as ``author`` on ``backend``.
-
-    The one place seed posts and ``inject_post`` ask a backend for its declared
-    post action (:meth:`SocialBackendApp.post_action`), so neither names a
-    backend-specific action; ``arguments`` override the backend's defaults. A
-    backend that declares no post action cannot take a post.
-    """
-    alternative = "Post through one of its catalog actions instead (inject_action)."
-    post_action = getattr(backend, "post_action", None)
-    if not callable(post_action):
-        raise ValueError(
-            f"{requester}: backend {type(backend).__name__} declares no post action "
-            f"(SocialBackendApp.post_action), so it cannot take a post. {alternative}"
-        )
-    try:
-        return cast(ToolCall, post_action(author, text, **dict(arguments or {})))
-    except NotImplementedError as exc:
-        raise ValueError(f"{requester}: {exc} {alternative}") from exc

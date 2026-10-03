@@ -88,9 +88,14 @@ def load_viewer_factory(spec: VisualizerSpec) -> ViewerFactory | None:
     return factory
 
 
+# The run manifest's file name (evaluations.action_events.RUN_MANIFEST_FILENAME);
+# restated because this module is deliberately dependency-free.
+_RUN_MANIFEST = "run_manifest.json"
+
+
 def _manifest_game_masters(run_dir: Path) -> list[dict[str, Any]]:
     try:
-        manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        manifest = json.loads((run_dir / _RUN_MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     records = manifest.get("game_masters") if isinstance(manifest, dict) else None
@@ -100,7 +105,7 @@ def _manifest_game_masters(run_dir: Path) -> list[dict[str, Any]]:
 def _find_run_dir(database: Path) -> Path:
     """The nearest ancestor holding ``run_manifest.json`` (per-GM layouts nest one level)."""
     for folder in (database.parent, database.parent.parent):
-        if (folder / "run_manifest.json").is_file():
+        if (folder / _RUN_MANIFEST).is_file():
             return folder
     return database.parent
 

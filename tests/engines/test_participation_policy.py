@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from silisocs.environments.gm.components.factory import build_next_acting_component
+from silisocs.environments.gm.components.factory import ComponentWiring, build_component
 from silisocs.runtime.construction.engines import build_engine
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.policies.factory import build_participation_policy
@@ -281,7 +281,7 @@ def test_build_engine_builds_participation_with_seed_and_roles() -> None:
 def test_moved_next_acting_built_in_gets_migration_hint() -> None:
     for moved in ("activity_probability", "activity_markov"):
         with pytest.raises(ValueError, match="sim.engine.participation"):
-            build_next_acting_component({"built_in": moved}, context=None)  # type: ignore[arg-type]
+            build_component("next_acting", {"built_in": moved}, ComponentWiring(None))
 
 
 def test_expected_active_share_matches_each_policy_semantics():

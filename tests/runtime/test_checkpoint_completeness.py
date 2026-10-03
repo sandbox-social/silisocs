@@ -21,12 +21,11 @@ from types import SimpleNamespace
 import pytest
 
 from silisocs.agents.base_agent import Agent
-from silisocs.environments.backends.base import BackendApp
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
-from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.social_media.update import (
     SocialRecommendationUpdateComponent,
@@ -35,8 +34,8 @@ from silisocs.evaluations.action_events import resolve_action_event_files
 from silisocs.runtime.checkpointing.policy import CHECKPOINT_SCHEMA_VERSION
 from silisocs.runtime.checkpointing.replay_mappers import (
     get_replay_mapper,
-    microblog_event_to_replay_action,
     register_replay_mapper,
+    replay_mapper_for,
 )
 from silisocs.runtime.checkpointing.restore import (
     CheckpointRestoreStrategy,
@@ -199,13 +198,11 @@ def test_backend_capability_flags():
     # set_state replays it, so it restores via the default set_state path.
     assert SocialNetworkApp.provides_checkpoint_state is True
     assert SocialNetworkApp.supports_checkpoint_branching is False
-    # Replay capability = a mapper registered for the backend_type (the mapping
-    # lives with the replay strategy, not on the backend). twitter_like has one;
-    # reddit_like does not (no valid microblog mapping; self-restores via snapshot).
-    # Mastodon self-restores via snapshot, so it is not replay-strategy-driven.
-    assert get_replay_mapper("twitter_like") is not None
-    assert get_replay_mapper("reddit_like") is None
-    assert get_replay_mapper("mastodon") is None
+    # Replay capability = a declared replay_mapper. twitter_like declares one;
+    # reddit_like and Mastodon self-restore via snapshot and declare none.
+    assert TwitterLikeApp.replay_mapper is microblog_event_to_replay_action
+    assert RedditLikeApp.replay_mapper is None
+    assert SocialNetworkApp.replay_mapper is None
 
 
 def test_build_checkpoint_restore_built_in_and_class_path():
@@ -242,7 +239,7 @@ def test_replay_strategy_rejects_non_replayable_backend(tmp_path):
         backend_type="reddit_like",
         backend=RedditLikeApp.__new__(RedditLikeApp),
     )
-    with pytest.raises(ValueError, match="has no registered replay mapper"):
+    with pytest.raises(ValueError, match="has no replay mapper"):
         SocialActionEventReplayRestore().restore(
             RestoreContext(
                 game_masters=[gm],
@@ -271,12 +268,14 @@ def test_microblog_replay_mapping_helper():
     assert follow.name == "follow_user"
 
 
-def test_backends_carry_no_replay_method():
-    """The replay mapping lives in the registry, not as a backend method."""
-    for cls in (BackendApp, SocialBackendApp, TwitterLikeApp, RedditLikeApp):
-        assert not hasattr(cls, "event_to_replay_action")
-    # twitter_like's replay is served by the shared microblog mapper.
-    assert get_replay_mapper("twitter_like") is microblog_event_to_replay_action
+def test_a_subclass_inherits_its_parents_replay_mapper():
+    """A custom subclass under a new backend_type keeps replay without registering."""
+
+    class _MyTwitter(TwitterLikeApp):
+        pass
+
+    gm = type("_GM", (), {"backend": object.__new__(_MyTwitter), "backend_type": "my_twitter"})()
+    assert replay_mapper_for(gm) is microblog_event_to_replay_action
 
 
 def test_register_replay_mapper_extends_the_strategy(tmp_path):
@@ -291,7 +290,7 @@ def test_register_replay_mapper_extends_the_strategy(tmp_path):
     register_replay_mapper("custom_social", _custom_mapper)
     assert get_replay_mapper("custom_social") is _custom_mapper
     # A non-authoritative GM on that backend_type now passes the replayability guard
-    # (an unregistered type would raise "has no registered replay mapper").
+    # (an unregistered type would raise "has no replay mapper").
     gm = _CapturingGM("gm1")
     gm.backend_type = "custom_social"
     log = tmp_path / "action_events.jsonl"
@@ -514,7 +513,9 @@ def test_multi_gm_db_path_collision_raises(tmp_path):
 
 
 class _CapturingBackend:
-    """Backend stub whose ``backend_type`` (twitter_like) routes to the microblog mapper."""
+    """Backend stub declaring the microblog replay mapper, as TwitterLikeApp does."""
+
+    replay_mapper = staticmethod(microblog_event_to_replay_action)
 
     def actions(self):
         return [SimpleNamespace(name="create_tweet", selectable_name="create_tweet")]

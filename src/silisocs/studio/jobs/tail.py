@@ -129,19 +129,6 @@ def _event_stream_files(root: Path, stream: str, *, nested_runs: bool = False) -
     ]
 
 
-def checkpoint_finished_step(root: Path) -> int:
-    """Highest episode index proven complete by a saved per-step checkpoint.
-
-    Legacy fallback for runs predating ``run_events.jsonl``: a saved
-    ``step_N_checkpoint.json`` proves episode ``N-1`` finished, which the event
-    streams alone cannot show for a run HOLDING at an episode boundary.
-    """
-    from silisocs.runtime.checkpointing import latest_checkpoint_step  # noqa: PLC0415
-
-    latest = latest_checkpoint_step(root)
-    return latest - 1 if latest >= 0 else -1
-
-
 class JobEventTail:
     """Follow one job's log and artifacts; ``poll`` returns the events since last time."""
 
@@ -267,7 +254,9 @@ class JobEventTail:
         return {"event": kind, "data": {"step": step, "label": label}}
 
     def _step_boundaries(self, root: Path) -> list[dict[str, Any]]:
-        """Episode boundaries: from the runner's feed, else inferred for older runs."""
+        """Episode boundaries from the runner's feed; inferred from event-stream growth
+        for a custom loop strategy that emits no step rows.
+        """
         rows, self._run_events_position = _tail_jsonl(
             root / RUN_EVENTS_FILENAME, self._run_events_position
         )
@@ -296,11 +285,4 @@ class JobEventTail:
                 events.append(self._step("step_finished", self._finished))
             self._started = self._latest_step
             events.append(self._step("step_started", self._started))
-        # A saved per-step checkpoint completes an episode even when no later
-        # episode has started — an interactive run holding at the boundary.
-        completed = checkpoint_finished_step(root)
-        if completed > self._finished:
-            self._finished = completed
-            self._started = max(self._started, completed)
-            events.append(self._step("step_finished", self._finished))
         return events

@@ -9,7 +9,6 @@ import os
 import shlex
 import shutil
 import statistics
-import warnings
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +19,7 @@ import yaml
 from silisocs.evaluations.run_artifact import load_run
 from silisocs.evaluations.study_matrix import matrix_cell, study_workspace
 from silisocs.runtime.io.atomic import write_json_atomic, write_text_atomic
+from silisocs.runtime.io.jsonl_read import iter_jsonl
 from silisocs.studies.study_types import StudyConfigError, resolve_study_id
 
 # Two-tailed 95% critical values of the t-distribution, t(0.975, df).
@@ -180,17 +180,7 @@ def load_lock_records(
     """
     lock_jsonl = generated_dir / "repro_lock.jsonl"
     if lock_jsonl.is_file():
-        lines = [
-            line for line in lock_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()
-        ]
-        records = []
-        for index, line in enumerate(lines):
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                if index < len(lines) - 1:
-                    raise
-                warnings.warn(f"Skipping a torn last line in {lock_jsonl}", stacklevel=2)
+        records = list(iter_jsonl(lock_jsonl, tolerate_torn_tail=True))
     else:
         lock_json = generated_dir / "repro_lock.json"
         if not lock_json.is_file():

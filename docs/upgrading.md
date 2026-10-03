@@ -829,3 +829,53 @@ config keeps its behavior.
   `api_key_env`. `RunArtifact.llm_provider` reads the run's provider.
 - **Study plugins.** `silisocs-study` loads installed `silisocs.plugins` entry points
   before planning, so plugin-registered evaluation presets resolve.
+
+### Framework clean-up
+
+- **No flow name is special to the engine.** The engine's built-in step
+  strategies no longer default `flow_order` to `[fixed_pre, default]`; the packaged
+  `sim/base.yaml` declares that prefix as config. A scenario composing the packaged
+  defaults sees no change. A config that does not (programmatic use, a custom
+  `sim` group) and relied on the implicit prefix sets
+  `sim.engine.step.params.flow_order: [fixed_pre, default]`.
+- **Nemotron names are opt-in.** The default persona builder used to derive agent
+  names for `nvidia/Nemotron-Personas-USA` by dataset name. Set
+  `derive_name_from_context: true` on the class (the bundled election scenarios
+  do); without it the build fails with a message naming the flag.
+- **`sim.llm.temperature: null` raises.** It used to fall back to an invented
+  `0.5`. The packaged default is unchanged.
+- **Replay mappers are declared on the backend.** `TwitterLikeApp` declares
+  `replay_mapper = staticmethod(microblog_event_to_replay_action)`; the registry
+  starts empty, so a subclass of a replayable backend keeps replay under its own
+  `backend_type`. `register_replay_mapper` still works and wins over the declared
+  mapper. `microblog_event_to_replay_action` is no longer re-exported from
+  `silisocs.runtime.checkpointing`; import it from
+  `silisocs.environments.backends.twitter_like.replay`.
+- **Malformed run artifacts raise.** `RunArtifact` used to skip malformed JSONL
+  rows and read a corrupt `sim_metrics.json`, `plan.json`, `summary.json` or
+  `repro_lock.json` as absent. Only a torn *last* row of a live JSONL stream is
+  skipped now (with a warning); other corruption raises naming the file and line.
+  `silisocs.runtime.io.iter_jsonl` is the shared reader.
+- **Structured-output downgrades are counted.** A provider that rejects
+  `json_schema` structured output is switched to `json_object` mode for the rest of
+  the run (it used to retry the rejected mode on every call) and the new
+  `structured_output_downgrades` run-health counter records it.
+- **Interventions are a package.** `silisocs.simulation_engines.interventions`
+  keeps its public names; built-in kinds now live one family per module and
+  register with `@register_intervention`, which a project kind can use too. The
+  module exports the target helpers (`resolve_gm`, `validate_gm_target`,
+  `validate_flow_target`, `require_name_list`, `apply_component_params`,
+  `step_strategy_setter`).
+- **Removed duplicates.** `build_<role>_component(...)` →
+  `build_component("<role>", slot, ComponentWiring(context, ...))`;
+  `environments.gm.runtime.GameMasterProtocol` → `BaseGameMaster`;
+  `RuntimeEngineBase` (an all-`NotImplementedError` class) is gone;
+  `runtime.prompts.action_prompts.build_complete_action_prompt_for_runner` /
+  `build_action_prompt_with_app_instance` →
+  `runtime.construction.prompts.build_action_prompt`; the worker-cap helpers moved
+  from `runtime.telemetry` to `simulation_engines.worker_cap`, and
+  `runtime.telemetry.engine_metrics` is now `model_metrics`.
+- **Studio reads the runner's own run events.** A job is paused when its newest
+  run event is `held` (or, before the runner wrote one, when it was launched
+  start-paused); the control-file and checkpoint inference is gone.
+

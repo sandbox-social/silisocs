@@ -115,25 +115,10 @@ class RuntimeProjection:
     @classmethod
     def from_cfg(cls, cfg: DictConfig) -> RuntimeProjection:
         """Build a validated runtime projection from composed config."""
-        action_mode = str(
-            getattr(getattr(cfg, "sim", object()), "action_mode", "custom") or "custom"
-        )
-        action_mode = action_mode.strip().lower()
-        if action_mode not in _ACTION_MODES:
-            raise ValueError(
-                f"Unsupported sim.action_mode='{action_mode}'. Allowed values: custom, generic."
-            )
-
+        action_mode = normalize_action_mode(OmegaConf.select(cfg, "sim.action_mode")) or "custom"
         tool_calling_mode = (
-            str(OmegaConf.select(cfg, "sim.tool_calling.mode", default="none") or "none")
-            .strip()
-            .lower()
+            normalize_tool_calling_mode(OmegaConf.select(cfg, "sim.tool_calling.mode")) or "none"
         )
-        if tool_calling_mode not in _TOOL_CALLING_MODES:
-            raise ValueError(
-                f"Unsupported sim.tool_calling.mode='{tool_calling_mode}'. "
-                "Allowed values: none, single, multi."
-            )
 
         resolve_built_in = ""
         for index, prefix in enumerate(_globally_governed_gm_prefixes(cfg)):
