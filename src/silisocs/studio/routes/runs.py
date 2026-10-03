@@ -184,15 +184,6 @@ def _watch_snapshot(artifact: Any, job: Any, facets: dict[str, Any]) -> dict[str
     }
 
 
-def _effective_config_text(run_dir: Path) -> str:
-    candidates = [
-        run_dir / "effective_config.yaml",
-        *run_dir.glob("configs/**/effective_config.yaml"),
-    ]
-    candidate = next((path for path in candidates if path.is_file()), None)
-    return candidate.read_text(encoding="utf-8") if candidate else ""
-
-
 def _merge_mapping(target: dict[str, Any], source: dict[str, Any]) -> None:
     """Recursively merge YAML mappings while preserving their source order."""
     for key, value in source.items():
@@ -333,10 +324,7 @@ def run_page(
     lineage_graph = _lineage_graph(record, _lineage_records(state, record))
     related_job = state.jobs.store.for_output(record.path)
     checkpoint_steps, checkpoint_error = _checkpoint_listing(record.path)
-    game_masters = record.artifact.game_masters
-    backend_branchable = bool(game_masters) and all(
-        item.supports_checkpoint_branching for item in game_masters
-    )
+    backend_branchable = record.artifact.supports_checkpoint_branching
     active_tab = tab or (
         "watch" if related_job and related_job.status in {"queued", "running"} else "overview"
     )
@@ -367,7 +355,8 @@ def run_page(
     effective_config = baseline_config = ""
     manifest_text = ""
     if active_tab == "config":
-        effective_config = _effective_config_text(record.path)
+        effective_path = record.artifact.artifact_path("effective_config")
+        effective_config = effective_path.read_text(encoding="utf-8") if effective_path else ""
         baseline_config = _scenario_baseline_text(state, record.artifact.scenario)
         manifest_text = yaml.safe_dump(record.artifact.manifest or {}, sort_keys=False)
 

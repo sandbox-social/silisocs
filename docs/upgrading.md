@@ -925,4 +925,8 @@ config keeps its behavior.
   `silisocs.agents.model_call` and the history primitives to
   `silisocs.agents.history`; `base_agent` still re-exports `plan_model_call`,
   `ModelCallPlan`, `ObservationWindow`, `history_size` and `text_items`.
+- **Consumers.** `silisocs.analysis.exploration` is a package (same public
+  names); `RunArtifact.supports_checkpoint_branching` answers whether every game
+  master can branch; Studio reads a run's effective config through the manifest
+  index only (the `configs/**` fallback is gone).
 

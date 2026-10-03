@@ -179,6 +179,12 @@ class RunArtifact:
         return self.manifest.get("status")
 
     @property
+    def supports_checkpoint_branching(self) -> bool:
+        """Whether every game master's backend promises independent checkpoint branches."""
+        game_masters = self.game_masters
+        return bool(game_masters) and all(gm.supports_checkpoint_branching for gm in game_masters)
+
+    @property
     def is_complete(self) -> bool:
         """Whether the run finished successfully (its manifest says ``success``)."""
         return self.status == RunStatus.SUCCESS

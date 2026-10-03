@@ -23,6 +23,7 @@ import re
 import shlex
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -392,7 +393,257 @@ def _resolve_condition_eval_specs(
     return tuple(dedup.values())
 
 
-def expand_runs(  # noqa: C901, PLR0912, PLR0915
+@dataclass(frozen=True)
+class _StudyContext:
+    """Study-wide values every condition expansion reads."""
+
+    study_root: Path
+    study_name: str
+    study_id: str
+    base_scenarios: list[str]
+    global_eval_specs: tuple[EvalSpec, ...]
+    run_defaults: dict[str, Any]
+    default_overrides: dict[str, Any]
+    config_path: str | None
+    working_directory: str | None
+    output_root_override: str | None
+    runner_module: str
+    run_name_template: str
+    repo_root: Path | None
+
+
+@dataclass(frozen=True)
+class _ConditionPlan:
+    """One condition's resolved settings, shared by all of its runs."""
+
+    where: str
+    node: dict[str, Any]
+    overrides: dict[str, Any]
+    scenarios: list[str]
+    mode: str
+    common: dict[str, Any]
+    command_template: tuple[str, ...] | None
+    run_name_template: str
+    config_path: str | None
+    working_directory: str | None
+    output_root_override: str | None
+
+
+def _optional_str(value: Any, where: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise StudyConfigError(f"{where} must be a string")
+    return value
+
+
+def _study_context(
+    study_path: Path, study_data: dict[str, Any], repo_root: Path | None
+) -> _StudyContext:
+    study = ensure_mapping("study", study_data["study"])
+    run_defaults = ensure_mapping("study.run_defaults", study.get("run_defaults"))
+    base_scenarios = resolve_scenarios(study, run_defaults, error=StudyConfigError)
+    global_eval_specs = _resolve_eval_specs(study_path.parent, study_data)
+    default_overrides = _merge_overrides(
+        # Checkpoint cadence injected so eval.py can compute action-type metrics.
+        # Controlled by run_defaults.checkpoint_every_n_steps (default: 1);
+        # studies can also override via run_defaults.overrides.
+        _checkpoint_cadence_overrides(run_defaults),
+        _extract_inline_overrides(run_defaults),
+        ensure_mapping("study.run_defaults.overrides", run_defaults.get("overrides")),
+    )
+    config_path = _optional_str(run_defaults.get("config_path"), "study.run_defaults.config_path")
+    runner_module = str(run_defaults.get("runner_module", DEFAULT_RUNNER_MODULE))
+    working_directory = _optional_str(
+        run_defaults.get("working_directory"), "study.run_defaults.working_directory"
+    )
+    study_name = str(study["name"]).strip()
+    study_id = resolve_study_id(study)
+    run_name_template = str(
+        run_defaults.get(
+            "run_name_template",
+            "{study_id}_{hypothesis_id}_{condition_id}_{scenario}_seed{seed}",
+        )
+    )
+    output_root_override = _optional_str(
+        run_defaults.get("output_root_override"), "study.run_defaults.output_root_override"
+    )
+    return _StudyContext(
+        study_root=study_path.parent,
+        study_name=study_name,
+        study_id=study_id,
+        base_scenarios=base_scenarios,
+        global_eval_specs=global_eval_specs,
+        run_defaults=run_defaults,
+        default_overrides=default_overrides,
+        config_path=config_path,
+        working_directory=working_directory,
+        output_root_override=output_root_override,
+        runner_module=runner_module,
+        run_name_template=run_name_template,
+        repo_root=repo_root,
+    )
+
+
+def _plan_condition(
+    ctx: _StudyContext, hyp_id: str, cond_id: str, cond_node_any: Any
+) -> _ConditionPlan:
+    """Resolve a condition's scenarios, execution settings and per-run constants."""
+    where = f"hypotheses.{hyp_id}.conditions.{cond_id}"
+    cond_node = ensure_mapping(where, cond_node_any)
+    overrides = ensure_mapping(f"{where}.overrides", cond_node.get("overrides"))
+    cond_scenarios = ensure_string_list(f"{where}.scenarios", cond_node.get("scenarios"))
+    sub_experiment = str(cond_node.get("sub_experiment", cond_id)).strip() or cond_id
+    scenarios = cond_scenarios or ctx.base_scenarios
+    execution = ensure_mapping(f"{where}.execution", cond_node.get("execution"))
+    mode = str(execution.get("mode", "run"))
+    re_evaluate = bool(execution.get("re_evaluate", False))
+
+    condition_eval_specs = _resolve_condition_eval_specs(ctx.study_root, cond_node)
+    eval_mode = str(cond_node.get("evaluation_mode", "append"))
+    merged_eval_specs = _merge_eval_specs(ctx.global_eval_specs, condition_eval_specs, eval_mode)
+
+    command_template: tuple[str, ...] | None = None
+    if "command" in execution:
+        command_template = resolve_command_tokens(
+            execution.get("command"), f"{where}.execution.command"
+        )
+
+    run_name_template = str(cond_node.get("run_name_template", ctx.run_name_template))
+    config_path = _optional_str(
+        cond_node.get("config_path", ctx.config_path), f"{where}.config_path"
+    )
+    working_directory = _optional_str(
+        cond_node.get("working_directory", ctx.working_directory),
+        f"{where}.working_directory",
+    )
+    output_root_override = _optional_str(
+        cond_node.get(
+            "output_root_override",
+            execution.get("output_root_override", ctx.output_root_override),
+        ),
+        f"{where}.output_root_override",
+    )
+
+    # Fields every run of this condition shares, reused or launched.
+    common: dict[str, Any] = {
+        "study_name": ctx.study_name,
+        "study_id": ctx.study_id,
+        "hypothesis_id": hyp_id,
+        "condition_id": cond_id,
+        "sub_experiment": sub_experiment,
+        "execution_mode": mode,
+        "runner_module": ctx.runner_module,
+        "re_evaluate": re_evaluate,
+        "eval_specs": merged_eval_specs,
+    }
+    return _ConditionPlan(
+        where=where,
+        node=cond_node,
+        overrides=overrides,
+        scenarios=scenarios,
+        mode=mode,
+        common=common,
+        command_template=command_template,
+        run_name_template=run_name_template,
+        config_path=config_path,
+        working_directory=working_directory,
+        output_root_override=output_root_override,
+    )
+
+
+def _condition_overrides(
+    ctx: _StudyContext, plan: _ConditionPlan, hyp_overrides: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge study, hypothesis and condition overrides; reject planner-owned keys."""
+    merged = _merge_overrides(ctx.default_overrides, hyp_overrides, plan.overrides)
+    reserved = sorted(k for k in merged if _override_path(k) in _RESERVED_OVERRIDE_KEYS)
+    if reserved:
+        raise StudyConfigError(
+            f"{plan.where}: overrides {reserved} are set "
+            "by the planner from the run matrix; use seeds/seed, run_name_template, "
+            "or output_root_override instead"
+        )
+    return merged
+
+
+def _build_run_spec(
+    ctx: _StudyContext,
+    plan: _ConditionPlan,
+    merged_overrides: dict[str, Any],
+    scenario: str,
+    seed: Any,
+) -> RunSpec:
+    """Build the ``RunSpec`` of one (scenario, seed) cell of a condition."""
+    hyp_id = plan.common["hypothesis_id"]
+    cond_id = plan.common["condition_id"]
+    run_id = f"{hyp_id}__{cond_id}__{scenario}__seed{seed}"
+    template_context = {
+        "run_id": run_id,
+        "study_name": ctx.study_name,
+        "study_id": ctx.study_id,
+        "hypothesis_id": hyp_id,
+        "condition_id": cond_id,
+        "sub_experiment": plan.common["sub_experiment"],
+        "scenario": scenario,
+        "seed": seed,
+    }
+    run_name = format_template_token(plan.run_name_template, template_context)
+    if plan.output_root_override:
+        output_dir = format_template_token(plan.output_root_override, template_context)
+    else:
+        output_dir = str(
+            study_workspace(ctx.study_id) / default_run_dir(hyp_id, cond_id, scenario, seed)
+        )
+    if ctx.repo_root is not None:
+        # Anchored at the repo root, not the run's working_directory:
+        # one study keeps one tree whatever cwd a condition runs in.
+        output_dir = str((ctx.repo_root / output_dir).resolve())
+    command_override = None
+    if plan.command_template is not None:
+        command_override = format_command_template(plan.command_template, template_context)
+    return RunSpec(
+        **plan.common,
+        run_id=run_id,
+        scenario=scenario,
+        seed=seed,
+        run_name=run_name,
+        overrides=copy.deepcopy(merged_overrides),
+        config_path=(
+            format_template_token(plan.config_path, template_context) if plan.config_path else None
+        ),
+        working_directory=(
+            format_template_token(plan.working_directory, template_context)
+            if plan.working_directory
+            else None
+        ),
+        output_dir=output_dir,
+        command_override=command_override,
+    )
+
+
+def _expand_condition(
+    ctx: _StudyContext, plan: _ConditionPlan, hyp_overrides: dict[str, Any]
+) -> list[RunSpec]:
+    """Every run of one condition: reused references, or scenarios x seeds."""
+    if plan.mode == "reuse_existing":
+        return _reuse_run_specs(
+            plan.where,
+            ensure_mapping(f"{plan.where}.reuse", plan.node.get("reuse")),
+            default_scenario=plan.scenarios[0],
+            default_seed=ctx.run_defaults.get("seed", 1),
+            config_path=plan.config_path,
+            working_directory=plan.working_directory,
+            common=plan.common,
+        )
+    seeds = resolve_seeds(ctx.run_defaults, plan.node, where=plan.where, error=StudyConfigError)
+    merged = _condition_overrides(ctx, plan, hyp_overrides)
+    return [
+        _build_run_spec(ctx, plan, merged, scenario, seed)
+        for scenario in plan.scenarios
+        for seed in seeds
+    ]
+
+
+def expand_runs(
     study_path: Path, study_data: dict[str, Any], repo_root: Path | None = None
 ) -> tuple[list[RunSpec], tuple[EvalSpec, ...], dict[str, Any]]:
     """Validate a study document and expand it into the concrete run matrix.
@@ -402,212 +653,21 @@ def expand_runs(  # noqa: C901, PLR0912, PLR0915
     passes it), run output directories are absolute, anchored there.
     """
     validate_schema(study_data)
-
-    study_root = study_path.parent
     study = ensure_mapping("study", study_data["study"])
     hypotheses = ensure_mapping("hypotheses", study_data["hypotheses"])
-    run_defaults = ensure_mapping("study.run_defaults", study.get("run_defaults"))
-    base_scenarios = resolve_scenarios(study, run_defaults, error=StudyConfigError)
-
-    global_eval_specs = _resolve_eval_specs(study_root, study_data)
-
-    default_overrides = _merge_overrides(
-        # Checkpoint cadence injected so eval.py can compute action-type metrics.
-        # Controlled by run_defaults.checkpoint_every_n_steps (default: 1);
-        # studies can also override via run_defaults.overrides.
-        _checkpoint_cadence_overrides(run_defaults),
-        _extract_inline_overrides(run_defaults),
-        ensure_mapping("study.run_defaults.overrides", run_defaults.get("overrides")),
-    )
-
-    config_path = run_defaults.get("config_path")
-    if config_path is not None and not isinstance(config_path, str):
-        raise StudyConfigError("study.run_defaults.config_path must be a string")
-
-    runner_module = str(run_defaults.get("runner_module", DEFAULT_RUNNER_MODULE))
-    default_working_directory = run_defaults.get("working_directory")
-    if default_working_directory is not None and not isinstance(default_working_directory, str):
-        raise StudyConfigError("study.run_defaults.working_directory must be a string")
+    ctx = _study_context(study_path, study_data, repo_root)
 
     run_specs: list[RunSpec] = []
-    study_name = str(study["name"]).strip()
-    study_id = resolve_study_id(study)
-    default_run_name_template = str(
-        run_defaults.get(
-            "run_name_template",
-            "{study_id}_{hypothesis_id}_{condition_id}_{scenario}_seed{seed}",
-        )
-    )
-    default_output_root_override = run_defaults.get("output_root_override")
-    if default_output_root_override is not None and not isinstance(
-        default_output_root_override, str
-    ):
-        raise StudyConfigError("study.run_defaults.output_root_override must be a string")
-
     for hyp_id, hyp_node_any in hypotheses.items():
         hyp_node = ensure_mapping(f"hypotheses.{hyp_id}", hyp_node_any)
         hyp_overrides = ensure_mapping(f"hypotheses.{hyp_id}.overrides", hyp_node.get("overrides"))
-        cond_map = ensure_mapping(
-            f"hypotheses.{hyp_id}.conditions",
-            hyp_node.get("conditions"),
-        )
-
+        cond_map = ensure_mapping(f"hypotheses.{hyp_id}.conditions", hyp_node.get("conditions"))
         for cond_id, cond_node_any in cond_map.items():
-            cond_node = ensure_mapping(f"hypotheses.{hyp_id}.conditions.{cond_id}", cond_node_any)
-            cond_overrides = ensure_mapping(
-                f"hypotheses.{hyp_id}.conditions.{cond_id}.overrides",
-                cond_node.get("overrides"),
-            )
-            cond_scenarios = ensure_string_list(
-                f"hypotheses.{hyp_id}.conditions.{cond_id}.scenarios",
-                cond_node.get("scenarios"),
-            )
-            sub_experiment = str(cond_node.get("sub_experiment", cond_id)).strip() or cond_id
-            scenarios = cond_scenarios or base_scenarios
-            execution = ensure_mapping(
-                f"hypotheses.{hyp_id}.conditions.{cond_id}.execution",
-                cond_node.get("execution"),
-            )
-            mode = str(execution.get("mode", "run"))
-            re_evaluate = bool(execution.get("re_evaluate", False))
-
-            condition_eval_specs = _resolve_condition_eval_specs(study_root, cond_node)
-            eval_mode = str(cond_node.get("evaluation_mode", "append"))
-            merged_eval_specs = _merge_eval_specs(
-                global_eval_specs, condition_eval_specs, eval_mode
-            )
-
-            command_template: tuple[str, ...] | None = None
-            if "command" in execution:
-                command_template = resolve_command_tokens(
-                    execution.get("command"),
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}.execution.command",
-                )
-
-            run_name_template = str(cond_node.get("run_name_template", default_run_name_template))
-            cond_config_path = cond_node.get("config_path", config_path)
-            if cond_config_path is not None and not isinstance(cond_config_path, str):
-                raise StudyConfigError(
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}.config_path must be a string"
-                )
-            working_directory = cond_node.get("working_directory", default_working_directory)
-            if working_directory is not None and not isinstance(working_directory, str):
-                raise StudyConfigError(
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}.working_directory must be a string"
-                )
-            output_root_override = cond_node.get(
-                "output_root_override",
-                execution.get("output_root_override", default_output_root_override),
-            )
-            if output_root_override is not None and not isinstance(output_root_override, str):
-                raise StudyConfigError(
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}.output_root_override must be a string"
-                )
-
-            # Fields every run of this condition shares, reused or launched.
-            common: dict[str, Any] = {
-                "study_name": study_name,
-                "study_id": study_id,
-                "hypothesis_id": hyp_id,
-                "condition_id": cond_id,
-                "sub_experiment": sub_experiment,
-                "execution_mode": mode,
-                "runner_module": runner_module,
-                "re_evaluate": re_evaluate,
-                "eval_specs": merged_eval_specs,
-            }
-            if mode == "reuse_existing":
-                run_specs.extend(
-                    _reuse_run_specs(
-                        f"hypotheses.{hyp_id}.conditions.{cond_id}",
-                        ensure_mapping(
-                            f"hypotheses.{hyp_id}.conditions.{cond_id}.reuse",
-                            cond_node.get("reuse"),
-                        ),
-                        default_scenario=scenarios[0],
-                        default_seed=run_defaults.get("seed", 1),
-                        config_path=cond_config_path,
-                        working_directory=working_directory,
-                        common=common,
-                    )
-                )
-                continue
-
-            seeds = resolve_seeds(
-                run_defaults,
-                cond_node,
-                where=f"hypotheses.{hyp_id}.conditions.{cond_id}",
-                error=StudyConfigError,
-            )
-            merged = _merge_overrides(default_overrides, hyp_overrides, cond_overrides)
-            reserved = sorted(k for k in merged if _override_path(k) in _RESERVED_OVERRIDE_KEYS)
-            if reserved:
-                raise StudyConfigError(
-                    f"hypotheses.{hyp_id}.conditions.{cond_id}: overrides {reserved} are set "
-                    "by the planner from the run matrix; use seeds/seed, run_name_template, "
-                    "or output_root_override instead"
-                )
-
-            for scenario in scenarios:
-                for seed in seeds:
-                    run_id = f"{hyp_id}__{cond_id}__{scenario}__seed{seed}"
-                    template_context = {
-                        "run_id": run_id,
-                        "study_name": study_name,
-                        "study_id": study_id,
-                        "hypothesis_id": hyp_id,
-                        "condition_id": cond_id,
-                        "sub_experiment": sub_experiment,
-                        "scenario": scenario,
-                        "seed": seed,
-                    }
-                    run_name = format_template_token(run_name_template, template_context)
-                    if output_root_override:
-                        output_dir = format_template_token(output_root_override, template_context)
-                    else:
-                        output_dir = str(
-                            study_workspace(study_id)
-                            / default_run_dir(hyp_id, cond_id, scenario, seed)
-                        )
-                    if repo_root is not None:
-                        # Anchored at the repo root, not the run's working_directory:
-                        # one study keeps one tree whatever cwd a condition runs in.
-                        output_dir = str((repo_root / output_dir).resolve())
-                    command_override = None
-                    if command_template is not None:
-                        command_override = format_command_template(
-                            command_template,
-                            template_context,
-                        )
-
-                    resolved_config_path = (
-                        format_template_token(cond_config_path, template_context)
-                        if cond_config_path
-                        else None
-                    )
-                    resolved_working_directory = (
-                        format_template_token(working_directory, template_context)
-                        if working_directory
-                        else None
-                    )
-
-                    run_specs.append(
-                        RunSpec(
-                            **common,
-                            run_id=run_id,
-                            scenario=scenario,
-                            seed=seed,
-                            run_name=run_name,
-                            overrides=copy.deepcopy(merged),
-                            config_path=resolved_config_path,
-                            working_directory=resolved_working_directory,
-                            output_dir=output_dir,
-                            command_override=command_override,
-                        )
-                    )
+            plan = _plan_condition(ctx, hyp_id, cond_id, cond_node_any)
+            run_specs.extend(_expand_condition(ctx, plan, hyp_overrides))
 
     _reject_colliding_runs(run_specs)
-    return run_specs, global_eval_specs, study
+    return run_specs, ctx.global_eval_specs, study
 
 
 def _reuse_run_specs(

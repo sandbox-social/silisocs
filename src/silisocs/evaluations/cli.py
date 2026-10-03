@@ -9,8 +9,14 @@ writing the payload — lives here, so an evaluator script is one function::
     from silisocs.evaluations.run_artifact import RunArtifact
 
     def evaluate(run: RunArtifact) -> dict:
-        posts = sum(1 for row in run.iter_actions() if row.get("label") == "post")
-        return {"aggregated": {"post_count": posts}}
+        # Ask the backend's declared semantics which labels create content,
+        # rather than hard-coding a backend's action names.
+        created = sum(
+            1
+            for row in run.iter_actions()
+            if row.get("label") in run.semantics_for_event(row).labels("creates_content")
+        )
+        return {"aggregated": {"content_created": created}}
 
     if __name__ == "__main__":
         run_evaluator(evaluate)

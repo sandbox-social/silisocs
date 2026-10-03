@@ -512,3 +512,35 @@ def test_preflight_uses_the_real_fixed_count_default() -> None:
     assert result["ok"] is True, result["findings"]
     assert result["estimate"]["agent_steps"] == 2 * 3
     assert result["estimate"]["llm_calls"] == 2 * 3 * 2
+
+
+# Form keys a scenario may set that the packaged defaults leave out entirely.
+_OPTIONAL_FORM_KEYS = frozenset(
+    {
+        "env.gm_orchestration",  # multi-GM is opt-in
+        "eval.probes.enabled",
+        "eval.probes.deployment",
+        "eval.probes.probes",
+    }
+)
+
+
+def test_every_form_field_names_a_real_config_key() -> None:
+    """The scenario form is hand-written; a renamed config key must fail here, not drift."""
+    from omegaconf import OmegaConf
+
+    import silisocs.studio.form_providers  # noqa: F401  # registers the schema
+    from silisocs import compose_config
+    from silisocs.studio.form_schema import list_form_schemas
+
+    cfg = compose_config()
+    stale = []
+    for schema in list_form_schemas():
+        for field in schema.fields:
+            # The world group is packaged at the config root.
+            key = field.key.removeprefix("world.")
+            parent, _, leaf = key.rpartition(".")
+            node = OmegaConf.select(cfg, parent) if parent else cfg
+            if field.key not in _OPTIONAL_FORM_KEYS and not (node is not None and leaf in node):
+                stale.append(field.key)
+    assert stale == []

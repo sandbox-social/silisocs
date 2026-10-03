@@ -293,6 +293,9 @@ def test_run_config_diffs_effective_yaml_from_scenario_source(tmp_path):
         "scenario_name: demo\nnum_agents: 2\nsim:\n  llm:\n    name: test-model\n",
         encoding="utf-8",
     )
+    manifest = json.loads((run / "run_manifest.json").read_text())
+    manifest["artifacts"]["effective_config"] = "effective_config.yaml"
+    (run / "run_manifest.json").write_text(json.dumps(manifest))
     conf = tmp_path / "scenarios" / "demo" / "conf"
     (conf / "world").mkdir(parents=True)
     (conf / "world" / "default.yaml").write_text(
