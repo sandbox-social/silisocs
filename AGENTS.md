@@ -91,15 +91,19 @@ Core runtime layers:
   `class_path`
 
 ### 5. Backend Action Layer
-- `src/silisocs/environments/backends/base.py` — the `BackendApp` base app
-  interface, `ActionDescriptor` / `action_catalog()`, and `ActionResult`.
-  base.py is domain-neutral and imports nothing social.
+- `src/silisocs/environments/backends/base.py` — the `BackendApp` contract: what a
+  backend implements (`name`, `description`, `@app_action` methods, optional
+  hooks, capability ClassVars). The inherited machinery is split by concern into
+  `actions.py` (`@app_action`, `ActionResult`, descriptors, argument parsing),
+  `action_surface.py` (catalog/`action_catalog()`, aliases, filters, invocation,
+  tool schemas) and `event_log.py` (loggers, episode stamping, the
+  committed-events mirror). All of it is domain-neutral and imports nothing
+  social; a backend needs no `__init__` call into the base.
 - `src/silisocs/environments/backends/social/app.py` — the social tier:
   `SocialBackendApp` is a capability interface on top of `BackendApp` (timelines,
   social state, recommendations, declared custom verbs); `PlatformBackedSocialApp`
   is the opt-in base that implements those against a local platform engine
-  (`self._platform`). The old `backends.base` import path still resolves these
-  names through a lazy pointer
+  (`self._platform`); `social/semantics.py` builds the social event semantics
 - `src/silisocs/environments/backends/round_game.py` — SimultaneousRoundGame, the
   reusable referee base for simultaneous-move repeated games (hidden choice
   buffering, resolve-at-the-round-boundary, payoffs, checkpoint round-trip)

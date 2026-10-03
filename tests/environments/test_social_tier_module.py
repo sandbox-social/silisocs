@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from silisocs.environments.backends import base
-from silisocs.environments.backends.social import app as social
 
 _MOVED = (
     "CustomVerb",
@@ -39,12 +38,6 @@ def test_importing_base_does_not_load_the_social_tier() -> None:
         "assert 'silisocs.environments.backends.social.app' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
-
-
-@pytest.mark.parametrize("name", _MOVED)
-def test_the_old_import_path_still_resolves_the_moved_names(name: str) -> None:
-    assert getattr(base, name) is getattr(social, name)
-    assert getattr(social, name).__module__ == "silisocs.environments.backends.social.app"
 
 
 def test_unknown_base_attributes_still_raise() -> None:

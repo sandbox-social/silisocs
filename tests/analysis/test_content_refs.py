@@ -16,10 +16,11 @@ from typing import Any
 from silisocs.analysis.inputs import content_index, event_frame
 from silisocs.analysis.panels.content import ContentFeedPanel
 from silisocs.analysis.panels.network import InteractionNetworkPanel
+from silisocs.environments.backends.social.semantics import social_event_semantics
 from silisocs.evaluations.content_refs import created_ref, engaged_refs, resolve_ref, root_ref
 from silisocs.evaluations.exposure import exposure_action_join
 from silisocs.evaluations.run_artifact import load_run
-from silisocs.evaluations.vocabulary import event_semantics_for, social_event_semantics
+from silisocs.evaluations.vocabulary import event_semantics_for
 
 # Separate post/comment id spaces, declared the way reddit_like declares them.
 FORUM = social_event_semantics(

@@ -267,7 +267,7 @@ class you cannot decorate, call
 the `silisocs.evaluations.vocabulary` re-export — one shared registry), or set a
 class-level `event_semantics` declaration on the backend (an `EventSemantics`
 or the portable `{roles, fields, labels}` mapping — the shipped social backends
-declare theirs this way via `social_event_semantics(...)`). Resolution MERGES:
+declare theirs this way via `social.semantics.social_event_semantics(...)`). Resolution MERGES:
 the explicit registration or class declaration wins per entry, and decorator
 declarations fill everything they add — so decorating a new action on a backend
 that also carries an explicit declaration always reaches the analysis surfaces.

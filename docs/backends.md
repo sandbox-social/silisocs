@@ -351,10 +351,14 @@ at it with the environment variables above.
 ## Backend Architecture
 
 All backends implement a common interface defined in
-`silisocs.environments.backends.base` (`BackendApp`); the social tier
-(`SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb`) lives in
-`silisocs.environments.backends.social.app`. The old
-`from silisocs.environments.backends.base import SocialBackendApp` path still works:
+`silisocs.environments.backends.base` (`BackendApp`): the contract a backend
+implements (`name`, `description`, `@app_action` methods, optional hooks and
+capability ClassVars). The machinery it inherits lives in three sibling modules
+you never edit: `actions` (`@app_action`, `ActionResult`, descriptors and argument
+parsing), `action_surface` (catalog, aliases, filters, invocation, tool schemas)
+and `event_log` (loggers, episode stamping, the committed-events mirror). The
+social tier (`SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb`) lives in
+`silisocs.environments.backends.social.app`:
 
 ```mermaid
 graph TD
@@ -632,11 +636,12 @@ to a single action:
 
 Use `register_event_semantics` when several backend implementations share one
 shape or when declaring capabilities for a class you do not own. Registration
-takes precedence over class and decorator declarations. `EventSemantics`,
-`register_event_semantics`, and `social_event_semantics` live in
-`silisocs.environments.backends.event_semantics` (the declaring layer);
-`silisocs.evaluations.vocabulary` re-exports them for analysis-side readers,
-and both paths share one registry. See
+takes precedence over class and decorator declarations. `EventSemantics` and
+`register_event_semantics` live in `silisocs.environments.backends.event_semantics`
+(the declaring layer); `silisocs.evaluations.vocabulary` re-exports them for
+analysis-side readers, and both paths share one registry. The social tier's
+`social_event_semantics(...)` builder lives in
+`silisocs.environments.backends.social.semantics`. See
 [Analysis panels](analysis_panels.md) for `EventFrame` and panel capability
 gates, and `resource_market` for a worked non-social example.
 

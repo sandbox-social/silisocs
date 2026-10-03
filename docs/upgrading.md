@@ -878,4 +878,23 @@ config keeps its behavior.
 - **Studio reads the runner's own run events.** A job is paused when its newest
   run event is `held` (or, before the runner wrote one, when it was launched
   start-paused); the control-file and checkpoint inference is gone.
+- **`BackendApp` is the contract only.** Its machinery moved to sibling modules
+  (`backends.actions`, `backends.action_surface`, `backends.event_log`);
+  `backends.base` still exports `BackendApp`, `app_action`, `ActionResult`,
+  `ActionDescriptor`, `Parameter`, `VisualizerSpec`, `COLOR_TYPE` and
+  `COMMITTED_EVENTS_KEY`. A backend no longer needs to call `super().__init__()`.
+  Removed: `set_enabled_actions` / `set_excluded_actions` (use
+  `set_action_filters(enabled_actions=..., excluded_actions=...)`) and
+  `invoke_action(descriptor, text)` (use `invoke_action_by_name(name, text)`);
+  `action_catalog()` rows now carry the same keys as `declared_action_catalog()`.
+- **The social names left `backends.base`.** The lazy pointer that resolved
+  `SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb` and
+  `record_invalid_action_target` from `backends.base` is gone; import them from
+  `silisocs.environments.backends.social.app`. `social_event_semantics` moved to
+  `silisocs.environments.backends.social.semantics` and is no longer re-exported
+  from `evaluations.vocabulary`.
+- **Event semantics of a custom backend type come from its class.**
+  `event_semantics_for("<custom type>")` no longer reads a process-wide cache of
+  backends built earlier; pass the class (`resolve_event_semantics(type, cls)`),
+  as the run manifest and Studio already do.
 

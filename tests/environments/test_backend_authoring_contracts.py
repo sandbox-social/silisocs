@@ -19,6 +19,7 @@ from silisocs.environments.backends.event_semantics import (
     EventSemantics,
     event_semantics_for,
     register_event_semantics,
+    resolve_event_semantics,
 )
 from silisocs.environments.backends.factory import build_game_master_backend, create_backend_app
 from silisocs.environments.gm.components.factory import ComponentWiring, build_component
@@ -188,11 +189,11 @@ def test_shipped_backends_satisfy_the_checkpoint_contract(backend_type, tmp_path
     _validate_checkpoint_contract(resolve_backend_class(backend_type))
 
 
-def test_class_declared_capabilities_are_live_for_a_custom_backend():
-    """A custom type names no importable class, so the registries need the built one."""
-    create_backend_app("declaring_demo", class_path=_path(_DeclaringBackend))
-    assert event_semantics_for("declaring_demo").labels("market.trade") == frozenset({"ping"})
-    assert event_semantics_for("declaring_demo").tags_of("ping") == ("market.trade",)
+def test_class_declared_capabilities_resolve_from_the_class_in_hand():
+    """A custom type names no importable class: semantics come from the class itself."""
+    semantics = resolve_event_semantics("declaring_demo", _DeclaringBackend)
+    assert semantics.labels("market.trade") == frozenset({"ping"})
+    assert semantics.tags_of("ping") == ("market.trade",)
 
 
 def test_an_unbuilt_backend_type_still_resolves_to_empty_capabilities():
@@ -218,7 +219,6 @@ def test_decorated_actions_extend_a_registered_declaration():
     analysis surfaces without editing any central table; the declared entry
     still wins for labels it names.
     """
-    create_backend_app("merge_demo", class_path=_path(_DeclaringBackend))
     register_event_semantics(
         "merge_demo",
         EventSemantics(
@@ -226,7 +226,7 @@ def test_decorated_actions_extend_a_registered_declaration():
             label_tags={"alternate": ("other",)},
         ),
     )
-    semantics = event_semantics_for("merge_demo")
+    semantics = resolve_event_semantics("merge_demo", _DeclaringBackend)
     # The registered entry is intact...
     assert semantics.tags_of("alternate") == ("other",)
     # ...and the decorator-declared action is visible alongside it.

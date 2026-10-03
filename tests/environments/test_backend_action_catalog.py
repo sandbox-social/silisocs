@@ -47,7 +47,7 @@ def test_action_catalog_exposes_selectable_names() -> None:
 
 def test_enabled_action_filtering_accepts_aliases() -> None:
     app = _FakeApp()
-    app.set_enabled_actions(["post_message"])
+    app.set_action_filters(enabled_actions=["post_message"])
 
     actions = app.actions()
     assert len(actions) == 1
@@ -56,7 +56,7 @@ def test_enabled_action_filtering_accepts_aliases() -> None:
 
 def test_excluded_action_filtering_accepts_aliases() -> None:
     app = _FakeApp()
-    app.set_excluded_actions(["post_message"])
+    app.set_action_filters(enabled_actions=None, excluded_actions=["post_message"])
 
     selectable = {action.selectable_name for action in app.actions()}
     assert "post_message" not in selectable
@@ -68,7 +68,7 @@ def test_action_filters_reject_unknown_names() -> None:
     app = _FakeApp()
 
     with pytest.raises(ValueError, match="Unknown excluded action"):
-        app.set_excluded_actions(["not_an_action"])
+        app.set_action_filters(enabled_actions=None, excluded_actions=["not_an_action"])
 
 
 def test_action_filters_reject_allow_deny_conflicts() -> None:

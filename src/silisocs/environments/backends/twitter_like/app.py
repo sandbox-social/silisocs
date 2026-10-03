@@ -12,8 +12,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from silisocs.environments.backends.base import ActionResult, VisualizerSpec, app_action
-from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.social.app import CustomVerb, PlatformBackedSocialApp
+from silisocs.environments.backends.social.semantics import social_event_semantics
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 

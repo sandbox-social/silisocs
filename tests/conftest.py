@@ -28,7 +28,6 @@ for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 import pytest  # noqa: E402
 
 from silisocs.environments.backends import event_semantics  # noqa: E402
-from silisocs.environments.backends import factory as backend_factory  # noqa: E402
 from silisocs.runtime.checkpointing import replay_mappers  # noqa: E402
 
 
@@ -68,15 +67,12 @@ def _isolate_replay_mappers():
 
 @pytest.fixture(autouse=True)
 def _isolate_backend_capability_registries():
-    """Restore the capability registries a built backend seeds, around each test.
+    """Restore the process-global semantics registries around each test.
 
-    Building a backend records its class so registries keyed by a custom
-    ``backend_type`` can reach class-level declarations; ``register_*`` writes to
-    the same process-global maps. Both would otherwise leak a test's throwaway
-    backend type into later tests.
+    ``register_event_semantics`` (and the resolution cache) would otherwise leak a
+    test's throwaway backend type into later tests.
     """
     snapshots: list[tuple[dict, dict]] = [
-        (backend_factory._RUNTIME_BACKEND_CLASSES, dict(backend_factory._RUNTIME_BACKEND_CLASSES)),
         (event_semantics._EVENT_SEMANTICS, dict(event_semantics._EVENT_SEMANTICS)),
         (
             event_semantics._RESOLVED_EVENT_SEMANTICS,

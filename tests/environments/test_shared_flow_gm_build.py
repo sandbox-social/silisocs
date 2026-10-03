@@ -32,9 +32,6 @@ class _DummyApp:
         self.excluded_actions: list[str] | None = None
         self.initialized_with: dict[str, Any] | None = None
 
-    def set_enabled_actions(self, actions: list[str]) -> None:
-        self.enabled_actions = actions
-
     def set_action_filters(
         self,
         *,

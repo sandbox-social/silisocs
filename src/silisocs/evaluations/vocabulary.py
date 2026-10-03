@@ -22,7 +22,6 @@ from silisocs.environments.backends.event_semantics import (
     parse_event_semantics,
     register_event_semantics,
     resolve_event_semantics,
-    social_event_semantics,
 )
 
 
@@ -108,5 +107,4 @@ __all__ = [
     "register_event_semantics",
     "register_health_counter",
     "resolve_event_semantics",
-    "social_event_semantics",
 ]

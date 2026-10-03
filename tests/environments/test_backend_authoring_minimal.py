@@ -299,3 +299,29 @@ def test_custom_mode_and_timeline_observe_run_under_the_state_lock() -> None:
         "Ada"
     )
     assert backend.held == [True, True]
+
+
+def test_backend_app_body_is_the_authoring_contract() -> None:
+    """Machinery lives in the mixins; the base class body stays the contract an author reads."""
+    contract = {
+        "name",
+        "description",
+        "initialize",
+        "update",
+        "observe",
+        "shutdown",
+        "get_state",
+        "set_state",
+        "checkpoint_state",
+        "restore_checkpoint_state",
+        "replay_skipped_labels",
+        "finish_action_episode",
+        "provides_checkpoint_state",
+        "supports_checkpoint_branching",
+        "visualizer",
+        "event_semantics",
+        "non_replayable_labels",
+        "replay_mapper",
+    }
+    own = {name for name in vars(BackendApp) if not name.startswith("__") and name != "_abc_impl"}
+    assert own == contract

@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.environments.backends.base import COLOR_TYPE, ActionResult, app_action
-from silisocs.environments.backends.event_semantics import social_event_semantics
 from silisocs.environments.backends.mastodon.errors import PartialDeletionError
 from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
+from silisocs.environments.backends.social.semantics import social_event_semantics
 from silisocs.runtime.types import RUNTIME_AGENT_PARAM, ActionOutput, ToolCall
 
 _LOGGER = logging.getLogger(__name__)

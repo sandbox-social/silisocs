@@ -94,22 +94,23 @@ _RESOLVED_EVENT_SEMANTICS: dict[str, EventSemantics] = {}
 
 
 def _backend_class(backend_type: str) -> type[Any] | None:
-    """Resolve a built-in or already-constructed custom backend class."""
+    """The built-in backend class a type names; a custom type names no class.
+
+    A ``custom`` backend's semantics come from the class in hand
+    (:func:`resolve_event_semantics`), which every live caller and every run
+    manifest supplies.
+    """
     key = str(backend_type).strip()
-    if not key:
+    from silisocs.environments.backends.factory import (
+        registered_backend_types,
+        resolve_backend_class,
+    )
+
+    if key not in registered_backend_types():
         return None
     try:
-        from silisocs.environments.backends.factory import (
-            registered_backend_types,
-            resolve_backend_class,
-            runtime_backend_class,
-        )
-
-        if key in registered_backend_types():
-            return resolve_backend_class(key)
-        return runtime_backend_class(key)
-    except Exception:
-        # Artifact readers may not have the run's custom backend installed.
+        return resolve_backend_class(key)
+    except ImportError:  # an optional backend's extra is not installed here
         return None
 
 
@@ -259,8 +260,7 @@ def event_semantics_for(backend_type: str) -> EventSemantics:
     cls = _backend_class(key)
     semantics = _merged_semantics(key, cls)
     if cls is None and not (semantics.roles or semantics.fields or semantics.label_tags):
-        # Nothing known yet; don't cache so a later-registered runtime class
-        # (or registration) is picked up on the next call.
+        # Nothing known yet; don't cache so a later registration is picked up.
         return semantics
     _RESOLVED_EVENT_SEMANTICS[key] = semantics
     return semantics
@@ -280,61 +280,3 @@ def resolve_event_semantics(
     if backend_class is None:
         return event_semantics_for(backend_type)
     return _merged_semantics(str(backend_type).strip(), backend_class)
-
-
-def social_event_semantics(
-    *,
-    roots: set[str],
-    replies: set[str],
-    reactions: set[str],
-    follows: set[str],
-    negative: set[str],
-    reads: set[str],
-    content_ids: tuple[str, ...],
-    response_ids: tuple[str, ...],
-    parent_ids: tuple[str, ...],
-    reaction_target_id_fields: tuple[str, ...] = (),
-    reaction_target_type_fields: tuple[str, ...] = (),
-) -> EventSemantics:
-    """Build the shipped social capability mappings using ordinary open tags."""
-    conventional = {
-        "creates_content": roots | replies,
-        "endorses": reactions - negative,
-        "negative": negative,
-        "social_graph": follows,
-        "reads": reads,
-    }
-    roles: dict[str, frozenset[str]] = {
-        "content.root": frozenset(roots),
-        "content.reply": frozenset(replies),
-        "interaction.reaction": frozenset(reactions),
-        "network.follow": frozenset(follows),
-        **{tag: frozenset(labels) for tag, labels in conventional.items()},
-    }
-    label_tags: dict[str, tuple[str, ...]] = {}
-    for tag, action_labels in conventional.items():
-        for label in action_labels:
-            label_tags[label] = (tag,)
-    for role, registered_labels in roles.items():
-        for label in registered_labels:
-            label_tags[label] = tuple(dict.fromkeys((*label_tags.get(label, ()), role)))
-    return EventSemantics(
-        roles=roles,
-        fields={
-            "content.id": content_ids,
-            "content.response_id": response_ids,
-            "content.parent_id": parent_ids,
-            "content.text": ("post_text", "content", "text", "title"),
-            "profile.text": ("new_bio",),
-            "network.target_actor": ("target_user", "target_username"),
-            "interaction.target_id": reaction_target_id_fields,
-            "interaction.target_type": reaction_target_type_fields,
-        },
-        label_tags=label_tags,
-    )
-
-
-# The shipped social backends declare their own semantics: each app class sets
-# `event_semantics = social_event_semantics(...)` — the same self-description
-# seam custom backends use — so forking one and decorating a new action extends
-# its semantics (via merge_event_semantics) without editing any central table.

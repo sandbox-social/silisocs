@@ -197,9 +197,7 @@ def test_auto_logging_contract() -> None:
 def test_text_invocation_unwraps_action_result() -> None:
     app = _AutoLoggingBackend()
     app.action_logger = _RecordingLogger()
-    descriptor = next(action for action in app.actions() if action.name == "change")
-
-    assert app.invoke_action(descriptor, "agent_name: Alex\nvalue: 4") == "done"
+    assert app.invoke_action_by_name("change", "agent_name: Alex\nvalue: 4") == "done"
     assert app.action_logger.rows[0]["data"]["derived"] == 8
 
 
