@@ -92,7 +92,10 @@ engine:
   step:
     # base | sequential | flow | multi_gm (concurrent flow-chain traversal,
     # the default) | multi_gm_serial (legacy flow-by-flow) | multi_gm_staged
-    # (global per-stage barrier, supports empty/idle chain slots)
+    # (global per-stage barrier, supports empty/idle chain slots) | autonomous
+    # (agents free-run concurrently; an episode ends on an action budget or a
+    # deadline — params: actions_per_agent, actions_per_episode, episode_seconds,
+    # max_acts_per_agent, flow_actions_per_agent, budget_notice)
     built_in: base
     class_path: null
     params:

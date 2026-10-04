@@ -21,7 +21,7 @@ from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.gateway import build_gateway_config, seed_workspace
 from silisocs.agents.harness.mcp_server import (
     MCP_PROTOCOL_VERSION,
-    OpenClawMcpTools,
+    McpTools,
     SurfaceRegistry,
 )
 from silisocs.agents.harness.openclaw import OpenClawAdapter, OpenClawAgent
@@ -43,7 +43,7 @@ def twitter(tmp_path: Any) -> Any:
 
 def test_mcp_lists_and_calls_tools(twitter: Any) -> None:
     registry = SurfaceRegistry()
-    mcp = OpenClawMcpTools(registry)
+    mcp = McpTools(registry)
     surface = ToolSurface(backend=twitter, agent_name="Alice")
     registry.bind("Alice", surface)
 
@@ -59,7 +59,7 @@ def test_mcp_lists_and_calls_tools(twitter: Any) -> None:
 
 
 def test_mcp_call_without_bound_surface_is_error() -> None:
-    mcp = OpenClawMcpTools(SurfaceRegistry())
+    mcp = McpTools(SurfaceRegistry())
     text, is_error = mcp.call_tool("Ghost", "create_tweet", {"status": "x"})
     assert is_error
     assert "No active tool surface" in text
@@ -67,7 +67,7 @@ def test_mcp_call_without_bound_surface_is_error() -> None:
 
 def test_mcp_handle_rpc(twitter: Any) -> None:
     registry = SurfaceRegistry()
-    mcp = OpenClawMcpTools(registry)
+    mcp = McpTools(registry)
     registry.bind("Alice", ToolSurface(backend=twitter, agent_name="Alice"))
 
     init = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, agent_name="Alice")
@@ -126,7 +126,7 @@ def test_seed_workspace_writes_persona_files(tmp_path: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _fake_transport(mcp: OpenClawMcpTools, agent_name: str) -> Any:
+def _fake_transport(mcp: McpTools, agent_name: str) -> Any:
     async def agent_call(message: str) -> dict[str, Any]:
         # Simulate OpenClaw discovering and calling one tool over MCP.
         mcp.list_tools(agent_name)
@@ -138,7 +138,7 @@ def _fake_transport(mcp: OpenClawMcpTools, agent_name: str) -> Any:
 
 def test_adapter_run_turn_async_routes_via_registry(twitter: Any) -> None:
     registry = SurfaceRegistry()
-    mcp = OpenClawMcpTools(registry)
+    mcp = McpTools(registry)
     adapter = OpenClawAdapter(name="Alice", registry=registry)
     adapter.bind_gateway(registry, _fake_transport(mcp, "Alice"))
     surface = ToolSurface(backend=twitter, agent_name="Alice")
@@ -155,7 +155,7 @@ def test_adapter_run_turn_async_routes_via_registry(twitter: Any) -> None:
 
 def test_adapter_run_turn_sync_floor(twitter: Any) -> None:
     registry = SurfaceRegistry()
-    mcp = OpenClawMcpTools(registry)
+    mcp = McpTools(registry)
     adapter = OpenClawAdapter(name="Alice", registry=registry)
     adapter.bind_gateway(registry, _fake_transport(mcp, "Alice"))
     surface = ToolSurface(backend=twitter, agent_name="Alice")

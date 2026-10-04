@@ -25,7 +25,11 @@ from contextlib import contextmanager
 from typing import Any
 
 from silisocs.agents.base_agent import Agent
-from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
+from silisocs.agents.harness.adapter import (
+    HarnessProbeRequest,
+    HarnessProcessBinding,
+    HarnessTurnRequest,
+)
 from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.proxy import HarnessModelProxy, Upstream
 from silisocs.agents.harness.types import ExecutedToolCall, HarnessTurnResult
@@ -198,6 +202,13 @@ class HarnessAgent(Agent):
         if callable(binder):
             binder(proxy.base_url, token)
 
+    def bind_process(self, binding: HarnessProcessBinding) -> None:
+        """Hand an out-of-process adapter the run's MCP tool server and its workspace.
+
+        Called once at runtime assembly for an adapter that exposes ``bind_process``.
+        """
+        self._adapter.bind_process(binding)
+
     # ------------------------------------------------------------------ #
     # Observation buffering
     # ------------------------------------------------------------------ #
@@ -263,6 +274,8 @@ class HarnessAgent(Agent):
                 "failures": sum(1 for call in executed if not call.ok),
             }
         }
+        if result.transcript:
+            payload[HARNESS_TURN_KEY]["transcript"] = [dict(step) for step in result.transcript]
         return ActionOutput(output_type=OutputType.TEXT, text=text, structured=payload)
 
     # ------------------------------------------------------------------ #

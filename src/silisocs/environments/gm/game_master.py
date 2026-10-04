@@ -31,6 +31,7 @@ from silisocs.environments.gm.components.factory import (
     validate_backend_compatibility,
 )
 from silisocs.environments.gm.components.observe import episode_observation
+from silisocs.environments.gm.components.resolve import execute_tool_calls
 from silisocs.environments.gm.components.roles import COMPONENT_ROLES, HOT_SWAPPABLE_ROLES
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.environments.gm.routing import build_flow_to_component_map, component_key
@@ -91,16 +92,17 @@ def _record_harness_turn(
         committed = max(0, tool_calls - failures)
     log = getattr(getattr(backend, "harness_logger", None), "log", None)
     if callable(log):
-        log(
-            {
-                "kind": EVENT_TURN_COMPLETED,
-                "agent_name": agent_name,
-                "tool_calls": tool_calls,
-                "failures": failures,
-                "usage": dict(payload.get("usage") or {}),
-                "finished": bool(payload.get("finished", True)),
-            }
-        )
+        row = {
+            "kind": EVENT_TURN_COMPLETED,
+            "agent_name": agent_name,
+            "tool_calls": tool_calls,
+            "failures": failures,
+            "usage": dict(payload.get("usage") or {}),
+            "finished": bool(payload.get("finished", True)),
+        }
+        if payload.get("transcript"):
+            row["transcript"] = list(payload["transcript"])
+        log(row)
     final_text = str(payload.get("final_text") or "").strip()
     summary = final_text or f"Completed a harness turn with {tool_calls} action(s)."
     return ResolveReport(
@@ -480,6 +482,15 @@ class ComponentGameMaster(BaseGameMaster):
             ResolveComponent,
             self._component_for_agent_role(agent_name=agent_name, role="resolve"),
         )
+        # A typed tool call (a seed post, an injected action) needs no text grammar:
+        # when the agent's resolver reads text only, run it through the shared
+        # tool-call path under that resolver's flow filter instead of dropping it.
+        if (
+            isinstance(action, ActionOutput)
+            and action.output_type == OutputType.TOOL_CALLS
+            and not component.consumes_tool_calls
+        ):
+            return execute_tool_calls(component, self.backend, agent_name, action)
         result = component.resolve_action(agent_name, action)
         # Preserve a ResolveReport (a str subclass carrying commit counts) so a
         # committed-counting turn policy can read them; str()-wrap anything else.

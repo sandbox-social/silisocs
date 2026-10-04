@@ -436,6 +436,9 @@ Flow routing notes:
     N+1 blocked until all of stage N finishes. A `null` entry in a flow's
     `flow_to_gms` chain (an empty slot) idles that flow at the stage so
     differently-shaped chains stay stage-aligned.
+  - `autonomous`: no lockstep — every agent free-runs its own observe/act loop
+    concurrently until an action budget or deadline ends the episode (see
+    [configuration.md → Autonomous episodes](configuration.md#autonomous-episodes)).
 
 Multi-GM orchestration is configured under `env.gm_orchestration`. Each
 orchestrated GM must declare its own strict `backend` and `components` blocks;

@@ -35,11 +35,18 @@ def _llm_server_url() -> str:
 def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
     conf_dir.mkdir(parents=True, exist_ok=True)
 
-    sim_yaml = textwrap.dedent(
+    # Scenario world/default.yaml REPLACES the base world group, so it re-declares
+    # the universal run params beside the setting.
+    world_yaml = textwrap.dedent(
         f"""
-                # @package sim
+                # @package _global_
                 scenario_name: {scenario_name}
                 jobname_format: "{scenario_name}_${{num_steps}}"
+                num_agents: 3
+                num_steps: 3
+                run_name: run1
+                seed: 1
+                output_dir: ""
 
                 setting:
                     name: LLM E2E Contract Test
@@ -51,15 +58,12 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
                     context: Validate timeline observation and action resolution contracts.
 
                 data: {{}}
-                candidates: {{}}
-                news_account: {{}}
-                partisan_types: []
                 """
     ).strip()
 
     agent_yaml = textwrap.dedent(
         """
-                # @package agent
+                # @package agents
 
                 persona_pipeline:
                     defaults:
@@ -108,6 +112,18 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
                 """
     ).strip()
 
+    # Every agent posts its seed post at startup, before episode 0's turns.
+    sim_yaml = textwrap.dedent(
+        """
+                initialization:
+                    simulation:
+                        built_in: seed_posts
+                        params:
+                            provider:
+                                built_in: agent
+                """
+    ).strip()
+
     evals_yaml = textwrap.dedent(
         """
                 # @package eval
@@ -121,10 +137,6 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
                 # @package env
 
                 gm:
-                    backend:
-                        type: twitter_like
-                        class_path: null
-                        params: {}
                     class_path: silisocs.environments.gm.game_master.ComponentGameMaster
                     components:
                         initialize:
@@ -151,8 +163,12 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
                 """
     ).strip()
 
+    (conf_dir / "world").mkdir()
+    (conf_dir / "world" / "default.yaml").write_text(world_yaml + "\n", encoding="utf-8")
+    # agents/default.yaml replaces the packaged agents group (its default `user` class).
+    (conf_dir / "agents").mkdir()
+    (conf_dir / "agents" / "default.yaml").write_text(agent_yaml + "\n", encoding="utf-8")
     (conf_dir / "sim.yaml").write_text(sim_yaml + "\n", encoding="utf-8")
-    (conf_dir / "agents.yaml").write_text(agent_yaml + "\n", encoding="utf-8")
     (conf_dir / "eval.yaml").write_text(evals_yaml + "\n", encoding="utf-8")
     (conf_dir / "env.yaml").write_text(env_yaml + "\n", encoding="utf-8")
 
@@ -277,12 +293,14 @@ def _assert_common_artifacts(
 
 
 def _assert_seed_posted(action_events: list[dict[str, Any]]) -> None:
-    initialize_events = [event for event in action_events if event.get("label") == "initialize"]
-    assert initialize_events
-    max_seed_count = max(
-        int(event.get("data", {}).get("num_seed_posts", 0)) for event in initialize_events
-    )
-    assert max_seed_count >= 1
+    # Each agent's configured seed post (see _write_scenario) is posted at startup.
+    seed_posters = {
+        event.get("source_user")
+        for event in action_events
+        if any("seed post" in str(value) for value in (event.get("data") or {}).values())
+    }
+    expected = {"SeedBot", "Alice Analyst", "Bob Builder"}
+    assert expected <= seed_posters, f"Expected seed posts from {expected}, got {seed_posters}"
 
 
 def _assert_seedbot_flow_precedence(action_events: list[dict[str, Any]]) -> None:
@@ -330,15 +348,20 @@ def _assert_seedbot_flow_precedence(action_events: list[dict[str, Any]]) -> None
     assert checked >= 1
 
 
-def _assert_prompt_contract(prompts: list[dict[str, Any]], backend: str) -> None:
+def _assert_prompt_contract(
+    prompts: list[dict[str, Any]], backend: str, *, tool_calling: bool = False
+) -> None:
     all_prompts = "\n".join(str(item.get("prompt", "")) for item in prompts)
     all_outputs = "\n".join(str(item.get("output", "")) for item in prompts)
 
-    assert (
-        "FINAL DECISION" in all_prompts
-        or "## AVAILABLE ACTIONS" in all_prompts
-        or "Exercise:" in all_prompts
-    )
+    # A text resolver's grammar is spelled out in the prompt; tool calling offers
+    # the actions as typed schemas instead.
+    if not tool_calling:
+        assert (
+            "FINAL DECISION" in all_prompts
+            or "## AVAILABLE ACTIONS" in all_prompts
+            or "Exercise:" in all_prompts
+        )
     assert all_outputs.strip()
 
     if backend == "twitter_like":
@@ -493,7 +516,7 @@ def test_llm_e2e_tool_calling_logs_post_init_actions(tmp_path: Path) -> None:
 
     action_events, prompts = _assert_common_artifacts(output_dir, "twitter_like")
     _assert_seed_posted(action_events)
-    _assert_prompt_contract(prompts, backend="twitter_like")
+    _assert_prompt_contract(prompts, backend="twitter_like", tool_calling=True)
     _assert_tool_call_outputs_present(prompts)
     _assert_non_init_actions_logged(action_events)
 
@@ -516,7 +539,7 @@ def test_llm_e2e_multi_tool_calling_three_agents_three_steps(tmp_path: Path) -> 
 
     action_events, prompts = _assert_common_artifacts(output_dir, "twitter_like")
     _assert_seed_posted(action_events)
-    _assert_prompt_contract(prompts, backend="twitter_like")
+    _assert_prompt_contract(prompts, backend="twitter_like", tool_calling=True)
     _assert_multi_tool_call_outputs_present(prompts)
     _assert_non_init_actions_logged(action_events)
     _assert_three_agent_activity(action_events)

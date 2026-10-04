@@ -28,7 +28,7 @@ from silisocs.environments.gm.components.social_media.update import (
     SocialRecommendationUpdateComponent,
 )
 from silisocs.environments.gm.game_master import ComponentGameMaster
-from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionFormat, ToolCall
+from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionFormat, ActionOutput, ToolCall
 
 
 class _Logger:
@@ -370,6 +370,16 @@ def test_custom_mode_resolve_default_follows_the_backend_capability(twitter: Any
         name="gm", backend=twitter, backend_type="twitter_like", components=_GENERIC_SLOTS
     )
     assert isinstance(social.resolve_component, ParsedActionResolveComponent)
+
+
+def test_a_text_resolver_gm_executes_typed_tool_calls(twitter: Any) -> None:
+    """Seed posts and injected actions are typed calls; a text resolver must not drop them."""
+    gm = ComponentGameMaster(
+        name="gm", backend=twitter, backend_type="twitter_like", components=_GENERIC_SLOTS
+    )
+    assert isinstance(gm.resolve_component, ParsedActionResolveComponent)
+    gm.resolve_action("Alice", ActionOutput.from_tool_calls([twitter.post_action("Alice", "hi")]))
+    assert twitter.count_committed_events(labels=["post"], agent="Alice") == 1
 
 
 def test_parsed_action_on_a_non_social_backend_names_the_generic_choices() -> None:

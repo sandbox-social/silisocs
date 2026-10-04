@@ -6,20 +6,25 @@ owns exactly one responsibility: *run one harness turn* (and, optionally, one pr
 This keeps every backend/GM/engine concern on the silisocs side and every
 harness-specific concern (Hermes' ``run_conversation``, OpenClaw's WebSocket turn)
 behind a ~4-method contract, so a new harness is a new adapter and nothing else.
+An out-of-process harness (a coding-agent CLI) also takes a
+:class:`HarnessProcessBinding`: the run's MCP tool server and the agent's workspace.
 
 The contract is a structural :class:`typing.Protocol` — there is no base class to
 subclass. An adapter is any object providing ``run_turn``; ``run_turn_async``,
 ``run_probe``, ``snapshot``, ``restore``, ``bind_persona``, and ``bind_model_proxy`` are
 optional (the base agent supplies sensible fallbacks: a thread for async, the model path
-for probes, empty state; ``probe_mode: harness`` requires ``run_probe``).
+for probes, empty state; ``probe_mode: harness`` requires ``run_probe``), as is
+``bind_process``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from silisocs.agents.harness.bridge import ToolSurface
+from silisocs.agents.harness.bridge import SurfaceRegistry, ToolSurface
 from silisocs.agents.harness.types import HarnessTurnResult
 
 
@@ -57,6 +62,29 @@ class HarnessProbeRequest:
         return f"{self.prompt}\nAnswer with exactly one of: {', '.join(self.options)}"
 
 
+# Books one harness-reported usage total: (prompt_tokens, completion_tokens, phase).
+UsageRecorder = Callable[[int, int, str], None]
+
+
+@dataclass(frozen=True)
+class HarnessProcessBinding:
+    """What the runtime hands an out-of-process harness (``bind_process``).
+
+    ``url`` and ``token`` reach the run's MCP tool server as this agent; the adapter
+    binds each turn's surface in ``registry`` under the agent's name, which is where the
+    server routes that token's calls. ``workspace`` is the agent's own directory under
+    the run's output. ``record_usage`` books the model usage the harness reports itself
+    into the run's ``llm_usage`` under the adapter's ``usage_label`` (its model calls
+    never pass through the Model Proxy).
+    """
+
+    url: str
+    token: str
+    registry: SurfaceRegistry
+    workspace: Path
+    record_usage: UsageRecorder
+
+
 @runtime_checkable
 class HarnessAdapter(Protocol):
     """Structural contract a harness backend implements to act in silisocs."""
@@ -91,4 +119,8 @@ class HarnessAdapter(Protocol):
 
     def bind_model_proxy(self, base_url: str, api_key: str) -> None:
         """Point the harness's model client at the run's Model Proxy."""
+        ...
+
+    def bind_process(self, binding: HarnessProcessBinding) -> None:
+        """Receive the run's MCP tool server and this agent's workspace (out of process)."""
         ...

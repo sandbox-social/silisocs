@@ -125,3 +125,105 @@ def test_harness_checkpoint_restore_roundtrip(tmp_path: Path) -> None:
         if isinstance(obj.get("state"), dict) and "adapter" in obj["state"]
     ]
     assert agent_states, "expected at least one harness agent with adapter state"
+
+
+_FAKE_CLI = _REPO / "tests" / "agents" / "_fake_harness_cli.py"
+
+
+@pytest.mark.parametrize(
+    ("class_path", "persona_file", "usage_label"),
+    [
+        ("silisocs.agents.harness.claude_code.ClaudeCodeAgent", "persona.md", "claude:default"),
+        ("silisocs.agents.harness.codex.CodexAgent", "AGENTS.md", "codex:default"),
+    ],
+)
+def test_cli_harness_run_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    class_path: str,
+    persona_file: str,
+    usage_label: str,
+) -> None:
+    """A coding-agent CLI acts through the run's MCP tool server (the CLI is the fake)."""
+    monkeypatch.setenv("FAKE_CLI_DIR", str(tmp_path))
+    prefix = json.dumps([sys.executable, str(_FAKE_CLI)])
+    result = _run(
+        tmp_path,
+        [
+            f"agents.persona_pipeline.classes.user.class_path={class_path}",
+            f"++agents.persona_pipeline.classes.user.params.command_prefix={prefix}",
+            "sim.checkpoint.every_n_steps=1",
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    output_dir = tmp_path / "run"
+
+    # Each agent posted once per step through its Tool Bridge.
+    posts = [
+        row for row in _read_jsonl(output_dir / "action_events.jsonl") if row.get("label") == "post"
+    ]
+    assert len(posts) == 4
+    # The turn rows carry the CLI's transcript.
+    turns = [
+        row
+        for row in _read_jsonl(output_dir / "harness_events.jsonl")
+        if row["kind"] == "turn_completed"
+    ]
+    assert len(turns) == 4 and all(row.get("transcript") for row in turns)
+    # Each agent's workspace holds its persona; the CLI's usage is in llm_usage.
+    workspaces = sorted((output_dir / "harness_workspaces").iterdir())
+    assert len(workspaces) == 2 and all((ws / persona_file).is_file() for ws in workspaces)
+    metrics = json.loads((output_dir / "sim_metrics.json").read_text(encoding="utf-8"))
+    (usage,) = [
+        row for row in metrics["meta"]["llm_usage"]["per_model"] if row["model"] == usage_label
+    ]
+    assert usage["calls_with_usage"] == 4 and usage["prompt_tokens"] > 0
+    # The checkpoint records each agent's CLI session.
+    payload = json.loads((output_dir / "checkpoints" / "step_2_checkpoint.json").read_text())
+    sessions = [
+        obj["state"]["adapter"]["session_id"]
+        for obj in payload["objects"].values()
+        if isinstance(obj.get("state"), dict) and "adapter" in obj["state"]
+    ]
+    assert len(sessions) == 2 and all(sessions)
+
+
+def test_autonomous_episodes_run_through_the_runner(tmp_path: Path) -> None:
+    """``sim.engine.step.built_in=autonomous``: agents free-run until their action budget.
+
+    The scripted harness agent posts once per act, so with a budget of two committed
+    actions per agent per episode, two agents and two episodes commit eight posts, each
+    episode's row in ``sim_metrics.json`` reports why every agent stopped, and the
+    checkpoint after each episode sees a quiescent world.
+    """
+    result = _run(
+        tmp_path,
+        [
+            "sim.engine.step.built_in=autonomous",
+            "++sim.engine.step.params.actions_per_agent=2",
+            "sim.checkpoint.every_n_steps=1",
+        ],
+    )
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    output_dir = tmp_path / "run"
+    posts = [
+        row for row in _read_jsonl(output_dir / "action_events.jsonl") if row.get("label") == "post"
+    ]
+    assert len(posts) == 8
+    assert {row["episode"] for row in posts} == {0, 1}
+    # The budget was enforced inside the harness turns: refusals are logged, not failures.
+    harness_rows = _read_jsonl(output_dir / "harness_events.jsonl")
+    assert not any(row.get("error") == "budget-exhausted" for row in harness_rows), (
+        "the scripted harness posts once per turn and never exceeds its budget"
+    )
+    metrics = json.loads((output_dir / "sim_metrics.json").read_text(encoding="utf-8"))
+    episodes = metrics["episode_metrics"]
+    assert len(episodes) == 2
+    for episode in episodes:
+        summary = episode["action_phase"]["autonomous"]
+        assert summary["committed"] == 4 and summary["acts"] == 4
+        assert set(summary["ended"].values()) == {"budget"}
+    assert metrics["counters"].get("harness_tool_failures", 0) == 0
+    run_events = _read_jsonl(output_dir / "run_events.jsonl")
+    assert sum(1 for row in run_events if row.get("kind") == "autonomous_episode") == 2
+    assert (output_dir / "checkpoints" / "step_2_checkpoint.json").is_file()

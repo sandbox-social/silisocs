@@ -572,6 +572,17 @@ it: `with registry.bound(key, request.surface): ...` around the turn, and
 `registry.execute(key, action_name, arguments)` in the handler — it parses JSON-string
 arguments and counts (and logs) every refusal once.
 
+A harness that runs in another process (a CLI, a server) cannot call the backends
+directly. Give its adapter a `bind_process(binding)` method: the runtime then starts
+the run's MCP tool server and hands the adapter a `HarnessProcessBinding` with the
+server URL, the agent's bearer token, the `SurfaceRegistry` to bind each turn in, the
+agent's workspace directory, and a `record_usage` callback for the usage the harness
+reports itself. For a headless CLI, subclass `CliHarnessAdapter`
+(`silisocs.agents.harness.cli`): it owns the subprocess, the per-turn binding, session
+resume and fork-after-checkpoint, usage and the persona file, so a new CLI only builds
+its command line and parses its event stream. `ClaudeCodeAdapter` and `CodexAdapter`
+are the references.
+
 A harness turn always carries a Tool Bridge (`request.surface`); probes, seed-post
 requests, and routing questions never reach `run_turn` — `HarnessAgent` answers them on
 its probe path (`probe_mode`). A tool call counts as successful only when the backend

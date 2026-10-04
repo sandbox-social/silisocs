@@ -4,11 +4,14 @@
     Harness agents are a new, evolving capability. The deterministic core (Tool Bridge,
     agent/probe/checkpoint contract, Model Proxy, zero-config GM integration) is tested
     with the dependency-free `FakeHarnessAgent`. **Hermes** runs need the external
-    `hermes-agent` package and are not exercised by CI; **OpenClaw is not runnable yet**
+    `hermes-agent` package and are not exercised by CI; **Claude Code** and **Codex**
+    need their CLIs installed and logged in (CI drives them with a stand-in CLI; an opt-in
+    live test runs the real ones); **OpenClaw is not runnable yet**
     (its live gateway is unbuilt — see [OpenClaw](#openclaw-not-yet-runnable)). The config
     surface and internals may change.
 
-Harness agents let a **real agent harness** — [Hermes Agent](https://github.com/NousResearch/hermes)
+Harness agents let a **real agent harness** — [Hermes Agent](https://github.com/NousResearch/hermes),
+[Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex)
 or [OpenClaw](https://github.com/) — act as a first-class silisocs agent. Instead of the
 native one-model-call-per-turn agent, a harness runs its *own* agentic loop inside one
 turn (model → tool → model → … until it finishes), executing tools against **any**
@@ -107,6 +110,8 @@ How it works without any GM config:
 |---|---|---|
 | `silisocs.agents.harness.fake.FakeHarnessAgent` | none (deterministic) | Dependency-free reference / dry run. Calls the first read the backend declares (its `reads` role), then the first offered tool its text completes. |
 | `silisocs.agents.harness.hermes.HermesAgent` | Hermes Agent (in-process) | Requires the `hermes-agent` install (see below). |
+| `silisocs.agents.harness.claude_code.ClaudeCodeAgent` | Claude Code (out-of-process CLI) | Requires a logged-in `claude` CLI. See [Coding-agent CLIs](#coding-agent-clis-claude-code-codex). |
+| `silisocs.agents.harness.codex.CodexAgent` | OpenAI Codex (out-of-process CLI) | Requires a logged-in `codex` CLI. See [Coding-agent CLIs](#coding-agent-clis-claude-code-codex). |
 | `silisocs.agents.harness.openclaw.OpenClawAgent` | OpenClaw (out-of-process) | **Not runnable yet** — construction raises (see below). |
 
 The persona-pipeline fields (`context`, `persona_context`, `world_context`, `bio`,
@@ -128,6 +133,215 @@ the action-prompt component's standard prompt/tool-schemas for native agents).
 The Tool Bridge is rebuilt per turn from the acting game master's backend, so a harness
 agent hopping through a multi-GM flow chain acts on each backend in its chain
 automatically — no extra configuration.
+
+## Coding-agent CLIs (Claude Code, Codex)
+
+`ClaudeCodeAgent` and `CodexAgent` run the coding-agent CLIs headless: one turn is one
+`claude -p` or `codex exec` invocation, inside which the CLI runs its whole agentic loop.
+They are configured like any harness class:
+
+```yaml
+persona_pipeline:
+  classes:
+    user:
+      count: ${num_agents}
+      class_path: silisocs.agents.harness.claude_code.ClaudeCodeAgent  # or codex.CodexAgent
+      params:
+        claude_model: haiku        # codex: codex_model; empty = the CLI's default
+        probe_mode: harness        # answer probes with the CLI itself
+        timeout_s: 900             # per invocation; a timed-out turn fails loudly
+```
+
+How a CLI agent connects to the run:
+
+- **Tools.** The CLI runs in another process, so it cannot call the runner's in-memory
+  backends directly. The runner hosts an **MCP tool server** (MCP over HTTP on
+  loopback), and each CLI agent is configured with it as its only MCP server. Each
+  agent has its own random bearer token, passed in the `SILISOCS_MCP_TOKEN`
+  environment variable, never on the command line. Every tool call goes through that
+  agent's Tool Bridge, exactly as for Hermes: catalog, flow filter, actor injection,
+  `action_events.jsonl`. Outside a turn the agent is offered no tools.
+- **Tools.** By default an agent can do nothing but call silisocs tools. Claude Code
+  runs with `--tools ""`, `--strict-mcp-config` and `--permission-mode dontAsk`. Codex
+  runs with a `read-only` shell sandbox, `approval_policy = "never"`, and its shell, web
+  search, sub-agent, app-connector, plugin and memory tools disabled. Two params open
+  this up, per class:
+    - `builtin_tools` re-enables the CLI's own tools. Claude Code takes tool names
+      (`[Read, Bash]`, each pre-approved) or Claude Code permission rules that narrow a
+      tool (`Bash(git *)`, `WebFetch(domain:arxiv.org)`: the tool is enabled, only the
+      matching uses are allowed), or `[default]` for all of them, which also needs
+      `permission_mode: bypassPermissions`. Codex takes `shell`, `web_search` and
+      `multi_agent`, or `[default]` for all three; pair `shell` with
+      `shell_sandbox: workspace-write`. Codex's app connectors and plugins stay off, because
+      they reach your own accounts. An agent with such tools is told, in its operating
+      instructions, that they are for its own work and change nothing in the
+      environment: only the silisocs tools act in it.
+    - `mcp_servers` adds MCP servers, in the CLI's own config shape (Claude's
+      `mcpServers` entries, Codex's `mcp_servers` tables). Claude pre-approves their
+      tools.
+  Built-in and extra MCP tools act outside the simulated world: they never pass through
+  the Tool Bridge, so they are not in `action_events.jsonl`, but the turn transcript
+  records them. Give such agents a [sandbox](#sandboxes).
+- **Only their own instructions.** Each agent runs in its own directory,
+  `<output_dir>/harness_workspaces/<agent>/`, and its composed persona plus operating
+  instructions are the only instructions it gets. Without care, both CLIs would also
+  load instruction files from every parent directory, so a run inside a repository
+  would hand every agent that repository's `CLAUDE.md` or `AGENTS.md`. Claude Code gets
+  its persona appended to its system prompt (`persona.md`, via
+  `--append-system-prompt-file`), with `CLAUDE.md`/`AGENTS.md` discovery and
+  auto-memory switched off, and `--setting-sources project` plus
+  `--disable-slash-commands` keep your settings, hooks, plugins and skills out. Codex
+  reads the workspace's `AGENTS.md` only (`project_root_markers = []`) and ignores your
+  `config.toml`. Codex always reads `$CODEX_HOME/AGENTS.md` and your own skills, so
+  a Codex agent refuses to start when its Codex home holds either. Point `codex_home`
+  at a clean Codex home, logged in once with `CODEX_HOME=<dir> codex login`. Codex's
+  own bundled system skills stay, as part of the CLI as shipped.
+- **Memory.** The CLI keeps its own session, and every turn resumes it. Right after a
+  checkpoint is taken, or after a restore, the next turn **forks** the session. So a
+  checkpointed session is never written to again, and a resumed or branched run
+  continues from exactly the checkpointed conversation. Claude Code forks with
+  `--fork-session`. Codex forks through one `thread/fork` request to a short-lived
+  `codex app-server`. The session transcripts live in the CLI's own store
+  (`~/.claude`, `~/.codex`), so restore a checkpoint on the machine that wrote it.
+- **Probes.** With `probe_mode: harness` a probe runs on a fork of the session, so it
+  never enters the agent's memory, and with no tools bound, so it cannot act.
+- **Telemetry.** The CLI's model calls do not pass through the Model Proxy. Each
+  invocation's reported usage is booked into `llm_usage` under `claude:<model>` or
+  `codex:<model>`, as one call per invocation. Each `turn_completed` row in
+  `harness_events.jsonl` carries the CLI's per-model usage and a `transcript`: its
+  messages, tool uses and tool results, including built-in tools that never reach the
+  Tool Bridge.
+
+| Param | Claude Code | Codex | Meaning |
+|---|---|---|---|
+| `claude_model` / `codex_model` | ✓ | ✓ | The CLI's model; empty uses its default |
+| `builtin_tools` | tool names or permission rules (`Bash(git *)`), or `[default]` | `shell`, `web_search`, `multi_agent`, or `[default]` | The CLI's own tools to keep (default none) |
+| `permission_mode` | `dontAsk` | | Claude Code permission mode |
+| `mcp_servers` | ✓ | ✓ | Extra MCP servers, in the CLI's config shape |
+| `sandbox` | ✓ | ✓ | A process sandbox around every CLI run: `bwrap` / `srt` / `docker` [slot](#sandboxes) |
+| `shell_sandbox` | | `read-only` | Codex's own sandbox mode for its shell tool |
+| `codex_home` | | ✓ | A clean `CODEX_HOME` for the agents |
+| `executable` | ✓ | ✓ | The CLI program (default `claude` / `codex`) |
+| `command_prefix` | ✓ | ✓ | A wrapper you manage yourself (outermost when `sandbox` is also set) |
+| `extra_args` | ✓ | ✓ | Extra CLI arguments, appended verbatim |
+| `timeout_s` | ✓ | ✓ | Per-invocation timeout (default 900) |
+
+A failed invocation raises: a non-zero exit, an error result, the tool server not
+connected, or a timeout. The engine isolates and counts that agent turn like any failed
+turn.
+
+### Sandboxes
+
+Giving agents real built-in tools means giving them a shell and a file system. The
+CLIs' own sandboxes are not enough for that: they confine shell commands, but Claude
+Code's file tools and every MCP server run outside them. The `sandbox` param wraps the
+whole CLI *process*, per agent, and owns its lifecycle. It is a
+[slot](configuration.md#slots) with three built-ins (or a `class_path` to your own
+`silisocs.agents.harness.sandbox.Sandbox` subclass):
+
+```yaml
+params:
+  builtin_tools: [Bash, Read, Write]
+  permission_mode: bypassPermissions   # Claude Code: let the tools run; the sandbox is the guard
+  sandbox:
+    built_in: bwrap                    # bwrap | srt | docker
+    params: {}
+```
+
+| Built-in | Where | What it isolates | Needs |
+|---|---|---|---|
+| `bwrap` | Linux, no privileges | The host is read-only, `/tmp` is private, and the user's home is replaced by a per-agent home at `<workspace>/.home` (sessions, config and caches persist across turns, never shared between agents or with you). The CLI's install and its login file are mounted back in read-only. Network: the host's. Params: `ro_binds`, `rw_binds` (extra host paths, same path inside), `private_tmp`, `unshare_pid` | `bubblewrap` |
+| `srt` | macOS, Linux, Windows | Anthropic's [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime): Seatbelt / bubblewrap / WFP plus a **network allowlist**. Each agent gets a settings file in its workspace allowing the CLI's model API, the run's MCP tool server and `allowed_domains`; writes are allowed in the workspace, the CLI's state paths and `allow_write`; `deny_read` hides `~/.ssh`, `~/.aws`, `~/.gnupg` by default | `npm i -g @anthropic-ai/sandbox-runtime` (Linux: also `bubblewrap`, `socat`) |
+| `docker` | Anywhere Docker runs (the Windows answer) | One container per agent, started at run start and removed at run end; each turn is a `docker exec`. Params: `image` (must have the CLI installed), `network` (`host` default), `home` (the container user's home, where the login file is mounted read-only), `mounts` (`-v` specs), `env` (extra variables to pass), `run_args` (`--memory 2g`), `mcp_host` | Docker |
+
+What a sandbox does **not** replace: the agent's login. Each CLI needs its login file
+inside the sandbox, mounted read-only, and an agent with a shell can read it. With
+`srt` the allowlist at least keeps it from going anywhere but the CLI's own API. A CLI
+that refreshes its login token cannot write the refreshed token back through a
+read-only mount; a very long run may need `rw_binds` for that file.
+
+With `docker` off the host network (`network: bridge`, which is what Docker Desktop on
+macOS and Windows gives you), the run's MCP tool server listens on every interface
+instead of loopback (the per-agent bearer tokens still guard it) and the container is
+pointed at `host.docker.internal`. Codex agents under any sandbox skip the host-home
+check: the sandbox's home is theirs (under `bwrap`, an empty one with only the login
+file mounted in).
+
+`command_prefix` is the manual alternative, for a container or wrapper you manage
+yourself. Any wrapper works; `{agent}` and `{workspace}` are filled per agent, and the
+prefix is outermost when both are set:
+
+```yaml
+params:
+  command_prefix: [docker, exec, -i, -e, SILISOCS_MCP_TOKEN, -w, "{workspace}", "silisocs-{agent}"]
+```
+
+Such containers are yours to start before the run: each must have the CLI installed
+and logged in, mount the run's output directory at the same path, reach the host's
+loopback (`--network host`), and stay alive for the run so each agent's files persist
+across turns. Pass the environment the CLI needs: `SILISOCS_MCP_TOKEN` always, and for
+Claude Code also `CLAUDE_CODE_DISABLE_CLAUDE_MDS` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY`.
+
+### Swarms: many agents, each in its own sandbox
+
+A swarm is a persona class with `count: N`, a sandbox, and the
+[`autonomous` step strategy](configuration.md#autonomous-episodes) so the agents run
+concurrently at their own pace instead of in lockstep turns:
+
+```yaml
+agents:
+  persona_pipeline:
+    classes:
+      coder:
+        count: 50
+        class_path: silisocs.agents.harness.claude_code.ClaudeCodeAgent
+        params:
+          builtin_tools: [Bash, Read, Write]
+          permission_mode: bypassPermissions
+          sandbox: {built_in: bwrap}
+sim:
+  max_concurrent_actions: 50          # CLI processes in flight at once
+  engine:
+    step:
+      built_in: autonomous
+      params:
+        actions_per_agent: 10          # an episode ends when every agent has committed 10 actions
+        episode_seconds: 1800          # ...or after 30 minutes, whichever comes first
+```
+
+Every agent's process runs in its own sandbox with its own home and workspace under
+`<output_dir>/harness_workspaces/<agent>/`, acts only through its Tool Bridge, and is
+tracked like any agent: `action_events.jsonl`, `harness_events.jsonl` (every tool call
+and the turn transcripts), `llm_usage`, checkpoints at every episode boundary. One CLI
+process per in-flight agent is the resource to plan for (`max_concurrent_actions`,
+your account's rate limits, and a shared machine's process and memory caps).
+
+### A fixed environment plus side tools
+
+The common study shape: the agents' *task* is to act in an environment you designed (a
+backend's `@app_action` functions, offered as the silisocs tools), and they also get a
+terminal and some web access to work with. Three params draw the line:
+
+```yaml
+params:
+  builtin_tools:
+    - Read
+    - Write
+    - Bash(python *)                   # a shell, but only python invocations
+    - WebFetch(domain:arxiv.org)       # fetch pages from one site
+    - WebSearch
+  sandbox:
+    built_in: srt                      # the process can reach only these hosts
+    params: {allowed_domains: [arxiv.org, "*.arxiv.org"]}
+```
+
+The environment's actions are the only thing that changes the world and the only thing
+in `action_events.jsonl`; what the agent does with its side tools is in the turn
+transcript (`harness_events.jsonl`), and its operating instructions say so. Permission
+rules limit what the CLI will run; the sandbox limits what the process can reach
+regardless. One caveat: Claude Code's `WebSearch` runs on Anthropic's side, so a network
+allowlist does not narrow it; leave it out of `builtin_tools` when the web must be
+limited to listed sites.
 
 ## Probes
 
@@ -214,18 +428,29 @@ registered tool exactly as Hermes does. No live Hermes test runs in CI.
 ### OpenClaw (not yet runnable)
 
 `OpenClawAgent` resolves as a class path but **raises at construction**: the live path —
-the gateway process lifecycle, its WebSocket client, and an MCP transport the gateway can
-reach — is not implemented. (A gateway-spawned stdio MCP server would be a separate
-process that cannot see the runner's in-memory backends, so the transport has to be an
-MCP-over-HTTP server hosted inside the runner, authenticated per agent.) What exists and
-is unit-tested is the transport-free core: `OpenClawAdapter`'s turn logic against an
-injected `agent_call`, the MCP JSON-RPC tool routing, and `openclaw.json` / workspace
-generation.
+the gateway process lifecycle and its WebSocket client — is not implemented. The gateway
+would reach the backends through the run's MCP tool server, which the coding-agent CLIs
+already use. What exists and is unit-tested is `OpenClawAdapter`'s turn logic against an
+injected `agent_call`, and `openclaw.json` / workspace generation.
+
+### Claude Code and Codex
+
+Install the CLI and log in once; the agents use that login. `silisocs doctor` reports
+whether each CLI is on the `PATH`.
+
+```bash
+npm install -g @anthropic-ai/claude-code && claude      # log in once
+npm install -g @openai/codex && codex login
+```
 
 !!! note "Test boundary"
     The deterministic core (Tool Bridge, agent/probe/checkpoint contract, Model Proxy,
     GM integration) is unit-tested with the dependency-free `FakeHarnessAgent`; the
-    Hermes adapter with a fake `AIAgent`. Nothing runs against a real harness in CI.
+    Hermes adapter with a fake `AIAgent`; the Claude Code and Codex adapters and the MCP
+    tool server with a stand-in CLI that speaks their headless contracts over real HTTP.
+    Nothing runs against a real harness in CI. The opt-in live test runs real CLI agents
+    (it spends the CLIs' accounts):
+    `SILISOCS_LIVE_HARNESS=claude,codex uv run pytest -m llm_e2e tests/e2e/test_harness_cli_live.py`.
 
 ## Writing your own harness adapter
 

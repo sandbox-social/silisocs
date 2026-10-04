@@ -23,9 +23,12 @@ from dotenv import find_dotenv, load_dotenv
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.agents.harness.runtime import (
+    HARNESS_WORKSPACES_DIR,
     PromptProxyLogger,
+    harness_adapter_closers,
     harness_usage_models,
     setup_harness_proxy,
+    setup_harness_tool_server,
 )
 from silisocs.agents.memory import build_memory_policy
 from silisocs.evaluations.probes.deployment import DefaultProbeRunner
@@ -240,7 +243,7 @@ def _build_and_run(
     )
 
     runtime = _construct_runtime(cfg, run, instances, object_to_model, teardown)
-    _attach_harness_proxy(runtime, prompts_file, teardown)
+    _attach_harness_runtime(runtime, output_dir, prompts_file, teardown)
     _attach_probe_runner(cfg, sim_engine, output_dir)
     _attach_run_control(cfg, sim_engine, output_dir, teardown)
 
@@ -381,20 +384,30 @@ def _share_agent_names(models: dict[str, Any], agent_names: list[str]) -> None:
             built_model.set_agent_roster(list(agent_names))
 
 
-def _attach_harness_proxy(
-    runtime: _Runtime, prompts_file: str, teardown: contextlib.ExitStack
+def _attach_harness_runtime(
+    runtime: _Runtime, output_dir: str, prompts_file: str, teardown: contextlib.ExitStack
 ) -> None:
-    """Start the harness Model Proxy when the run has harness agents.
+    """Start the harness Model Proxy (and MCP tool server) when the run has harness agents.
 
     One telemetry plane for harness + native model calls: the proxy binds each
     harness agent to a per-agent routing token, and its usage accumulators fold
-    into the unified ``llm_usage`` summary.
+    into the unified ``llm_usage`` summary. Out-of-process harnesses (coding-agent
+    CLIs) act through the run's MCP tool server, from workspaces under the output.
     """
     harness_proxy = setup_harness_proxy(
         runtime.objects.agents, prompt_logger=PromptProxyLogger(prompts_file)
     )
     if harness_proxy is not None:
         teardown.callback(harness_proxy.stop)
+    tool_server = setup_harness_tool_server(
+        runtime.objects.agents,
+        proxy=harness_proxy,
+        workspace_root=Path(output_dir) / HARNESS_WORKSPACES_DIR,
+    )
+    if tool_server is not None:
+        teardown.callback(tool_server.stop)
+    for closer in harness_adapter_closers(runtime.objects.agents):
+        teardown.callback(closer)  # a sandbox's lifecycle (containers) ends with the run
     for usage_model in harness_usage_models(harness_proxy):
         runtime.models[f"harness::{usage_model.model_name}"] = usage_model
 

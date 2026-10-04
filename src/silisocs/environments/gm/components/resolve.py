@@ -39,6 +39,7 @@ __all__ = [
     "PARSE_FAILURE_COUNTER",
     "GenericActionResolveComponent",
     "ToolCallingResolveComponent",
+    "execute_tool_calls",
 ]
 
 
@@ -154,57 +155,70 @@ class ToolCallingResolveComponent(_BaseResolveComponent):
         """Handle typed tool calls from an agent."""
         if not isinstance(action, ActionOutput) or action.output_type != OutputType.TOOL_CALLS:
             raise TypeError("ToolCallingResolveComponent requires ActionOutput.TOOL_CALLS.")
-        tool_calls = [(call.name, dict(call.arguments)) for call in action.tool_calls]
-        if not tool_calls:
-            raise ValueError("TOOL_CALLS action output must include at least one tool call.")
+        return execute_tool_calls(self, self.backend, active_agent, action)
 
-        # Two passes (order-preserving): validate every call first — raising on a
-        # forbidden actor arg BEFORE any backend side effect — then dispatch the
-        # allowed calls. This keeps a multi-tool batch atomic, so a forbidden call
-        # later in the batch cannot leave earlier calls partially committed.
-        plans: list[tuple[str, Any]] = []  # ("reject", message) | ("call", (name, payload))
-        for tool_name, arguments in tool_calls:
-            if not self.action_allowed(active_agent, tool_name):
-                plans.append(("reject", self.reject_filtered_action(active_agent, tool_name)))
-                continue
-            payload = dict(arguments)
-            provided_actor_args = sorted(set(payload) & RUNTIME_OWNED_ACTION_PARAMS)
-            if provided_actor_args:
-                raise ValueError(
-                    "Agent tool calls must not include runtime-owned actor arguments: "
-                    + ", ".join(provided_actor_args)
-                )
-            if self._action_has_parameter(tool_name, RUNTIME_AGENT_PARAM):
-                payload[RUNTIME_AGENT_PARAM] = active_agent
-            plans.append(("call", (tool_name, payload)))
 
-        # Dispatch each planned call, tracking how many COMMITTED a backend change
-        # (validated + executed without error) vs how many were merely attempted, so
-        # a committed-counting turn policy can tell an accepted action from a rejected
-        # or failed one. Rejects are attempted-not-committed. A duck-typed backend that
-        # implements only invoke_action_with_kwargs (not the detailed seam) can't report
-        # commit outcomes -> committed stays None (policy falls back to emitted counting).
-        detailed = getattr(self.backend, "invoke_action_detailed", None)
-        detailed = detailed if callable(detailed) else None
-        results: list[str] = []
-        committed: int | None = 0 if detailed is not None else None
-        for kind, value in plans:
-            if kind == "reject":
-                results.append(str(value))
-                continue
-            tool_name, payload = value
-            if detailed is not None:
-                ok, result = detailed(tool_name, payload)
-                committed = (committed or 0) + int(bool(ok))
-            else:
-                result = self.backend.invoke_action_with_kwargs(tool_name, payload)
-            results.append(str(result))
-        return ResolveReport(
-            "\n".join(result for result in results if result),
-            committed=committed,
-            attempted=len(plans),
-            finished=any(is_finish_token(name) for name, _ in tool_calls),
-        )
+def execute_tool_calls(
+    resolver: ResolveComponent, backend: Any, agent_name: str, action: ActionOutput
+) -> ResolveReport:
+    """Execute ``action``'s typed tool calls on ``backend`` as ``agent_name``.
+
+    The one tool-call execution path: the ``tool_calling`` resolver runs agent calls
+    through it, and the game master runs any typed call (a seed post, an injected
+    action) through it when the agent's resolver reads text only. ``resolver``
+    supplies the per-flow action filter.
+    """
+    tool_calls = [(call.name, dict(call.arguments)) for call in action.tool_calls]
+    if not tool_calls:
+        raise ValueError("TOOL_CALLS action output must include at least one tool call.")
+
+    # Two passes (order-preserving): validate every call first — raising on a
+    # forbidden actor arg BEFORE any backend side effect — then dispatch the
+    # allowed calls. This keeps a multi-tool batch atomic, so a forbidden call
+    # later in the batch cannot leave earlier calls partially committed.
+    plans: list[tuple[str, Any]] = []  # ("reject", message) | ("call", (name, payload))
+    for tool_name, arguments in tool_calls:
+        if not resolver.action_allowed(agent_name, tool_name):
+            plans.append(("reject", resolver.reject_filtered_action(agent_name, tool_name)))
+            continue
+        payload = dict(arguments)
+        provided_actor_args = sorted(set(payload) & RUNTIME_OWNED_ACTION_PARAMS)
+        if provided_actor_args:
+            raise ValueError(
+                "Agent tool calls must not include runtime-owned actor arguments: "
+                + ", ".join(provided_actor_args)
+            )
+        if backend.action_accepts_param(tool_name, RUNTIME_AGENT_PARAM):
+            payload[RUNTIME_AGENT_PARAM] = agent_name
+        plans.append(("call", (tool_name, payload)))
+
+    # Dispatch each planned call, tracking how many COMMITTED a backend change
+    # (validated + executed without error) vs how many were merely attempted, so
+    # a committed-counting turn policy can tell an accepted action from a rejected
+    # or failed one. Rejects are attempted-not-committed. A duck-typed backend that
+    # implements only invoke_action_with_kwargs (not the detailed seam) can't report
+    # commit outcomes -> committed stays None (policy falls back to emitted counting).
+    detailed = getattr(backend, "invoke_action_detailed", None)
+    detailed = detailed if callable(detailed) else None
+    results: list[str] = []
+    committed: int | None = 0 if detailed is not None else None
+    for kind, value in plans:
+        if kind == "reject":
+            results.append(str(value))
+            continue
+        tool_name, payload = value
+        if detailed is not None:
+            ok, result = detailed(tool_name, payload)
+            committed = (committed or 0) + int(bool(ok))
+        else:
+            result = backend.invoke_action_with_kwargs(tool_name, payload)
+        results.append(str(result))
+    return ResolveReport(
+        "\n".join(result for result in results if result),
+        committed=committed,
+        attempted=len(plans),
+        finished=any(is_finish_token(name) for name, _ in tool_calls),
+    )
 
 
 # Moved to the social layer (the ACTION TYPE format is the social custom mode).

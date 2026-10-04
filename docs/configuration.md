@@ -79,6 +79,7 @@ The slots, and where each is documented:
 | `sim.engine.step` | `StepStrategy` | [Engine and Runtime](#engine-and-runtime) |
 | `sim.engine.turn_policy` (+ `flow_turn_policies`, `gm_turn_policies`) | `TurnPolicy` | [Engine Turn Policies](#engine-turn-policies) |
 | `sim.engine.participation` | `ParticipationPolicy` | [Social Setup and Participation](#social-setup-and-participation) |
+| `agents.persona_pipeline.classes.<class>.params.sandbox` (CLI harness agents) | `Sandbox` | [Harness Agents → Sandboxes](harness_agents.md#sandboxes) |
 | `sim.engine.control` | controller | [Interactive Stepping](#interactive-stepping) |
 | `sim.checkpoint.save` | `CheckpointSaveStrategy` | [Engine and Runtime](#engine-and-runtime) |
 | `sim.checkpoint.restore` | `CheckpointRestoreStrategy` | [Checkpoint Restore](#checkpoint-restore) |
@@ -290,7 +291,7 @@ live in `sim.llm`, and they have opposite rules:
 | `sim.checkpoint.save.built_in` | `monolithic_json` | On-disk checkpoint layout: `monolithic_json` (one JSON per step, the long-standing format) or `sharded` (a `step_N_checkpoint.json` manifest + NDJSON object shards + raw SQLite sidecar `.db` files with sha256; `params.objects_per_shard`, default 500). Restore reads both layouts transparently; `class_path` accepts a custom `CheckpointSaveStrategy` |
 | `sim.checkpoint.restore.built_in` | `social_action_event_replay` | Checkpoint restore strategy when `source_run` is set |
 | `sim.telemetry.record_active_agent_names` | `false` | Retain each episode's active-agent *name list* in `sim_metrics.json` (kept in memory for the whole run — O(active × steps)). Counts (`active_agents`) are always recorded |
-| `sim.engine.step.built_in` | `base` | Engine step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, or `multi_gm_staged`. The three `multi_gm*` strategies select the flow-chain traversal mode: `multi_gm` (concurrent, default — flows advance as independent pipelines, serializing only when two flows touch the same GM), `multi_gm_serial` (legacy row-major — each flow runs its full GM chain to completion before the next), `multi_gm_staged` (column-major with a global per-stage barrier — all flows advance one stage at a time). A `class_path` strategy is built the same way: the engine-level keys (`agent_to_flow`, `gm_turn_policies`, `gm_concurrency_caps`) are consumed by the engine, and `flow_order`, `flow_turn_policies` (as built turn policies), `flow_chains`, and `seed` are passed only when its constructor declares them; every other key is its own strict param |
+| `sim.engine.step.built_in` | `base` | Engine step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, `multi_gm_staged`, or `autonomous` (agents free-run concurrently until an action budget or deadline ends the episode; see [Autonomous episodes](#autonomous-episodes)). The three `multi_gm*` strategies select the flow-chain traversal mode: `multi_gm` (concurrent, default — flows advance as independent pipelines, serializing only when two flows touch the same GM), `multi_gm_serial` (legacy row-major — each flow runs its full GM chain to completion before the next), `multi_gm_staged` (column-major with a global per-stage barrier — all flows advance one stage at a time). A `class_path` strategy is built the same way: the engine-level keys (`agent_to_flow`, `gm_turn_policies`, `gm_concurrency_caps`) are consumed by the engine, and `flow_order`, `flow_turn_policies` (as built turn policies), `flow_chains`, and `seed` are passed only when its constructor declares them; every other key is its own strict param |
 | `sim.engine.step.params.gm_turn_policies` | `{}` | Per-GM turn policy overrides keyed by GM name, each value a turn-policy [slot](#slots); applies under any step mode and is resolved per batch by GM name |
 | `sim.engine.step.params.gm_concurrency_caps` | `{}` | Per-GM concurrency caps (`{gm_name: int}`); caps how many of that GM's agent turns run at once via a per-GM semaphore. Effective per-GM limit = `min(cap, sim.max_concurrent_actions)`; empty map = the global cap governs every GM. Applies under any step mode |
 | `sim.engine.turn_policy.built_in` | `single_action` | Global turn policy — how many actions an agent takes per step: `single_action`, `fixed_count`, or `open_ended` |
@@ -2012,6 +2013,70 @@ sim:
 
 `sequential` uses the same GM actor selection as `base`, but executes each
 selected agent in its own batch so turns are strictly ordered.
+
+### Autonomous episodes
+
+```yaml
+sim:
+  engine:
+    step:
+      built_in: autonomous
+      params:
+        actions_per_agent: 5         # committed actions per agent per episode (null = unbounded)
+        actions_per_episode: null    # a budget the whole world shares (null = none)
+        episode_seconds: null        # wall-clock cap on an episode (null = none)
+        max_acts_per_agent: null     # act() calls per agent per episode; default 4 x the budget
+        flow_actions_per_agent: {}   # per-flow override of actions_per_agent (null = unbounded)
+        budget_notice: true          # tell each agent its remaining budget before every act
+```
+
+Every other step strategy runs an episode as one scheduled turn per agent, with the
+turn policy deciding how many actions a turn takes. `autonomous` drops the lockstep:
+every active agent is launched at once and runs its own observe → act → observe loop
+at its own pace, with no barrier between agents, until the episode's end condition
+stops it. An episode ends when **every** agent has stopped, and the loop then does
+what it does at every episode boundary — probes, interventions, the checkpoint, the
+interactive gate — on a quiescent world. The knobs set the level of control:
+
+- **Full autonomy.** One big episode: `num_steps: 1` with a large `actions_per_agent`
+  or an `episode_seconds` deadline. Agents interact freely, and the run pauses once,
+  at the end.
+- **Checkpointed autonomy.** Small budgets and many steps: agents free-run between
+  pauses, each pause is a checkpoint (and a probe anchor, and an intervention
+  boundary), and a resumed or branched run picks up from exactly that pause.
+- **Holding agents.** The participation filter still applies per episode, so
+  `ban_agents` at one step and `unban_agents` at a later one hold those agents through
+  the episodes in between while the rest run on. Likewise `flow_actions_per_agent`
+  budgets one role tightly and leaves another unbounded (`null`).
+
+Budget semantics: `actions_per_agent` and `actions_per_episode` count **committed**
+actions (reads and the `FINISHED` control action do not count; a world budget is
+first come, first served). For harness agents the budget is exact: the engine binds
+it onto each turn's Tool Bridge, which reserves one action per committed call and
+answers a call past the budget with a message telling the agent to end its turn
+(logged in `harness_events.jsonl` as `tool_failed` / `budget-exhausted`, not counted as
+a `harness_tool_failures` failure). A native agent is told its remaining budget as an
+observation before each action and is stopped between actions; a multi-action
+tool-calling turn may overshoot by what it emitted in that one call. An agent that
+emits nothing (`SKIP`) or `FINISHED` rests until the next episode (`FINISHED` stays in
+the catalog, as under `open_ended`). `max_acts_per_agent` caps the `act()` calls an
+agent gets per episode whatever it commits, so an agent that keeps emitting invalid
+actions cannot spin; when no action budget is set it defaults to 100. At least one of
+the four end conditions must be set. `actions_per_episode` with `episode_seconds` is a
+soft deadline: an action in flight completes.
+
+What is **not** consulted: `sim.engine.turn_policy`, `gm_turn_policies`,
+`flow_turn_policies` and a `set_turn_policy` intervention — the agent loop is the
+turn. `max_concurrent_actions` and `gm_concurrency_caps` still bound how many agents
+run at once, and a failing agent is isolated and counted like any failed turn.
+`autonomous` runs on one game master; it does not route flow chains.
+
+Tracking: every action lands in `action_events.jsonl` and every harness call in
+`harness_events.jsonl`, stamped with the episode. Each episode's `action_phase` in
+`sim_metrics.json` carries an `autonomous` block — `acts`, `committed`,
+`acts_by_agent`, `ended` (why each agent stopped: `budget`, `deadline`, `rested`,
+`act_cap`, `failed`) and `elapsed_s` — and `run_events.jsonl` gets an
+`autonomous_episode` row per episode for live observers.
 
 ---
 

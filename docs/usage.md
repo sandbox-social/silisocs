@@ -1103,6 +1103,9 @@ The runtime now includes direct engine step strategies:
 - `sim.engine.step.built_in: multi_gm` / `multi_gm_serial` / `multi_gm_staged`:
   flow-aware execution with multi-GM routing; the three variants select the
   flow-chain traversal mode (see below).
+- `sim.engine.step.built_in: autonomous`: agents free-run concurrently, each at its
+  own pace, until an action budget or deadline ends the episode
+  ([configuration.md → Autonomous episodes](configuration.md#autonomous-episodes)).
 
 For the `multi_gm*` strategies, all configured Game Masters update once at the
 start of each episode step, before flow routing and actor selection. Flow chains

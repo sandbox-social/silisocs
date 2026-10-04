@@ -20,6 +20,7 @@ from silisocs.runtime.configuration.validation import ENGINE_STEP_PARAM_KEYS
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.interventions import InterventionSchedule
 from silisocs.simulation_engines.policies.factory import (
+    STEP_STRATEGY_BUILT_INS,
     build_flow_turn_policies,
     build_gm_concurrency_caps,
     build_gm_turn_policies,
@@ -29,14 +30,7 @@ from silisocs.simulation_engines.policies.factory import (
 )
 from silisocs.simulation_engines.policies.loops import FixedStepsLoopStrategy
 from silisocs.simulation_engines.policies.routers import BranchSpec
-from silisocs.simulation_engines.policies.steps import (
-    BaseStepStrategy,
-    FlowStepStrategy,
-    MultiGMSerialStepStrategy,
-    MultiGMStagedStepStrategy,
-    MultiGMStepStrategy,
-    SequentialStepStrategy,
-)
+from silisocs.simulation_engines.policies.steps import BaseStepStrategy
 from silisocs.simulation_engines.recorders import DefaultEngineRecorder
 from silisocs.simulation_engines.worker_cap import resolve_configured_worker_cap
 
@@ -69,21 +63,8 @@ _LOOP_STRATEGIES: dict[str, type[Any]] = {
 }
 
 
-# Step built-ins. The multi-GM ones route by flow chain: the default ``multi_gm``
-# is the concurrent (independent-pipeline) traversal; ``multi_gm_serial`` is the
-# legacy row-major one and ``multi_gm_staged`` runs a global per-stage barrier
-# (column-major, supports empty/idle slots).
-_STEP_STRATEGY_TYPES: tuple[type[Any], ...] = (
-    BaseStepStrategy,
-    SequentialStepStrategy,
-    FlowStepStrategy,
-    MultiGMStepStrategy,
-    MultiGMSerialStepStrategy,
-    MultiGMStagedStepStrategy,
-)
-_STEP_STRATEGIES: dict[str, type[Any]] = {
-    str(strategy.name): strategy for strategy in _STEP_STRATEGY_TYPES
-}
+# Step built-ins live beside the other policy registries (``policies/factory.py``).
+_STEP_STRATEGIES: Mapping[str, type[Any]] = STEP_STRATEGY_BUILT_INS
 
 
 def engine_strategy_built_ins() -> dict[str, tuple[str, ...]]:

@@ -30,11 +30,18 @@ def _llm_server_url() -> str:
 def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
     conf_dir.mkdir(parents=True, exist_ok=True)
 
-    sim_yaml = textwrap.dedent(
+    # Scenario world/default.yaml REPLACES the base world group, so it re-declares
+    # the universal run params beside the setting.
+    world_yaml = textwrap.dedent(
         f"""
-        # @package sim
+        # @package _global_
         scenario_name: {scenario_name}
         jobname_format: "{scenario_name}_${{num_steps}}"
+        num_agents: 5
+        num_steps: 3
+        run_name: run1
+        seed: 1
+        output_dir: ""
 
         setting:
           name: Recsys E2E Setting
@@ -46,15 +53,12 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
           context: Validate pure recsys timeline retrieval with seeded startup posts.
 
         data: {{}}
-        candidates: {{}}
-        news_account: {{}}
-        partisan_types: []
         """
     ).strip()
 
     agent_yaml = textwrap.dedent(
         """
-        # @package agent
+        # @package agents
 
         persona_pipeline:
           defaults:
@@ -120,10 +124,6 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
         # @package env
 
         gm:
-          backend:
-            type: twitter_like
-            class_path: null
-            params: {}
           class_path: silisocs.environments.gm.game_master.ComponentGameMaster
           components:
             initialize:
@@ -150,8 +150,11 @@ def _write_scenario(conf_dir: Path, scenario_name: str) -> None:
         """
     ).strip()
 
-    (conf_dir / "sim.yaml").write_text(sim_yaml + "\n", encoding="utf-8")
-    (conf_dir / "agents.yaml").write_text(agent_yaml + "\n", encoding="utf-8")
+    (conf_dir / "world").mkdir()
+    (conf_dir / "world" / "default.yaml").write_text(world_yaml + "\n", encoding="utf-8")
+    # agents/default.yaml replaces the packaged agents group (its default `user` class).
+    (conf_dir / "agents").mkdir()
+    (conf_dir / "agents" / "default.yaml").write_text(agent_yaml + "\n", encoding="utf-8")
     (conf_dir / "eval.yaml").write_text(evals_yaml + "\n", encoding="utf-8")
     (conf_dir / "env.yaml").write_text(env_yaml + "\n", encoding="utf-8")
 

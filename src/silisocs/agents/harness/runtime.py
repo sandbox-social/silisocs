@@ -9,15 +9,28 @@ the agent to the proxy. The returned proxy's :meth:`usage_models` are added to t
 session stops the proxy in its teardown ``finally`` before writing metrics.
 
 Runs with no harness agents get ``None`` and no proxy thread ever starts.
+
+An out-of-process harness (a coding-agent CLI) also needs the run's MCP tool server:
+:func:`setup_harness_tool_server` starts one when any agent's adapter takes a process
+binding, and binds each such agent to it with its own token and workspace directory.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+from silisocs.agents.harness.adapter import HarnessProcessBinding, UsageRecorder
 from silisocs.agents.harness.base import HarnessAgent
-from silisocs.agents.harness.proxy import HarnessModelProxy
+from silisocs.agents.harness.cli import workspace_dirname
+from silisocs.agents.harness.mcp_server import McpToolServer
+from silisocs.agents.harness.proxy import HarnessModelProxy, UsageAccumulator
+from silisocs.agents.harness.sandbox import ANY_HOST, LOOPBACK
 from silisocs.runtime.language_models import LanguageModel
+
+# Where each out-of-process harness agent's workspace lives, under the run's output.
+HARNESS_WORKSPACES_DIR = "harness_workspaces"
 
 
 def _upstream_from_model(model: Any) -> dict[str, Any]:
@@ -67,6 +80,73 @@ def setup_harness_proxy(
         proxy.stop()  # the caller never receives the proxy, so it could not stop it
         raise
     return proxy
+
+
+def _usage_recorder(accumulator: UsageAccumulator) -> UsageRecorder:
+    def record(prompt_tokens: int, completion_tokens: int, phase: str) -> None:
+        accumulator.record_usage(prompt_tokens, completion_tokens, phase=phase)
+        accumulator.record_retry(0, success=True, phase=phase)
+
+    return record
+
+
+def setup_harness_tool_server(
+    agents: list[Any], *, proxy: HarnessModelProxy | None, workspace_root: str | Path
+) -> McpToolServer | None:
+    """Start the MCP tool server for out-of-process harness agents (``None`` if none).
+
+    An agent qualifies when its adapter exposes ``bind_process``. Each gets a bearer
+    token, a workspace at ``workspace_root/<agent>``, and a usage accumulator (created
+    now, so the run summary that reads the proxy's accumulators includes it).
+    """
+    process_agents = [
+        agent
+        for agent in agents
+        if isinstance(agent, HarnessAgent)
+        and callable(getattr(agent.adapter, "bind_process", None))
+    ]
+    if not process_agents:
+        return None
+    if proxy is None:
+        raise RuntimeError("Out-of-process harness agents need the run's Model Proxy.")
+    workspaces = {
+        agent.name: Path(workspace_root) / workspace_dirname(agent.name) for agent in process_agents
+    }
+    if len(set(workspaces.values())) != len(workspaces):
+        raise ValueError(
+            f"Harness agent names collide as workspace directories: {sorted(workspaces)}."
+        )
+    # Loopback, unless an agent's sandbox (a container off the host network) can only
+    # reach the server on another interface; the per-agent bearer tokens still guard it.
+    hosts = {str(getattr(agent.adapter, "server_host", LOOPBACK)) for agent in process_agents}
+    server = McpToolServer(host=LOOPBACK if hosts <= {LOOPBACK} else ANY_HOST)
+    server.start()
+    try:
+        for agent in process_agents:
+            label = str(getattr(agent.adapter, "usage_label", "") or type(agent).__name__)
+            agent.bind_process(
+                HarnessProcessBinding(
+                    url=server.url,
+                    token=server.register_agent(agent.name),
+                    registry=server.registry,
+                    workspace=workspaces[agent.name],
+                    record_usage=_usage_recorder(proxy.accumulator_for(label)),
+                )
+            )
+    except BaseException:
+        server.stop()
+        raise
+    return server
+
+
+def harness_adapter_closers(agents: list[Any]) -> list[Callable[[], None]]:
+    """The ``close()`` of every harness adapter that has one (sandbox lifecycles)."""
+    return [
+        closer
+        for agent in agents
+        if isinstance(agent, HarnessAgent)
+        and callable(closer := getattr(agent.adapter, "close", None))
+    ]
 
 
 def harness_usage_models(proxy: HarnessModelProxy | None) -> list[Any]:

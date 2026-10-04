@@ -20,7 +20,7 @@ from silisocs.agents.harness.bridge import (
 )
 from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.agents.harness.hermes import HermesAgent
-from silisocs.agents.harness.mcp_server import OpenClawMcpTools
+from silisocs.agents.harness.mcp_server import McpTools
 from silisocs.agents.memory import BoundedMemory
 from silisocs.agents.native import NativeAgent
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, supported_kwargs
@@ -233,7 +233,7 @@ def test_registry_execute_parses_json_and_counts_and_logs_each_refusal_once() ->
 
 
 def test_mcp_refusal_without_a_surface_is_counted() -> None:
-    text, is_error = OpenClawMcpTools(SurfaceRegistry()).call_tool("Ghost", "post", {})
+    text, is_error = McpTools(SurfaceRegistry()).call_tool("Ghost", "post", {})
     assert is_error and "No active tool surface" in text
     assert _failures() == 1
 

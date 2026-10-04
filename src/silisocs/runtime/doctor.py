@@ -110,6 +110,24 @@ def _check_harnesses() -> None:
             "hermes: not importable — `pip install hermes-agent` to enable HermesAgent. "
             "See docs/harness_agents.md",
         )
+    for cli, agent in (("claude", "ClaudeCodeAgent"), ("codex", "CodexAgent")):
+        found = shutil.which(cli)
+        _line(
+            True if found else None,
+            f"{cli}: CLI {'found' if found else 'not found'} — "
+            f"{agent} {'ready (needs a logged-in CLI)' if found else 'unavailable'}",
+        )
+    sandboxes = {name: shutil.which(name) for name in ("bwrap", "srt", "docker")}
+    found_sandboxes = sorted(name for name, path in sandboxes.items() if path)
+    _line(
+        True if found_sandboxes else None,
+        "sandbox: "
+        + (
+            f"{', '.join(found_sandboxes)} available for CLI harness agents (params.sandbox)"
+            if found_sandboxes
+            else "none of bwrap / srt / docker found — CLI harness agents run unsandboxed"
+        ),
+    )
     node_bin = shutil.which("node")
     openclaw_bin = shutil.which("openclaw")
     _line(True if node_bin else None, f"openclaw: node {'found' if node_bin else 'not found'}")

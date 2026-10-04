@@ -270,6 +270,18 @@ class SchedulingMixin:
             selected.append((by_name[name], cast(ActionSpec, prompt_fn(name))))
         return selected
 
+    def fresh_turn_spec(self, game_master: Any, agent_name: str) -> ActionSpec:
+        """Public step-strategy API: a new ActionSpec for one more act by ``agent_name``.
+
+        For a turn policy that lets an agent act repeatedly within a step (the
+        ``autonomous`` loop): action-prompt components carry mutable state and a harness
+        spec carries a per-turn Tool Bridge, so the GM is asked again, under its lock,
+        instead of reusing the step's first spec.
+        """
+        prompt_fn = _ensure_gm_method(game_master, "action_prompt")
+        with self._gm_lock(game_master):
+            return cast(ActionSpec, prompt_fn(agent_name))
+
     # --- Branch routing (resolved when the flow's chain reaches the branch) ---
 
     def _resolve_branch(

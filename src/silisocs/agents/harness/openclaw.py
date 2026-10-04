@@ -12,9 +12,10 @@ surface into the shared :class:`SurfaceRegistry` so MCP calls route back to it, 
 collect results, snapshot the workspace) is unit-tested with a fake transport that
 simulates OpenClaw calling MCP tools.
 
-NOT YET BUILT: the live path — the gateway process lifecycle, the WebSocket client, and
-an MCP transport reachable from the gateway. :class:`OpenClawAgent` therefore refuses to
-build, so a run fails at construction instead of at its first turn.
+NOT YET BUILT: the live path — the gateway process lifecycle and the WebSocket client
+(the gateway would reach the backends through the run's
+:class:`~silisocs.agents.harness.mcp_server.McpToolServer`). :class:`OpenClawAgent`
+therefore refuses to build, so a run fails at construction instead of at its first turn.
 """
 
 from __future__ import annotations
@@ -140,9 +141,8 @@ class OpenClawAgent(HarnessAgent):
     """
 
     unavailable_reason: ClassVar[str] = (
-        "the OpenClaw gateway process, its WebSocket client, and an MCP transport "
-        "reachable from it are not implemented (only the transport-free turn logic in "
-        "OpenClawAdapter is)"
+        "the OpenClaw gateway process and its WebSocket client are not implemented "
+        "(OpenClawAdapter's turn logic and the run's MCP tool server are)"
     )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

@@ -18,11 +18,15 @@ import json
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Protocol
 
 from silisocs.agents.harness.types import ExecutedToolCall
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
-from silisocs.runtime.types import RUNTIME_AGENT_PARAM, RUNTIME_OWNED_ACTION_PARAMS
+from silisocs.runtime.types import (
+    FINISH_TOKENS,
+    RUNTIME_AGENT_PARAM,
+    RUNTIME_OWNED_ACTION_PARAMS,
+)
 
 HARNESS_TOOL_FAILURES_COUNTER = "harness_tool_failures"
 
@@ -34,6 +38,29 @@ EVENT_TURN_COMPLETED = "turn_completed"
 _RESERVED_ACTOR_ARGS = RUNTIME_OWNED_ACTION_PARAMS
 _RESULT_PREVIEW_CHARS = 500
 _NOT_COMMITTED = "not-committed"
+# The agent's action budget for the episode is spent (see ``ActionBudget``): neither a
+# Bridge refusal nor a backend decline, so it is logged but never counted as a failure.
+BUDGET_EXHAUSTED = "budget-exhausted"
+BUDGET_EXHAUSTED_MESSAGE = (
+    "Your action budget for this episode is spent: the world pauses here. Take no "
+    "further actions now and end your turn with your summary; you act again next episode."
+)
+
+
+class ActionBudget(Protocol):
+    """A per-agent action allowance the Tool Bridge enforces inside one harness turn.
+
+    The engine binds one onto the turn's surface (:meth:`ToolSurface.bind_budget`)
+    when an episode is defined by a number of actions (the ``autonomous`` step
+    strategy). ``acquire`` reserves one action and returns ``False`` when none is
+    left; ``release`` gives a reservation back when the call did not commit. Reads
+    (the backend's declared ``read_actions``) and the FINISHED control action never
+    draw on it.
+    """
+
+    def acquire(self) -> bool: ...
+
+    def release(self) -> None: ...
 
 
 def _preview(text: str) -> str:
@@ -61,10 +88,15 @@ class ToolSurface:
         self._harness_logger = harness_logger
         self._action_allowed = action_allowed
         self._executed: list[ExecutedToolCall] = []
+        self._budget: ActionBudget | None = None
 
     @property
     def agent_name(self) -> str:
         return self._agent_name
+
+    def bind_budget(self, budget: ActionBudget | None) -> None:
+        """Enforce ``budget`` on this turn's non-read actions (``None`` = unbounded)."""
+        self._budget = budget
 
     @property
     def executed(self) -> tuple[ExecutedToolCall, ...]:
@@ -127,7 +159,7 @@ class ToolSurface:
         return self._record(call)
 
     def _record(self, call: ExecutedToolCall) -> ExecutedToolCall:
-        if call.error and call.error != _NOT_COMMITTED:
+        if call.error and call.error not in (_NOT_COMMITTED, BUDGET_EXHAUSTED):
             SimMetricsCollector.get().increment_counter(HARNESS_TOOL_FAILURES_COUNTER)
         self._executed.append(call)
         self._log_event(call)
@@ -137,6 +169,35 @@ class ToolSurface:
         return self._action_allowed is None or self._action_allowed(self._agent_name, name)
 
     def _execute(self, name: str, arguments: dict[str, Any]) -> ExecutedToolCall:
+        refusal = self._refusal(name, arguments)
+        if refusal is not None:
+            return refusal
+        payload = dict(arguments)
+        if self._backend.action_accepts_param(name, RUNTIME_AGENT_PARAM):
+            payload[RUNTIME_AGENT_PARAM] = self._agent_name
+        budgeted = self._budget is not None and self._draws_on_budget(name)
+        if budgeted and not self._budget.acquire():  # type: ignore[union-attr]
+            return ExecutedToolCall(
+                name=name,
+                arguments=arguments,
+                ok=False,
+                error=BUDGET_EXHAUSTED,
+                result=BUDGET_EXHAUSTED_MESSAGE,
+            )
+        committed, result = self._backend.invoke_action_detailed(name, payload)
+        if budgeted and not committed:
+            self._budget.release()  # type: ignore[union-attr]
+        return ExecutedToolCall(
+            name=name,
+            arguments=arguments,
+            ok=bool(committed),
+            error="" if committed else _NOT_COMMITTED,
+            result=str(result),
+        )
+
+    def _refusal(self, name: str, arguments: dict[str, Any]) -> ExecutedToolCall | None:
+        """Why the Bridge refuses this call before it reaches the backend (``None`` = valid)."""
+
         def refused(error: str, result: str) -> ExecutedToolCall:
             return ExecutedToolCall(
                 name=name, arguments=arguments, ok=False, error=error, result=result
@@ -173,18 +234,11 @@ class ToolSurface:
                 + (f"; missing: {', '.join(missing)}" if missing else "")
                 + (f"; unexpected: {', '.join(unexpected)}" if unexpected else ""),
             )
+        return None
 
-        payload = dict(arguments)
-        if self._backend.action_accepts_param(name, RUNTIME_AGENT_PARAM):
-            payload[RUNTIME_AGENT_PARAM] = self._agent_name
-        committed, result = self._backend.invoke_action_detailed(name, payload)
-        return ExecutedToolCall(
-            name=name,
-            arguments=arguments,
-            ok=bool(committed),
-            error="" if committed else _NOT_COMMITTED,
-            result=str(result),
-        )
+    def _draws_on_budget(self, name: str) -> bool:
+        """Whether ``name`` is an action (not a declared read, not FINISHED)."""
+        return name.upper() not in FINISH_TOKENS and name not in self.read_actions()
 
     # ------------------------------------------------------------------ #
     # Telemetry

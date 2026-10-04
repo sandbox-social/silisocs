@@ -89,7 +89,9 @@ In the `multi_gm*` step modes, this same shape is applied across several Game
 Masters. How flow chains traverse their GMs is selected by
 `sim.engine.step.built_in`, which offers three multi-GM strategies — `multi_gm`
 (concurrent, default), `multi_gm_serial` (legacy row-major), and
-`multi_gm_staged` (column-major with a global per-stage barrier). The former
+`multi_gm_staged` (column-major with a global per-stage barrier); a fourth,
+`autonomous`, drops lockstep turns altogether (agents free-run until an action budget
+or deadline ends the episode; single GM). The former
 `sim.engine.step.params.chain_execution` knob has been removed (a config that
 still sets it raises a `ValueError` with a migration hint):
 

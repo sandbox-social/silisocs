@@ -358,9 +358,30 @@ def _validate_engine_slots(cfg: DictConfig) -> None:
                 "the default), 'multi_gm_serial' (legacy flow-by-flow), or 'multi_gm_staged' "
                 "(global per-stage barrier)."
             )
-        _assert_allowed_keys(cfg, "sim.engine.step.params", set(ENGINE_STEP_PARAM_KEYS))
+        _assert_allowed_keys(cfg, "sim.engine.step.params", _built_in_step_param_keys(cfg))
 
     _validate_gm_scoped_maps(cfg)
+
+
+def _built_in_step_param_keys(cfg: DictConfig) -> set[str]:
+    """The framework step keys plus the selected built-in strategy's own params.
+
+    A built-in strategy with its own knobs (``autonomous``: ``actions_per_agent``,
+    ...) declares them on its constructor; the strict build rejects a key it does not
+    declare, so this preflight only needs to let them through.
+    """
+    # Lazy: the engine layer is heavier than this validation module needs at import.
+    from silisocs.runtime.class_loading import supported_kwargs  # noqa: PLC0415
+    from silisocs.simulation_engines.policies.factory import step_strategy_class  # noqa: PLC0415
+
+    step_cfg = OmegaConf.select(cfg, "sim.engine.step")
+    slot: dict[str, Any] = {}
+    if isinstance(step_cfg, DictConfig):
+        materialized = OmegaConf.to_container(step_cfg, resolve=True)
+        if isinstance(materialized, Mapping):
+            slot = {str(key): value for key, value in materialized.items()}
+    declared = supported_kwargs(step_strategy_class(slot))
+    return set(ENGINE_STEP_PARAM_KEYS) | (declared or set())
 
 
 # Engine presets retired in the strategy-based refactor; a stale

@@ -74,10 +74,14 @@ class HarnessTurnResult:
     every call itself. ``usage`` is the harness's own token accounting when it reports
     any (``{}`` otherwise; the Model Proxy is the authoritative usage path — do not sum
     the two). ``finished`` says the harness turn ran to completion — the harness owns its
-    own loop, so a turn is one complete unit of work.
+    own loop, so a turn is one complete unit of work. ``transcript`` optionally records
+    the turn's own steps (the harness's messages and tool uses, including tools that
+    never reach the Tool Bridge); it is written to the turn's ``harness_events.jsonl``
+    row.
     """
 
     final_text: str = ""
     usage: Mapping[str, Any] = field(default_factory=dict)
     finished: bool = True
     raw: Any = None
+    transcript: tuple[Mapping[str, Any], ...] = ()

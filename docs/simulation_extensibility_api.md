@@ -472,7 +472,9 @@ Built-ins:
 - Loop policy: `fixed_steps`
 - Step policy: `base`, `sequential`, `flow`, `multi_gm` (concurrent chain
   batches), `multi_gm_serial` (legacy row-major chain traversal), `multi_gm_staged`
-  (column-major chain traversal behind a global per-stage barrier)
+  (column-major chain traversal behind a global per-stage barrier), `autonomous`
+  (agents free-run concurrently until an action budget or deadline; its per-agent
+  loop is a turn-policy object, so it composes `execute_chain_groups` unchanged)
 - Turn policy: `single_action`, `fixed_count`, `open_ended`
 - Branch router: `random` (`RandomChoiceRouter`, weighted pick, deterministic per
   `(seed, flow, step, agent)`), `agent_choice` (`AgentChoiceRouter` — asks each

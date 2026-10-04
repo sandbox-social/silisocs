@@ -28,7 +28,7 @@ from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.construction.specs import GameMasterConfig
 from silisocs.runtime.types import DEFAULT_FLOW_TAG
 from silisocs.simulation_engines.interventions.schedule import intervention_turn_policy_slots
-from silisocs.simulation_engines.policies.factory import turn_policy_class
+from silisocs.simulation_engines.policies.factory import step_strategy_class, turn_policy_class
 from silisocs.simulation_engines.policies.routers import BranchSpec
 
 
@@ -150,7 +150,11 @@ def _may_use_finish_action(cfg: DictConfig, gm_name: str) -> bool:
     ]
     slots += intervention_turn_policy_slots(cfg, gm_name)
     # Read the class-level flag without constructing the policy: the engine builds
-    # (and validates the params of) each policy later.
+    # (and validates the params of) each policy later. A step strategy that runs its
+    # own agent loop (``autonomous``) declares the flag the same way.
+    step_slot = _plain_mapping(OmegaConf.select(cfg, "sim.engine.step", default={}))
+    if getattr(step_strategy_class(step_slot), "uses_finish_action", False):
+        return True
     return any(
         bool(getattr(turn_policy_class(slot, config_path=path), "uses_finish_action", False))
         for path, slot in slots

@@ -60,7 +60,10 @@ Core runtime layers:
   GM with `routes_flows = False`; `MultiFlowGameMaster` only flips it.
 - **The GM owns what every component shares**, so a custom component stays thin: it
   stamps the resolve `action_format` and a harness agent's Tool Bridge onto the
-  action spec, short-circuits `harness_turn` payloads before resolve, and binds the
+  action spec, short-circuits `harness_turn` payloads before resolve, executes a
+  typed tool call (seed posts, injected actions) through the shared
+  `components/resolve.py::execute_tool_calls` path when the agent's resolver reads
+  text only (`consumes_tool_calls = False`), and binds the
   slot's `flow_action_filters` onto the public `ResolveComponent` base
   (`set_flow_action_filters` / `action_allowed` / `reject_filtered_action`, backed by
   `components/action_filter.py::FlowActionFilter`). A resolver reports the
@@ -91,7 +94,12 @@ Core runtime layers:
   merely to express one scenario or reproduction.
 - `src/silisocs/simulation_engines/policies/` — loop, step, and turn policies:
   - Turn policy: `single_action`, `fixed_count`, `open_ended`
-  - Step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, `multi_gm_staged`
+  - Step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, `multi_gm_staged`,
+    `autonomous` (no lockstep: agents free-run concurrently until an action budget or
+    deadline ends the episode; the Tool Bridge enforces a harness agent's budget inside
+    its turn via `ToolSurface.bind_budget`; the step-built-in registry is
+    `policies/factory.py::STEP_STRATEGY_BUILT_INS`, and a built-in's own constructor
+    params pass config validation)
   - Loop policy: default episode loop
 - To add a custom policy: implement the relevant Protocol/ABC and reference it via
   `class_path`
@@ -587,12 +595,13 @@ This mode works with any agent (Concordia or custom) that implements the basic i
 
 > **Experimental.** The deterministic core (Tool Bridge, agent/probe/checkpoint
 > contract, Model Proxy) is tested with the dependency-free `FakeHarnessAgent`; Hermes
-> needs the external `hermes-agent` package and is not exercised in CI; OpenClaw is not
-> runnable yet (`OpenClawAgent` raises at construction — its gateway/transport is
-> unbuilt). Expect the config surface and internals to change.
+> needs the external `hermes-agent` package and is not exercised in CI; Claude Code and
+> Codex need their logged-in CLIs (CI uses a stand-in CLI; an opt-in `llm_e2e` test runs
+> the real ones); OpenClaw is not runnable yet (`OpenClawAgent` raises at construction —
+> its gateway is unbuilt). Expect the config surface and internals to change.
 
 A **harness agent** (`silisocs.agents.harness`) embeds a real agent harness — Hermes
-(in-process) today — as an `Agent`. The harness runs its own
+(in-process), Claude Code and Codex (out-of-process CLIs) — as an `Agent`. The harness runs its own
 model→tool loop inside ONE `act()` call (bounded by its `max_iterations`), so for a
 harness class the effective turn policy is `single_action` around one complete run. The
 design is deliberately thin at the edges:
@@ -644,6 +653,28 @@ design is deliberately thin at the edges:
   `UsageAccumulator` added to the run's `models`. Real keys live only in the proxy;
   random per-agent routing tokens are the harness-side "api key". OpenClaw's live
   gateway is unbuilt: `OpenClawAgent` raises at construction.
+- **Out-of-process harnesses act over MCP.** An adapter with `bind_process` gets a
+  `HarnessProcessBinding` at startup (`agents/harness/runtime.py::setup_harness_tool_server`):
+  the run's loopback `McpToolServer` (`mcp_server.py`, MCP over HTTP), a per-agent bearer
+  token, the shared `SurfaceRegistry`, a workspace under `<output>/harness_workspaces/`,
+  and a `record_usage` callback (its model calls bypass the Model Proxy, so it books its
+  own reported usage). The adapter binds the turn's surface in the registry around the
+  external run; the server routes the token's calls to it, so the Tool Bridge is still
+  the one execution path. `CliHarnessAdapter` (`cli.py`) is the shared base for headless
+  CLIs: the per-turn binding, session resume, usage, the persona file, and the
+  **fork-after-checkpoint rule** — `snapshot()` makes the next turn fork the CLI session,
+  so a checkpointed session id is never appended to and restore/branch resumes exactly
+  the checkpointed conversation. Keep the defaults: CLI built-in tools off unless a
+  class sets `builtin_tools` / `mcp_servers`, the token only in `SILISOCS_MCP_TOKEN`,
+  and the agent's persona as its ONLY instructions — each CLI's discovery of
+  `CLAUDE.md`/`AGENTS.md` in parent directories, its cross-session memory and the
+  user's own settings/config are switched off (a Codex home holding user instructions
+  or skills is refused), so a run inside a repository never leaks its instructions.
+  A CLI class's `sandbox` slot (`sandbox.py`: `bwrap` / `srt` / `docker`, or a
+  `Sandbox` subclass) wraps every CLI process per agent and owns its lifecycle (set up
+  at `bind_process`, closed with the run via `harness_adapter_closers`); the adapter
+  declares what its CLI needs inside (`sandbox_profile()`), and a sandbox off the host
+  network makes the MCP tool server listen on every interface (`server_host`).
 - **Determinism:** harness agents are snapshot-restored, never replay-restored. Per-call
   detail is written to `harness_events.jsonl` (per-GM in multi-GM runs), indexed in the
   run manifest and exposed on `RunArtifact.iter_harness_events()`.

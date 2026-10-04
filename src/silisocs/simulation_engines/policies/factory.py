@@ -19,6 +19,7 @@ from silisocs.runtime.class_loading import (
     slot_parts,
     supported_kwargs,
 )
+from silisocs.simulation_engines.policies.autonomous import AutonomousStepStrategy
 from silisocs.simulation_engines.policies.participation import (
     ActivityMarkovParticipation,
     ActivityProbabilityParticipation,
@@ -30,6 +31,14 @@ from silisocs.simulation_engines.policies.probe_schedule import (
     StepProbeSchedulePolicy,
 )
 from silisocs.simulation_engines.policies.routers import AgentChoiceRouter, RandomChoiceRouter
+from silisocs.simulation_engines.policies.steps import (
+    BaseStepStrategy,
+    FlowStepStrategy,
+    MultiGMSerialStepStrategy,
+    MultiGMStagedStepStrategy,
+    MultiGMStepStrategy,
+    SequentialStepStrategy,
+)
 from silisocs.simulation_engines.policies.turns import (
     FixedCountTurnPolicy,
     OpenEndedTurnPolicy,
@@ -42,6 +51,38 @@ _TURN_BUILT_INS = {
     "fixed_count": FixedCountTurnPolicy,
     "open_ended": OpenEndedTurnPolicy,
 }
+
+# Step built-ins (``sim.engine.step.built_in``). The multi-GM ones route by flow
+# chain: ``multi_gm`` is the concurrent (independent-pipeline) traversal,
+# ``multi_gm_serial`` the legacy row-major one and ``multi_gm_staged`` runs a global
+# per-stage barrier. ``autonomous`` drops lockstep turns: agents free-run until an
+# action budget or deadline ends the episode.
+STEP_STRATEGY_BUILT_INS: Mapping[str, type[Any]] = {
+    str(strategy.name): strategy
+    for strategy in (
+        BaseStepStrategy,
+        SequentialStepStrategy,
+        FlowStepStrategy,
+        MultiGMStepStrategy,
+        MultiGMSerialStepStrategy,
+        MultiGMStagedStepStrategy,
+        AutonomousStepStrategy,
+    )
+}
+
+
+def step_strategy_class(
+    slot_cfg: Mapping[str, Any] | None = None, *, config_path: str = "sim.engine.step"
+) -> type[Any]:
+    """Return the step-strategy class a slot selects, WITHOUT constructing it."""
+    return slot_class(
+        slot_cfg,
+        built_ins=STEP_STRATEGY_BUILT_INS,
+        base=None,
+        config_path=config_path,
+        default="base",
+    )
+
 
 _ROUTER_BUILT_INS = {
     "random": RandomChoiceRouter,
