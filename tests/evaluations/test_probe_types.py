@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from silisocs.evaluations.probes.types import (
     BinaryProbe,
     ChoiceProbe,
     FreeTextProbe,
     NumericRatingProbe,
+    StructuredProbe,
 )
+from silisocs.runtime.types import SCHEMA_KEY, ActionOutput, ActionSpec, OutputType
 
 
 class _FakeAgent:
@@ -87,3 +93,36 @@ def test_probe_prompt_does_not_inject_identity_frame() -> None:
     assert "Answer the question above directly and concisely." in prompt
     assert "Alice Smith" not in prompt
     assert "You are answering as" not in prompt
+
+
+class _StructuredAgent(_FakeAgent):
+    """Answers a STRUCTURED spec with a typed object, anything else with text."""
+
+    def __init__(self, name: str, payload: dict[str, Any] | None) -> None:
+        super().__init__(name)
+        self.payload = payload
+        self.specs: list[ActionSpec] = []
+
+    def act(self, action_spec: ActionSpec) -> ActionOutput:
+        self.specs.append(action_spec)
+        if self.payload is not None and action_spec.output_type == OutputType.STRUCTURED:
+            return ActionOutput.structured_response(self.payload)
+        return ActionOutput.from_text("just some words")
+
+
+def test_structured_probe_returns_the_agents_structured_object() -> None:
+    probe = StructuredProbe({"name": "Mood", "schema": {"type": "object"}})
+    agent = _StructuredAgent("Alice", {"mood": "ok"})
+    result = probe.submit(agent)
+    assert result["probe_return"] == {"mood": "ok"}
+    assert result["probe_type"] == "Mood"
+    (spec,) = agent.specs
+    assert spec.output_type == OutputType.STRUCTURED
+    assert spec.extra_args[SCHEMA_KEY] == {"type": "object"}
+    assert StructuredProbe.batchable is False  # never folded into the text questionnaire
+
+
+def test_structured_probe_rejects_a_plain_text_answer() -> None:
+    probe = StructuredProbe({"name": "Mood"})
+    with pytest.raises(TypeError, match="no structured object"):
+        probe.ask(_StructuredAgent("Alice", None))

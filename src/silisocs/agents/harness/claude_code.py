@@ -56,6 +56,7 @@ class ClaudeCodeAdapter(CliHarnessAdapter):
     sandbox_credential_paths = ("~/.claude/.credentials.json",)
     sandbox_state_paths = ("~/.claude", "~/.claude.json")
     sandbox_domains = ("api.anthropic.com", "*.anthropic.com")
+    credential_env = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 
     def __init__(
         self, *, builtin_tools: Sequence[str] = (), permission_mode: str = "dontAsk", **cli: Any

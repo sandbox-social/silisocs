@@ -631,7 +631,7 @@ layout:
 | Field | Description |
 |-------|-------------|
 | `schema_version` | Manifest schema version (currently `1`) |
-| `status` | `"success"`, `"failed"`, `"interrupted"` (Ctrl-C, or SIGTERM such as Studio's Stop — the run still flushes its event logs and writes this record), or `"running"` while the run is in flight. **Not** a quality signal — see [Run Health](#run-health) |
+| `status` | `"success"`, `"stopped"` (interactive control — Studio's Stop button or the control file — ended the run cleanly at an episode boundary before its configured steps), `"failed"`, `"interrupted"` (Ctrl-C or SIGTERM — the run still flushes its event logs and writes this record), or `"running"` while the run is in flight. **Not** a quality signal — see [Run Health](#run-health) |
 | `error` | Failure message when `status` is `"failed"` (`"interrupted"` when interrupted), else `null` |
 | `scenario`, `seed`, `num_agents`, `num_steps` | The resolved run parameters |
 | `llm_name` | The configured `sim.llm.name` — what the scenario *declared* |
@@ -662,6 +662,7 @@ raises and fails the run instead of being counted.
 | `agent_turn_failures` | Agent turns that raised an exception (isolated: the step continued) |
 | `action_parse_failures` | Agent actions dropped as unparseable |
 | `action_argument_coercion_failures` | Action arguments that did not match their declared parameter type and were passed through as raw strings (the action still ran) |
+| `action_flow_filtered` | Agent actions refused by their flow's `flow_action_filters` (the agent was told; the action did not run) |
 | `action_invalid_targets` | Agent actions that referenced invalid target ids |
 | `backend_action_errors` | Backend actions that raised unexpectedly |
 | `exposure_log_failures` | Exposure rows that could not be written to `exposure_events.jsonl` |

@@ -213,6 +213,14 @@ class BackendApp(ActionSurface, EventLog, metaclass=abc.ABCMeta):
         del actor_name, step, flow_tag
         return ""
 
+    def finalize(self) -> None:
+        """Optional hook run once when the episode loop ends (before the run is recorded).
+
+        The place for work no later step would do: a round game resolves the final
+        round here, since :meth:`update` runs at the start of a step and the last
+        step has none after it. Not called when the run fails mid-loop.
+        """
+
     def shutdown(self) -> None:
         """Release held resources (threads, connections) at run end; safe to call twice."""
 

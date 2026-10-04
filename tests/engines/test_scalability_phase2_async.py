@@ -18,6 +18,7 @@ import pytest
 
 from silisocs.agents.base_agent import Agent
 from silisocs.agents.native import NativeAgent
+from silisocs.runtime.concurrency import EventLoopThread
 from silisocs.runtime.language_models.base import (
     ContextLocal,
     LanguageModel,
@@ -27,7 +28,7 @@ from silisocs.runtime.language_models.openai import OpenAILanguageModel
 from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.runtime.types import ActionOutput, ActionSpec
 from silisocs.simulation_engines.base_engines import RuntimeEngine
-from silisocs.simulation_engines.executors import AsyncioTurnExecutor
+from silisocs.simulation_engines.executors import AsyncioTurnExecutor, ThreadTurnExecutor
 from silisocs.simulation_engines.policies.turns import (
     FixedCountTurnPolicy,
     OpenEndedTurnPolicy,
@@ -657,7 +658,7 @@ def test_openai_retry_request_async_backs_off_then_succeeds() -> None:
     async def attempt(i: int) -> str:
         attempts.append(i)
         if i < 2:
-            raise RuntimeError("transient")
+            raise ValueError("transient: unparsable reply")
         model._record_retry_outcome(i, success=True)
         return "ok"
 
@@ -674,7 +675,7 @@ def test_openai_retry_request_async_raises_after_exhaustion() -> None:
 
     async def attempt(i: int) -> str:
         del i
-        raise RuntimeError("permanent")
+        raise ValueError("permanent: unparsable reply")
 
     with pytest.raises(RuntimeError, match="failed after bounded retries"):
         asyncio.run(model._retry_request_async(attempt, label="test", catch_all=True))
@@ -696,3 +697,48 @@ def test_openai_runtime_context_isolated_per_task() -> None:
         return list(await asyncio.gather(*(worker(f"agent-{i}") for i in range(6))))
 
     assert asyncio.run(main()) == [f"agent-{i}" for i in range(6)]
+
+
+# --------------------------------------------- SystemExit raised inside a turn
+
+
+async def _exit_turn() -> None:
+    raise SystemExit(3)
+
+
+async def _ok_turn() -> str:
+    return "ok"
+
+
+def test_event_loop_thread_survives_system_exit_raised_in_a_turn() -> None:
+    """Asyncio lets SystemExit/KeyboardInterrupt out of ``run_forever``; the loop
+    thread must keep serving the other turns instead of leaving them hanging.
+    """
+    runner = EventLoopThread()
+    try:
+        future = runner.submit(_exit_turn())
+        with pytest.raises(SystemExit):
+            future.result(timeout=5)
+        assert runner.alive
+        assert runner.submit(_ok_turn()).result(timeout=5) == "ok"
+        assert runner.alive
+    finally:
+        runner.shutdown()
+    assert not runner.alive
+
+
+def test_thread_executor_surfaces_system_exit_from_the_future_too() -> None:
+    """Parity claim: under threads the same turn also fails through ``future.result()``."""
+
+    def exit_thunk() -> None:
+        raise SystemExit(3)
+
+    executor = ThreadTurnExecutor()
+    try:
+        with executor.phase(1):
+            future = executor.submit(exit_thunk)
+            with pytest.raises(SystemExit):
+                future.result(timeout=5)
+            assert executor.submit(lambda: "ok").result(timeout=5) == "ok"
+    finally:
+        executor.close()

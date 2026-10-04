@@ -162,8 +162,11 @@ Core runtime layers:
   loading, and validation
 - **Failure policy**: prefer failing loudly. A condition the run cannot
   legitimately continue past raises (config errors raise at build/first use, not
-  behind an invented default); what a run genuinely survives — one isolated agent
-  turn, one failed harness tool call, one routing call that fell back — is COUNTED
+  behind an invented default; a framework-initiated action the backend rejects —
+  a seed post, an injected intervention — raises through
+  `runtime.types.require_committed`, since no agent would see the refusal); what a
+  run genuinely survives — one isolated agent turn, one failed harness tool call,
+  one routing call that fell back — is COUNTED
   instead, never silently swallowed. Those counters are registered once in
   `evaluations/vocabulary.py::HEALTH_COUNTERS`, which drives the run-end degraded
   warning, `run_manifest.json`'s `health` block, and `RunArtifact.health` together
@@ -666,6 +669,9 @@ design is deliberately thin at the edges:
   so a checkpointed session id is never appended to and restore/branch resumes exactly
   the checkpointed conversation. Keep the defaults: CLI built-in tools off unless a
   class sets `builtin_tools` / `mcp_servers`, the token only in `SILISOCS_MCP_TOKEN`,
+  the CLI's environment scrubbed of every secret-looking variable but its own
+  (`credential_env`), each invocation in its own process group (a timed-out turn kills
+  the whole group, so nothing keeps acting under the agent's token),
   and the agent's persona as its ONLY instructions — each CLI's discovery of
   `CLAUDE.md`/`AGENTS.md` in parent directories, its cross-session memory and the
   user's own settings/config are switched off (a Codex home holding user instructions
@@ -701,7 +707,9 @@ MoltBook facade, no live-internet tools (surfaces expose only backend catalogs).
 `docs/backends.md`): implement `name()`/`description()` (abstract); expose actions
 with `@app_action` and name the actor param `agent_name` for injection; return
 `ActionResult(committed=False)` for rejected or idempotent calls (committed
-calls are logged automatically); accept the factory's ctor kwargs or not
+calls are logged automatically); optionally `finalize()` for work no later step
+would do (the engine calls it on every backend when the episode loop ends; a
+round game resolves its last round there); accept the factory's ctor kwargs or not
 — `action_logger` is wired post-construction either way, so it can no longer be
 silently swallowed. Validations that now fail at build rather than mid-run: an
 action filter leaving no callable action (`enabled_actions: []` is an empty

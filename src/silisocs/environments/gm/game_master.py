@@ -476,7 +476,9 @@ class ComponentGameMaster(BaseGameMaster):
         # component (built-in or custom) serves the agent.
         structured = action.structured if isinstance(action, ActionOutput) else None
         payload = (structured or {}).get(HARNESS_TURN_KEY)
-        if payload is not None:
+        if payload is not None and getattr(
+            self._agents_by_name.get(agent_name), "wants_tool_surface", False
+        ):
             return _record_harness_turn(self.backend, agent_name, dict(payload))
         component = cast(
             ResolveComponent,

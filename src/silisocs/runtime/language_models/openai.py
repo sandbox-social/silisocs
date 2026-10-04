@@ -41,7 +41,9 @@ def _is_retryable(exc: Exception, *, catch_all: bool) -> bool:
         return False
     if isinstance(exc, openai.APIError):  # connection/timeout, or an error body without status
         return True
-    return catch_all
+    # A reply we could not use (no tool calls, malformed arguments, non-object JSON)
+    # is re-asked; a programming or configuration error is not.
+    return catch_all and isinstance(exc, (ValueError, InvalidResponseError))
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -441,9 +443,7 @@ class OpenAILanguageModel(LanguageModel):
         usage = self._record_usage(response)
         if not msg.tool_calls:
             raise ValueError("Model returned no tool calls.")
-        parsed_calls = [
-            call for call in (_parse_tool_call(tc) for tc in msg.tool_calls) if call is not None
-        ]
+        parsed_calls = [_parse_tool_call(tc) for tc in msg.tool_calls]
         # Defensive: parallel_tool_calls=False should already yield one call,
         # but not every OpenAI-compatible provider honors it — enforce it here.
         if not multi:
@@ -583,15 +583,21 @@ def _choice_prompt(prompt: str, responses: Sequence[str]) -> str:
     )
 
 
-def _parse_tool_call(tool_call: Any) -> ToolCall | None:
+def _parse_tool_call(tool_call: Any) -> ToolCall:
+    """One typed tool call from the provider's; a malformed one raises so it is re-asked."""
     tool_name = str(tool_call.function.name or "").strip()
     if not tool_name:
-        return None
+        raise ValueError("Model returned a tool call without a name.")
+    raw = tool_call.function.arguments
     try:
-        raw_args: Any = json.loads(tool_call.function.arguments)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        raw_args = {}
-    return ToolCall(tool_name, raw_args if isinstance(raw_args, dict) else {})
+        arguments: Any = json.loads(raw) if raw else {}
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Tool call {tool_name} carried malformed JSON arguments: {raw!r}"
+        ) from exc
+    if not isinstance(arguments, dict):
+        raise ValueError(f"Tool call {tool_name} arguments must be a JSON object, got {raw!r}.")
+    return ToolCall(tool_name, arguments)
 
 
 def _parse_json_content(content: str | None) -> dict[str, Any]:

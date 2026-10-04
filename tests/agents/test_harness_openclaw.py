@@ -91,6 +91,25 @@ def test_mcp_handle_rpc(twitter: Any) -> None:
     assert unknown["error"]["code"] == -32601
 
 
+@pytest.mark.parametrize("params", [[1, 2], "name=create_tweet", 7])
+def test_mcp_rpc_with_non_object_params_is_an_invalid_params_error(
+    twitter: Any, params: Any
+) -> None:
+    registry = SurfaceRegistry()
+    mcp = McpTools(registry)
+    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    registry.bind("Alice", surface)
+    reply = mcp.handle_rpc(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, agent_name="Alice"
+    )
+    assert reply["id"] == 1 and "result" not in reply
+    assert reply["error"]["code"] == -32602
+    assert surface.executed == ()  # nothing reached the Tool Bridge
+    # A missing or null params block still means "no params", not an error.
+    listed = mcp.handle_rpc({"id": 2, "method": "tools/list", "params": None}, agent_name="Alice")
+    assert any(t["name"] == "create_tweet" for t in listed["result"]["tools"])
+
+
 # --------------------------------------------------------------------------- #
 # Gateway config + workspace
 # --------------------------------------------------------------------------- #

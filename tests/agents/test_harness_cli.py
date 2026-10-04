@@ -9,7 +9,10 @@ the environment, MCP over HTTP, Tool Bridge, backend commit, event-stream parsin
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -27,10 +30,11 @@ from silisocs.agents.harness.bridge import SurfaceRegistry, ToolSurface
 from silisocs.agents.harness.claude_code import ClaudeCodeAdapter, ClaudeCodeAgent
 from silisocs.agents.harness.cli import HarnessProcessError
 from silisocs.agents.harness.codex import CodexAdapter, CodexAgent
-from silisocs.agents.harness.mcp_server import McpToolServer
+from silisocs.agents.harness.mcp_server import MCP_TOKEN_ENV, McpToolServer
 from silisocs.agents.harness.proxy import HarnessModelProxy
 from silisocs.agents.harness.runtime import setup_harness_tool_server
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from silisocs.runtime.io.redaction import is_secret_key
 from silisocs.runtime.language_models import NoLanguageModel
 
 _FAKE_CLI = str(Path(__file__).with_name("_fake_harness_cli.py"))
@@ -338,6 +342,150 @@ def test_a_failed_cli_run_raises(
             _turn(agent, backend)
     finally:
         server.stop()
+
+
+def test_a_failed_claude_result_still_books_its_usage(
+    backend: TwitterLikeApp,
+    proxy: HarnessModelProxy,
+    fake_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Claude Code's error result still carries modelUsage: the tokens were spent.
+    monkeypatch.setenv("FAKE_CLI_FAIL", "1")
+    agent = _agent(ClaudeCodeAgent)
+    server = _bound([agent], proxy, tmp_path)
+    try:
+        with pytest.raises(HarnessProcessError, match="overloaded"):
+            _turn(agent, backend)
+    finally:
+        server.stop()
+    counters = proxy.accumulator_for(agent.adapter.usage_label).get_usage_counters("action")
+    assert counters["prompt_tokens"] == 15
+    assert counters["completion_tokens"] == 5
+    assert counters["calls_with_usage"] == 1
+
+
+@pytest.mark.parametrize("cls", [ClaudeCodeAgent, CodexAgent])
+def test_a_non_zero_exit_after_usage_books_the_usage_then_raises(
+    cls: type,
+    backend: TwitterLikeApp,
+    proxy: HarnessModelProxy,
+    fake_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_CLI_EXIT", "3")
+    agent = _agent(cls)
+    server = _bound([agent], proxy, tmp_path)
+    try:
+        with pytest.raises(HarnessProcessError, match=r"exit 3"):
+            _turn(agent, backend)
+    finally:
+        server.stop()
+    counters = proxy.accumulator_for(agent.adapter.usage_label).get_usage_counters("action")
+    assert counters["prompt_tokens"] == (15 if cls is ClaudeCodeAgent else 12)
+    assert counters["completion_tokens"] == (5 if cls is ClaudeCodeAgent else 6)
+    assert counters["calls_with_usage"] == 1
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` is still a live (non-zombie) process."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return True
+    return not re.search(r"^State:\s+Z", status, re.MULTILINE)
+
+
+def test_a_timed_out_cli_run_kills_the_whole_process_group(
+    backend: TwitterLikeApp,
+    proxy: HarnessModelProxy,
+    fake_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only here does the fake CLI hang: it spawns a background child (like a CLI's own
+    # helper processes) and sleeps; the child would otherwise outlive the timed-out turn
+    # and keep acting under this agent's token.
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_CLI_HANG", str(pid_file))
+    agent = _agent(ClaudeCodeAgent, timeout_s=1.5)
+    server = _bound([agent], proxy, tmp_path)
+    started = time.monotonic()
+    try:
+        with pytest.raises(HarnessProcessError, match=r"exceeded timeout_s=1\.5"):
+            _turn(agent, backend)
+    finally:
+        server.stop()
+    # The CLI process (which holds the stdout pipe) and its child were both killed, so
+    # the turn ended right after the timeout rather than after the child's 60s sleep.
+    assert time.monotonic() - started < 20
+    assert pid_file.exists(), "the fake CLI never reached its hang point"
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2.0
+    while _alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(child_pid), f"child {child_pid} survived the process-group kill"
+    assert not (fake_dir / "calls.jsonl").exists()  # the run never got to act
+
+
+@pytest.mark.parametrize(
+    ("adapter", "kept", "dropped"),
+    [
+        (
+            lambda tmp_path: ClaudeCodeAdapter(name="Alice"),
+            "ANTHROPIC_API_KEY",
+            ("OPENAI_API_KEY", "GITHUB_TOKEN"),
+        ),
+        (
+            lambda tmp_path: CodexAdapter(name="Alice", codex_home=str(tmp_path / "codex_home")),
+            "OPENAI_API_KEY",
+            ("ANTHROPIC_API_KEY", "GITHUB_TOKEN"),
+        ),
+    ],
+    ids=["claude", "codex"],
+)
+def test_the_cli_environment_drops_every_secret_but_its_own(
+    adapter: Any,
+    kept: str,
+    dropped: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-x")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant")
+    monkeypatch.setenv(MCP_TOKEN_ENV, "stale-token-from-the-runner")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "codex_home").mkdir()
+    built = adapter(tmp_path)
+    built.bind_process(
+        HarnessProcessBinding(
+            url="http://127.0.0.1:1/mcp",
+            token="the-agents-token",
+            registry=SurfaceRegistry(),
+            workspace=tmp_path / "ws",
+            record_usage=lambda *_: None,
+        )
+    )
+    env = built._env()
+    assert env["PATH"] == os.environ["PATH"]
+    assert env["HOME"] == str(tmp_path / "home")
+    assert env[kept] == os.environ[kept]
+    for name in dropped:
+        assert name not in env
+    # The agent's own token replaces whatever the runner's environment held.
+    assert env[MCP_TOKEN_ENV] == "the-agents-token"
+    # Nothing else secret-looking leaks: only the CLI's login variables and the token.
+    leaked = (
+        {k for k in env if is_secret_key(k)} - set(type(built).credential_env) - {MCP_TOKEN_ENV}
+    )
+    assert leaked == set()
 
 
 def test_a_missing_cli_or_binding_fails_loudly(tmp_path: Path) -> None:

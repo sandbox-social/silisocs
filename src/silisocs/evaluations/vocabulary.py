@@ -29,12 +29,16 @@ class RunStatus(StrEnum):
     """The ``status`` a run records in ``run_manifest.json`` (and ``run_events.jsonl``).
 
     ``RUNNING`` is the provisional status written at launch; the others are the
-    terminal outcomes the session records on exit. Readers compare against these
-    members (``RunArtifact.is_complete``) instead of guessing string spellings.
+    terminal outcomes the session records on exit. ``STOPPED`` is a run ended early
+    at an episode boundary by interactive control (Studio, the control file): it
+    ended cleanly but did not run its configured steps, so it is not ``SUCCESS``.
+    Readers compare against these members (``RunArtifact.is_complete``) instead of
+    guessing string spellings.
     """
 
     RUNNING = "running"
     SUCCESS = "success"
+    STOPPED = "stopped"
     FAILED = "failed"
     INTERRUPTED = "interrupted"
 
@@ -55,6 +59,7 @@ _HEALTH_COUNTER_REGISTRY: dict[str, str] = {
         "action arguments did not match their declared parameter type and were "
         "passed through as raw strings (the action still ran)"
     ),
+    "action_flow_filtered": "agent actions were refused by their flow's action filter",
     "action_invalid_targets": "agent actions referenced invalid target ids",
     "backend_action_errors": "backend actions raised unexpected exceptions",
     "exposure_log_failures": "exposure rows could not be written to exposure_events.jsonl",

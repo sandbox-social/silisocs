@@ -8,6 +8,8 @@ and the roster hook for free, and the run-level readers must read that PUBLIC su
 
 from __future__ import annotations
 
+import logging
+import random
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +24,7 @@ from silisocs.runtime.language_models import (
     OpenAILanguageModel,
     ScriptedLanguageModel,
 )
+from silisocs.runtime.language_models.base import model_turn_context
 from silisocs.runtime.telemetry.model_metrics import (
     capture_retry_counters,
     collect_retry_telemetry,
@@ -204,3 +207,96 @@ def test_run_summaries_tolerate_counter_methods_without_a_phase() -> None:
     assert telemetry["per_model"][0]["retries_total"] == 1
     assert capture_retry_counters([model])[str(id(model))]["calls_total"] == 2
     assert collect_usage_summary([model])["per_model"][0]["prompt_tokens"] == 5
+
+
+# --------------------------------------------------------------- retry policy
+
+
+def _retry(model: LanguageModel, failures: list[Exception], *, catch_all: bool) -> int:
+    """Run the bounded retry loop over ``failures`` then a success; return the attempts."""
+    attempts = 0
+
+    def _attempt(attempt: int) -> str:
+        nonlocal attempts
+        del attempt
+        attempts += 1
+        if failures:
+            raise failures.pop(0)
+        return "ok"
+
+    assert model._retry_request(_attempt, label="call", catch_all=catch_all) == "ok"
+    return attempts
+
+
+def test_catch_all_retries_a_bad_reply_but_not_a_programming_error() -> None:
+    model = _CustomModel()
+    assert _retry(model, [ValueError("unparsable reply")], catch_all=True) == 2
+
+    attempts = 0
+
+    def _attempt(attempt: int) -> str:
+        nonlocal attempts
+        del attempt
+        attempts += 1
+        raise TypeError("bad argument")
+
+    with pytest.raises(TypeError):
+        model._retry_request(_attempt, label="call", catch_all=True)
+    assert attempts == 1
+
+
+def test_connection_errors_are_retried_without_catch_all() -> None:
+    model = _CustomModel()
+    assert _retry(model, [ConnectionError("reset")], catch_all=False) == 2
+    with pytest.raises(ValueError):  # a bad reply is only re-asked for parsed calls
+        _retry(model, [ValueError("nope")], catch_all=False)
+
+
+def test_backoff_jitter_does_not_advance_the_seeded_global_random() -> None:
+    """The global ``random`` is simulation state; network flakiness must not move it."""
+    model = _CustomModel()
+    model._backoff_base_seconds = 0.001  # a real draw from the jitter generator
+    model._backoff_max_seconds = 0.01
+    random.seed(1)
+    state = random.getstate()
+
+    assert _retry(model, [ConnectionError(), ConnectionError()], catch_all=False) == 3
+
+    assert random.getstate() == state
+
+
+def test_retry_warning_goes_to_the_base_module_logger(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = _CustomModel(model_name="flaky")
+    with caplog.at_level(logging.WARNING, logger="silisocs.runtime.language_models.base"):
+        _retry(model, [ConnectionError("reset")], catch_all=False)
+
+    records = [r for r in caplog.records if r.name == "silisocs.runtime.language_models.base"]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "model=flaky" in records[0].getMessage()
+    assert "reset" in records[0].getMessage()
+    assert capsys.readouterr().out == ""  # logged, never printed
+
+
+# -------------------------------------------------------- model_turn_context
+
+
+def test_nested_model_turn_context_restores_the_outer_context() -> None:
+    model = ScriptedLanguageModel()
+    agent = SimpleNamespace(name="Alice", model=model)
+
+    with model_turn_context(agent, phase="action", episode_idx=3):
+        assert model.runtime_context() == {
+            "agent_name": "Alice",
+            "episode_idx": 3,
+            "phase": "action",
+        }
+        with model_turn_context(agent, phase="routing"):
+            assert model.runtime_context()["phase"] == "routing"
+        inner_done = model.runtime_context()
+        assert inner_done["phase"] == "action"
+        assert inner_done["episode_idx"] == 3
+        assert inner_done["agent_name"] == "Alice"
+    assert model.runtime_context() == {}

@@ -50,7 +50,14 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     replay_mapper = staticmethod(microblog_event_to_replay_action)
     # Setup and read rows this app logs (replay skips them).
     non_replayable_labels = frozenset(
-        {"init_follow", "get_own_timeline", "get_trending", "do_nothing"}
+        {
+            "init_follow",
+            "get_own_timeline",
+            "get_trending",
+            "view_profile",
+            "search_posts",
+            "do_nothing",
+        }
     )
     # Self-described analysis semantics (custom-mode labels the decorators can't
     # see); decorator-declared tags on new actions merge in on top.

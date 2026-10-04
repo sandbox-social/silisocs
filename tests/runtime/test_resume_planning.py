@@ -216,3 +216,61 @@ def test_truncate_event_logs_covers_every_registered_stream(tmp_path, monkeypatc
     for name in ("custom_events.jsonl", "harness_events.jsonl"):
         lines = (tmp_path / name).read_text(encoding="utf-8").splitlines()
         assert [json.loads(line)["episode"] for line in lines] == [0]
+
+
+def test_truncate_event_logs_survives_a_torn_last_line(tmp_path):
+    """A run killed mid-append leaves a partial last row; resume drops it, not the run."""
+    (tmp_path / "action_events.jsonl").write_text(
+        json.dumps({"episode": 0}) + "\n" + json.dumps({"episode": 1}) + "\n"
+        '{"episode": 2, "label": "cre',
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="torn last line"):
+        truncate_event_logs(tmp_path, before_episode=1)
+    lines = (tmp_path / "action_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["episode"] for line in lines] == [0]
+
+
+def test_truncate_event_logs_rejects_corruption_before_the_last_line(tmp_path):
+    path = tmp_path / "action_events.jsonl"
+    path.write_text(
+        json.dumps({"episode": 0})
+        + "\n"
+        + '{"episode": 1, "label": "cre\n'
+        + json.dumps({"episode": 2})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="action_events.jsonl"):
+        truncate_event_logs(tmp_path, before_episode=1)
+
+
+def _finished_run(run_dir: Path, *, num_steps: int, checkpoint_step: int) -> None:
+    _prior_run(run_dir, config={"num_steps": num_steps, "seed": 1}, checkpoint_step=checkpoint_step)
+    (run_dir / "run_manifest.json").write_text(json.dumps({"status": "success"}), "utf-8")
+
+
+def test_auto_resume_refuses_a_run_that_already_completed_the_same_num_steps(tmp_path):
+    # The last checkpoint predates the final episode (coarse save cadence), so the
+    # plain "nothing to run" check would not catch it: the manifest's status does.
+    _finished_run(tmp_path, num_steps=2, checkpoint_step=1)
+    with pytest.raises(ValueError, match="already completed"):
+        _plan(tmp_path, _auto(), config={"num_steps": 2, "seed": 1})
+
+
+def test_auto_resume_extends_a_finished_run_when_num_steps_is_raised(tmp_path):
+    _finished_run(tmp_path, num_steps=2, checkpoint_step=1)
+    plan = _plan(tmp_path, _auto(), config={"num_steps": 5, "seed": 1})
+    assert plan.start_step == 1
+    assert plan.in_place
+
+
+def test_an_explicit_source_run_may_rewind_a_finished_run(tmp_path):
+    """The finished-run guard is for the implicit in-place auto-resume only."""
+    _finished_run(tmp_path, num_steps=2, checkpoint_step=1)
+    plan = _plan(
+        tmp_path,
+        _auto(source_run=str(tmp_path), source_step=1),
+        config={"num_steps": 2, "seed": 1},
+    )
+    assert plan.start_step == 1

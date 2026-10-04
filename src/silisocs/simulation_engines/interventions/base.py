@@ -9,6 +9,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
+from silisocs.runtime.types import require_committed
 from silisocs.simulation_engines.runtime_base import set_gm_episode_index
 
 
@@ -37,15 +38,19 @@ class InterventionContext:
         """
         set_gm_episode_index(game_master, self.step)
 
-    def resolve_action(self, game_master: Any, agent_name: str, output: Any) -> None:
+    def resolve_action(self, game_master: Any, agent_name: str, output: Any) -> str:
         """Resolve an injected action through the GM's resolve pipeline at this step.
 
         The resolve component is the generic action seam agents themselves speak
         (catalog validation + runtime actor injection), so injections reuse it
         rather than calling backend methods; the episode index is stamped first.
+        An action the backend rejects (unknown action, bad argument, flow filter)
+        raises: the intervention did not happen, and no agent saw the refusal.
         """
         self.stamp_episode(game_master)
-        game_master.resolve_action(agent_name, output)
+        report = game_master.resolve_action(agent_name, output)
+        require_committed(report, what=f"{self.config_path} ({agent_name!r} at step {self.step})")
+        return report
 
 
 class InterventionHandler(ABC):

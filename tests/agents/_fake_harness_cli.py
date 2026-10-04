@@ -7,7 +7,11 @@ once when it is offered ``create_tweet``, and prints the CLI's own JSON event st
 
 Sessions live in ``$FAKE_CLI_DIR/sessions/<id>.json`` (the prompts seen so far), so
 resume and fork semantics are observable; every invocation is appended to
-``$FAKE_CLI_DIR/calls.jsonl``. ``FAKE_CLI_FAIL=1`` makes the run report an error.
+``$FAKE_CLI_DIR/calls.jsonl``. ``FAKE_CLI_FAIL=1`` makes the run report an error;
+``FAKE_CLI_EXIT=<code>`` makes it exit with that code after printing its usual event
+stream (usage included); ``FAKE_CLI_HANG=<path>`` makes it spawn a background child in
+its own session, write the child's pid to ``<path>``, and then hang (a timeout test
+checks that both are killed).
 """
 
 from __future__ import annotations
@@ -15,13 +19,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(os.environ["FAKE_CLI_DIR"])
+
+
+def _hang(pid_file: str) -> None:
+    """Spawn a long-lived child (same session, like a CLI's own helpers) and never return."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    Path(pid_file).write_text(str(child.pid))
+    time.sleep(60)
 
 
 def _sessions() -> Path:
@@ -231,7 +244,11 @@ def codex_app_server() -> None:
 
 if __name__ == "__main__":
     cli, args = sys.argv[1], sys.argv[2:]
+    if os.environ.get("FAKE_CLI_HANG"):
+        _hang(os.environ["FAKE_CLI_HANG"])
     if cli == "codex" and args[:1] == ["app-server"]:
         codex_app_server()
     else:
         (claude if cli == "claude" else codex)(args, sys.stdin.read())
+        sys.stdout.flush()
+        sys.exit(int(os.environ.get("FAKE_CLI_EXIT") or 0))

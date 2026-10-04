@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import os
 import signal
 import sys
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 from silisocs import compose_config, load_run, run_simulation
+from silisocs.evaluations.vocabulary import RunStatus
 from silisocs.runtime.execution import process, session
+from silisocs.runtime.execution.run_record import RunRecord
+from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 
 _BASE = ["num_agents=2", "sim.llm.provider=scripted", "sim.max_concurrent_actions=2"]
@@ -190,3 +195,44 @@ def test_checkpoints_and_effective_config_carry_no_credentials(tmp_path: Path) -
 
     for path in [run_dir / "effective_config.yaml", *(run_dir / "checkpoints").iterdir()]:
         assert "sk-live-secret" not in path.read_text(encoding="utf-8"), path
+
+
+# ----------------------------------------------------- RunRecord.recording()
+
+
+def _record(tmp_path: Path, metrics: SimMetricsCollector | None = None) -> RunRecord:
+    return RunRecord(
+        cfg=OmegaConf.create({"num_steps": 1}),
+        output_dir=str(tmp_path),
+        metrics=metrics or SimMetricsCollector(),
+        logger=logging.getLogger("test.run_record"),
+    )
+
+
+def test_recording_records_success_or_stopped_by_the_stopped_flag(tmp_path: Path) -> None:
+    success, stopped = tmp_path / "success", tmp_path / "stopped"
+    success.mkdir()
+    stopped.mkdir()
+
+    with _record(success).recording():
+        pass
+    assert _manifest(success)["status"] == RunStatus.SUCCESS == "success"
+
+    record = _record(stopped)
+    with record.recording():
+        record.stopped = True  # interactive control ended the loop early
+    assert _manifest(stopped)["status"] == RunStatus.STOPPED == "stopped"
+
+
+def test_manifest_is_written_before_sim_metrics(tmp_path: Path) -> None:
+    """Whatever fails after it, the run never stays recorded as ``running``."""
+
+    class _BrokenMetrics(SimMetricsCollector):
+        def write_json(self, output_dir: str, filename: str = "sim_metrics.json") -> None:
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"), _record(tmp_path, _BrokenMetrics()).recording():
+        pass
+
+    assert _manifest(tmp_path)["status"] == "success"
+    assert not (tmp_path / "sim_metrics.json").exists()

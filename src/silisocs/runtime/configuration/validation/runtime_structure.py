@@ -107,6 +107,11 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
         },
     )
     _assert_allowed_keys(cfg, "sim.memory", set(_POLICY_SLOT_KEYS))
+    _assert_allowed_keys(cfg, "sim.tool_calling", {"mode"})
+    _assert_allowed_keys(cfg, "sim.prompt_additions", {"action_count_guidance"})
+    _assert_allowed_keys(cfg, "sim.initialization", {"agents", "game_masters", "simulation"})
+    for phase in ("agents", "game_masters", "simulation"):
+        _assert_allowed_keys(cfg, f"sim.initialization.{phase}", set(_POLICY_SLOT_KEYS))
     _assert_allowed_keys(cfg, "sim.checkpoint", _CHECKPOINT_KEYS)
     _assert_allowed_keys(cfg, "sim.checkpoint.save", set(_POLICY_SLOT_KEYS))
     _assert_allowed_keys(cfg, "sim.checkpoint.restore", set(_POLICY_SLOT_KEYS))
@@ -160,6 +165,10 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
     _validate_control_config(cfg)
     _validate_engine_slots(cfg)
     _assert_allowed_keys(cfg, "eval", {"probes"})
+    # ``eval.probes.enabled`` is the classic typo: the switch is deployment.enabled.
+    _assert_allowed_keys(
+        cfg, "eval.probes", {"deployment", "schedule", "probes", "probe_lib_module"}
+    )
     _validate_interventions_config(cfg)
     print("✓ Runtime section validation passed")
 

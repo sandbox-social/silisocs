@@ -95,6 +95,8 @@ class RunRecord:
     game_masters: list[Any] = field(default_factory=list)
     models: dict[str, Any] = field(default_factory=dict)
     run_events: RunEventLog | None = None
+    # Set by the session when interactive control ended the loop before its last step.
+    stopped: bool = False
 
     @property
     def run_stats_path(self) -> str:
@@ -126,7 +128,7 @@ class RunRecord:
 
     @contextlib.contextmanager
     def recording(self) -> Iterator[None]:
-        """Record the run's outcome — success, failed, or interrupted — on exit."""
+        """Record the run's outcome — success, stopped, failed, or interrupted — on exit."""
         try:
             yield
         except KeyboardInterrupt:
@@ -136,7 +138,7 @@ class RunRecord:
             self.logger.exception("Simulation execution failed before completion marker.")
             self._finish(RunStatus.FAILED, str(exc) or type(exc).__name__)
             raise
-        self._finish(RunStatus.SUCCESS)
+        self._finish(RunStatus.STOPPED if self.stopped else RunStatus.SUCCESS)
 
     def _finish(self, status: RunStatus, error: str = "") -> None:
         with sigterm_deferred():
@@ -145,6 +147,11 @@ class RunRecord:
     def _write_final_record(self, status: RunStatus, error: str) -> None:
         self.metrics.mark_sim_end()
         record_llm_usage_summary(self.cfg, models=self.models, metrics=self.metrics)
+        # The terminal manifest first: whatever fails after it, the run never stays
+        # recorded as "running". (Never raises; see the manifest module docstring.)
+        manifest_path = self.write_manifest(status, error)
+        if manifest_path is not None:
+            self.logger.info("Wrote run manifest to: %s", manifest_path)
         self.metrics.write_json(self.output_dir)
 
         completion_line = (
@@ -158,7 +165,3 @@ class RunRecord:
 
         if self.run_events is not None:
             self.run_events.emit("status", status=status.value, error=error or None)
-        # Self-describing run index (never raises; see manifest module docstring).
-        manifest_path = self.write_manifest(status, error)
-        if manifest_path is not None:
-            self.logger.info("Wrote run manifest to: %s", manifest_path)

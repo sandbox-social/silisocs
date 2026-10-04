@@ -34,6 +34,7 @@ from silisocs.evaluations.action_events import (
     resolve_stream_files,
 )
 from silisocs.evaluations.action_events import RUN_MANIFEST_FILENAME as MANIFEST_FILENAME
+from silisocs.evaluations.vocabulary import RunStatus
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.checkpointing import (
     CheckpointRestoreStrategy,
@@ -131,6 +132,7 @@ def plan_checkpoint_resume(
     if source_path is None:
         return ResumePlan()
     if in_place and not source_run:
+        _refuse_finished_run(Path(output_dir), current_config)
         _refuse_config_drift(Path(output_dir), current_config, derived_paths)
 
     resume_path = resolve_checkpoint_source(source_path, source_step)
@@ -257,10 +259,26 @@ def _previous_status(output_dir: Path) -> str:
     return str(json.loads(manifest.read_text(encoding="utf-8")).get("status") or "")
 
 
-def _refuse_config_drift(
-    output_dir: Path, current_config: Mapping[str, Any], derived_paths: Collection[str]
-) -> None:
-    """Refuse to auto-resume a checkpoint written under a different config."""
+def _refuse_finished_run(output_dir: Path, current_config: Mapping[str, Any]) -> None:
+    """Refuse to auto-resume a run that already completed the same ``num_steps``.
+
+    Its last checkpoint may predate its last episodes (a save cadence coarser than
+    one step), so resuming would re-run that tail and overwrite a finished result.
+    Raising ``num_steps`` is the deliberate way to extend it.
+    """
+    if _previous_status(output_dir) != RunStatus.SUCCESS:
+        return
+    previous_steps = _previous_config(output_dir).get("num_steps")
+    if previous_steps == current_config.get("num_steps"):
+        raise ValueError(
+            f"Run {output_dir} already completed num_steps={previous_steps}; relaunching it "
+            "would re-run its last episodes and overwrite its results. Use a new "
+            "output_dir, or raise num_steps to extend it."
+        )
+
+
+def _previous_config(output_dir: Path) -> dict[str, Any]:
+    """The previous run's effective config, or a clear error when it is missing."""
     previous_path = output_dir / EFFECTIVE_CONFIG_FILENAME
     if not previous_path.is_file():
         raise ValueError(
@@ -268,7 +286,14 @@ def _refuse_config_drift(
             f"{EFFECTIVE_CONFIG_FILENAME} to verify the config against. Resume it "
             "explicitly with sim.checkpoint.source_run, or use a new output_dir."
         )
-    previous = yaml.safe_load(previous_path.read_text(encoding="utf-8")) or {}
+    return dict(yaml.safe_load(previous_path.read_text(encoding="utf-8")) or {})
+
+
+def _refuse_config_drift(
+    output_dir: Path, current_config: Mapping[str, Any], derived_paths: Collection[str]
+) -> None:
+    """Refuse to auto-resume a checkpoint written under a different config."""
+    previous = _previous_config(output_dir)
     drift, added = config_drift(
         previous, current_config, exempt=_RESUMABLE_PATHS, derived=derived_paths
     )

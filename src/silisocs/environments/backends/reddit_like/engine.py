@@ -142,6 +142,10 @@ class RedditLikePlatform(SqliteSocialEngineBase):
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_sub_created ON posts(subreddit_id, created_at DESC)"
         )
+        # The subreddit feed orders by id, not created_at (see get_subreddit_posts).
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_sub_id_desc ON posts(subreddit_id, id DESC)"
+        )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_user_created ON posts(user_id, created_at DESC)"
         )

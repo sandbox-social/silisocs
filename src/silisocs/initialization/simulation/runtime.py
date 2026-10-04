@@ -13,7 +13,7 @@ from silisocs.initialization.simulation.seed_posts import (
 )
 from silisocs.runtime.class_loading import build_slot, call_capability
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.types import ActionOutput
+from silisocs.runtime.types import ActionOutput, require_committed
 
 
 class SimulationInitializer:
@@ -96,7 +96,8 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
                 requester="seed posts",
                 hint="Seed posts need a backend that can take a post.",
             )
-            game_master.resolve_action(agent.name, ActionOutput.from_tool_calls([call]))
+            report = game_master.resolve_action(agent.name, ActionOutput.from_tool_calls([call]))
+            require_committed(report, what=f"Seed post for {agent.name!r}")
 
 
 def build_simulation_initializer(

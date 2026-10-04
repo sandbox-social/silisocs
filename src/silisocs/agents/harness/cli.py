@@ -46,6 +46,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -59,6 +60,7 @@ from silisocs.agents.harness.adapter import (
 from silisocs.agents.harness.mcp_server import MCP_SERVER_NAME, MCP_TOKEN_ENV
 from silisocs.agents.harness.sandbox import LOOPBACK, Sandbox, SandboxProfile, build_sandbox
 from silisocs.agents.harness.types import HarnessTurnResult
+from silisocs.runtime.io.redaction import is_secret_key
 
 _PREVIEW_CHARS = 500
 _STDERR_TAIL_CHARS = 2000
@@ -133,6 +135,9 @@ class CliHarnessAdapter:
     sandbox_credential_paths: ClassVar[tuple[str, ...]] = ()
     sandbox_state_paths: ClassVar[tuple[str, ...]] = ()
     sandbox_domains: ClassVar[tuple[str, ...]] = ()
+    # The CLI's own login variables: the only secret-looking environment variables
+    # handed to its process (and into its sandbox).
+    credential_env: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -206,7 +211,7 @@ class CliHarnessAdapter:
             install_paths=type(self).sandbox_install_paths,
             credential_paths=type(self).sandbox_credential_paths,
             state_paths=type(self).sandbox_state_paths,
-            env=(MCP_TOKEN_ENV, *self._isolation_env()),
+            env=(MCP_TOKEN_ENV, *self._isolation_env(), *type(self).credential_env),
             domains=type(self).sandbox_domains,
         )
 
@@ -231,10 +236,11 @@ class CliHarnessAdapter:
     def run_turn(self, request: HarnessTurnRequest) -> HarnessTurnResult:
         binding = self._require_binding()
         with binding.registry.bound(self._name, request.surface):
-            run = self._invoke(request.message, self._session_id, fork=self._fork_next)
+            run = self._invoke(
+                request.message, self._session_id, fork=self._fork_next, phase="action"
+            )
         self._session_id = run.session_id or self._session_id
         self._fork_next = False
-        self._book(run, "action")
         return HarnessTurnResult(
             final_text=run.final_text,
             usage=run.usage,
@@ -244,8 +250,7 @@ class CliHarnessAdapter:
 
     def run_probe(self, request: HarnessProbeRequest) -> str:
         """Answer on a fork of the agent's session (never written back), with no tools."""
-        run = self._invoke(request.instruction, self._session_id, fork=True)
-        self._book(run, "probe")
+        run = self._invoke(request.instruction, self._session_id, fork=True, phase="probe")
         return run.final_text
 
     # ---- checkpoint ------------------------------------------------------- #
@@ -261,37 +266,48 @@ class CliHarnessAdapter:
 
     # ---- one invocation --------------------------------------------------- #
 
-    def _invoke(self, message: str, session_id: str, *, fork: bool) -> CliRun:
+    def _invoke(self, message: str, session_id: str, *, fork: bool, phase: str) -> CliRun:
+        """Run the CLI once; book the usage it reports (even when the run then fails)."""
         binding = self._require_binding()
         session_id, fork = self._prepare_session(session_id, fork)
         argv = self._prefixed(self._command(binding, session_id=session_id, fork=fork))
+        proc = self._spawn(argv, cwd=binding.workspace, stdin=subprocess.PIPE)
         try:
-            proc = subprocess.run(
-                argv,
-                input=message,
-                cwd=binding.workspace,
-                env=self._env(),
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_s,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise HarnessProcessError(
-                f"{self._program!r} is not installed or not on PATH ({exc})."
-            ) from exc
+            stdout, stderr = proc.communicate(message, timeout=self._timeout_s)
         except subprocess.TimeoutExpired as exc:
+            # The CLI and every process it spawned: a survivor would keep acting
+            # under this agent's token in its next turn.
+            kill_process_group(proc)
             raise HarnessProcessError(
                 f"{self._program} turn for {self._name!r} exceeded timeout_s={self._timeout_s:g}."
             ) from exc
-        run = self._parse(proc.stdout)
+        run = self._parse(stdout)
+        self._book(run, phase)
         if proc.returncode != 0 or run.error:
-            tail = (proc.stderr or proc.stdout)[-_STDERR_TAIL_CHARS:].strip()
+            tail = (stderr or stdout)[-_STDERR_TAIL_CHARS:].strip()
             detail = " ".join(part for part in (run.error, tail) if part)
             raise HarnessProcessError(
                 f"{self._program} turn for {self._name!r} failed (exit {proc.returncode}): {detail}"
             )
         return run
+
+    def _spawn(self, argv: Sequence[str], *, cwd: Any, stdin: Any) -> subprocess.Popen[str]:
+        """Start the CLI in its own process group, pipes as text, with the agent's env."""
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=self._env(),
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise HarnessProcessError(
+                f"{self._program!r} is not installed or not on PATH ({exc})."
+            ) from exc
 
     def _prepare_session(self, session_id: str, fork: bool) -> tuple[str, bool]:
         """The session to resume and whether the CLI command itself must fork it."""
@@ -317,8 +333,16 @@ class CliHarnessAdapter:
         return [*prefix, *command]
 
     def _env(self) -> dict[str, str]:
+        """The CLI's environment: ours minus every secret it does not need.
+
+        Provider keys and other credentials in the runner's environment never reach a
+        process that may hold a shell; the CLI's own login variables
+        (``credential_env``) and the agent's tool-server token do.
+        """
         token = self._require_binding().token
-        return {**os.environ, **self._isolation_env(), MCP_TOKEN_ENV: token}
+        keep = set(type(self).credential_env)
+        inherited = {k: v for k, v in os.environ.items() if k in keep or not is_secret_key(k)}
+        return {**inherited, **self._isolation_env(), MCP_TOKEN_ENV: token}
 
     def _isolation_env(self) -> dict[str, str]:
         """Environment that keeps the user's own instructions and memory out of the CLI."""
@@ -345,6 +369,15 @@ class CliHarnessAdapter:
     def _parse(self, stdout: str) -> CliRun:
         """Parse the CLI's JSONL event stream."""
         raise NotImplementedError
+
+
+def kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Kill a CLI started with ``start_new_session`` and everything it spawned, then reap it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (AttributeError, ProcessLookupError, PermissionError):  # no killpg, or gone
+        proc.kill()
+    proc.communicate()
 
 
 def jsonl_events(stdout: str) -> list[Mapping[str, Any]]:

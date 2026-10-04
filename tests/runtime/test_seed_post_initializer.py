@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from silisocs.environments.backends.base import ActionResult, app_action
+from silisocs.environments.backends.social.app import CustomVerb, SocialBackendApp
+from silisocs.environments.gm.components.resolve import ToolCallingResolveComponent
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation import (
     SeedPostsSimulationInitializer,
@@ -190,3 +194,44 @@ def test_an_unowned_flow_with_several_gms_raises_instead_of_guessing() -> None:
             agent_flow_tags={"A": "c"},
         )
     assert first.resolved == []
+
+
+# ------------------------------------------------------------ rejected seed posts
+
+
+class _ClosedForPostingApp(SocialBackendApp):
+    """A social backend whose post action declines every post."""
+
+    def name(self) -> str:
+        return "closed"
+
+    def description(self) -> str:
+        return "posting is closed"
+
+    def custom_verbs(self) -> Mapping[str, CustomVerb]:
+        return {"post": CustomVerb("create_post", lambda content, _target: {"text": content})}
+
+    @app_action(selectable_name="create_post", description="Post.")
+    def create_post(self, agent_name: str, text: str = "") -> ActionResult:
+        del agent_name, text
+        return ActionResult("Posting is closed for the season.", committed=False)
+
+
+class _ResolvingGM(_GM):
+    """A GM that runs seed posts through the real tool-calling resolve path."""
+
+    def __init__(self, backend: Any) -> None:
+        super().__init__("social", ("default",), backend=backend)
+        self._resolve = ToolCallingResolveComponent(backend=backend)
+
+    def resolve_action(self, agent_name: str, action: Any) -> Any:
+        return self._resolve.resolve_action(agent_name, action)
+
+
+def test_a_seed_post_the_backend_rejects_fails_loudly() -> None:
+    """A seed post has no agent to read the refusal: a rejected post fails the run."""
+    app = _ClosedForPostingApp()
+    gm = _ResolvingGM(app)
+    with pytest.raises(ValueError, match=r"Seed post for 'A' was rejected: Posting is closed"):
+        _seed(SeedPostsSimulationInitializer(seed_post_provider=_Provider()), ["A"], [gm])
+    assert app.count_committed_events() == 0

@@ -116,7 +116,8 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
         for events_file in context.action_events_files:
-            for row in iter_jsonl(events_file):
+            # A torn last line belongs to the crashed segment being discarded.
+            for row in iter_jsonl(events_file, tolerate_torn_tail=True):
                 fields = _replay_event_fields(row, context.checkpoint_step)
                 if fields is None:
                     continue

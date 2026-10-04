@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import contextvars
+import logging
 import os
 import random
 import time
@@ -24,6 +25,10 @@ _RETRY_SETTINGS: dict[str, tuple[str, float, type]] = {
     "_backoff_base_seconds": ("SIM_LLM_BACKOFF_BASE_SECONDS", 5, float),
     "_backoff_max_seconds": ("SIM_LLM_BACKOFF_MAX_SECONDS", 30.0, float),
 }
+# Backoff jitter draws from its own generator: the seeded global ``random`` is
+# simulation state (checkpointed and restored), and network flakiness must not move it.
+_JITTER = random.Random()
+_LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -311,17 +316,22 @@ class LanguageModel(ABC):
     def _is_retryable(self, exc: Exception, *, catch_all: bool) -> bool:
         """Whether a failed attempt is worth retrying (hook).
 
-        ``catch_all`` marks calls whose failures include unparsable replies worth
-        re-asking. The default retries those, plus connection/timeout errors;
-        providers override this with their client's transient error types.
+        Connection and timeout errors always are. ``catch_all`` marks calls whose
+        reply is parsed (tool calls, structured output): an unparsable or invalid
+        reply (``ValueError``, :class:`InvalidResponseError`) is worth re-asking. A
+        programming or configuration error (``TypeError``, a bad argument) fails the
+        same way on every attempt and raises at once. Providers extend this with
+        their client's transient error types.
         """
-        return catch_all or isinstance(exc, (ConnectionError, TimeoutError))
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return True
+        return catch_all and isinstance(exc, (ValueError, InvalidResponseError))
 
     def _retry_delay(self, attempt: int) -> float:
         """Seconds to wait before retry ``attempt + 1`` (hook): capped exponential + jitter."""
         base = float(self._retry_setting("_backoff_base_seconds"))
         cap = float(self._retry_setting("_backoff_max_seconds"))
-        return min(base * (2**attempt), cap) + random.uniform(0, base)
+        return min(base * (2**attempt), cap) + _JITTER.uniform(0, base)
 
     def _backoff_or_fail(self, exc: Exception, attempt: int, label: str, catch_all: bool) -> float:
         """Return the delay before retrying ``exc``; raise it (or exhaustion) instead.
@@ -333,8 +343,15 @@ class LanguageModel(ABC):
         if not self._is_retryable(exc, catch_all=catch_all):
             self._record_retry_outcome(attempt, success=False)
             raise exc
-        print(f"{label} error (attempt {attempt + 1}): {exc}")
         max_retries = int(self._retry_setting("_max_retries"))
+        _LOGGER.warning(
+            "%s error (attempt %d of %d, model=%s): %s",
+            label,
+            attempt + 1,
+            max_retries + 1,
+            self.model_name,
+            exc,
+        )
         if attempt >= max_retries:
             self._record_retry_outcome(attempt, success=False)
             raise RuntimeError(
@@ -447,12 +464,16 @@ def model_turn_context(
         with model_turn_context(agent, phase="routing", episode_idx=ctx.step):
             answer = agent.act(spec)
 
-    Duck-typed: an agent without a ``model``, or a model without
-    ``set_runtime_context``/``clear_runtime_context``, is a no-op.
+    Nested brackets restore the outer context on exit (a routing ask inside an
+    action turn leaves the turn's attribution intact). Duck-typed: an agent without
+    a ``model``, or a model without ``set_runtime_context``/``clear_runtime_context``,
+    is a no-op.
     """
     model = getattr(agent, "model", None)
     set_ctx = getattr(model, "set_runtime_context", None)
     clear_ctx = getattr(model, "clear_runtime_context", None)
+    read_ctx = getattr(model, "runtime_context", None)
+    outer = dict(read_ctx()) if callable(read_ctx) else {}
     if callable(set_ctx):
         set_ctx(agent_name=agent.name, episode_idx=episode_idx, phase=phase, action_tag=action_tag)
     try:
@@ -460,6 +481,13 @@ def model_turn_context(
     finally:
         if callable(clear_ctx):
             clear_ctx()
+        if outer and callable(set_ctx):
+            set_ctx(
+                agent_name=outer.get("agent_name"),
+                episode_idx=outer.get("episode_idx"),
+                phase=outer.get("phase"),
+                action_tag=outer.get("tag"),
+            )
 
 
 class NoLanguageModel(LanguageModel):

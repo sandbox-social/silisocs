@@ -189,11 +189,17 @@ def test_every_registered_health_counter_reaches_the_manifest(tmp_path: Path) ->
     unreported.
     """
     from silisocs.agents.harness.bridge import HARNESS_TOOL_FAILURES_COUNTER
+    from silisocs.environments.gm.components.base import ACTION_FLOW_FILTERED_COUNTER
     from silisocs.evaluations.run_artifact import load_run
     from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
     from silisocs.simulation_engines.policies.routers import ROUTING_FALLBACKS_COUNTER
 
-    assert {HARNESS_TOOL_FAILURES_COUNTER, ROUTING_FALLBACKS_COUNTER} <= set(HEALTH_COUNTERS)
+    assert {
+        HARNESS_TOOL_FAILURES_COUNTER,
+        ROUTING_FALLBACKS_COUNTER,
+        ACTION_FLOW_FILTERED_COUNTER,
+    } <= set(HEALTH_COUNTERS)
+    assert ACTION_FLOW_FILTERED_COUNTER == "action_flow_filtered"
 
     run = tmp_path / "run"
     run.mkdir()

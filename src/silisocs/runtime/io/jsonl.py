@@ -15,6 +15,7 @@ from typing import Any
 
 from silisocs.runtime.io.atomic import open_atomic
 from silisocs.runtime.io.json_safe import json_safe
+from silisocs.runtime.io.jsonl_read import iter_jsonl
 
 
 class _AsyncJsonlWriter:
@@ -151,11 +152,13 @@ def rewrite_jsonl(path: Path, keep: Callable[[dict[str, Any]], bool]) -> None:
 
     The caller guarantees no writer holds ``path`` open (see
     :func:`close_jsonl_writers`); a writer would keep appending to the replaced file.
+    A torn last line (the writer was killed mid-append) is dropped with a warning,
+    since the file is rewritten exactly to recover from such an exit.
     """
-    with path.open(encoding="utf-8") as src, open_atomic(path) as dst:
-        for line in src:
-            if line.strip() and keep(json.loads(line)):
-                dst.write(line if line.endswith("\n") else line + "\n")
+    with open_atomic(path) as dst:
+        for row in iter_jsonl(path, tolerate_torn_tail=True):
+            if keep(row):
+                dst.write(json.dumps(row, ensure_ascii=True) + "\n")
 
 
 def append_jsonl_line(path: Path, item: Any, lock: threading.Lock | None = None) -> None:

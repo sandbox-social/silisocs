@@ -1124,3 +1124,80 @@ def test_prepare_still_checks_targets() -> None:
         prepare_interventions(
             engine, agents=[_Agent("B")], game_masters=[], start_step=0, max_steps=3
         )
+
+
+# ------------------------------------------------------- rejected injections fail loudly
+
+
+class _MessagingAgent:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def observe(self, text: str) -> None:
+        del text
+
+
+def _messaging_gm(tmp_path: Any) -> ComponentGameMaster:
+    """A real GM over the ``messaging`` backend with the tool-calling resolver."""
+    agents = [_MessagingAgent("Alice"), _MessagingAgent("Bob")]
+    gm = ComponentGameMaster(
+        name="chat",
+        backend_config={"backend_type": "messaging", "output_dir": str(tmp_path)},
+        agents=agents,
+        components={"initialize": {"built_in": "none"}, "resolve": {"built_in": "tool_calling"}},
+        action_mode="generic",
+    )
+    gm.backend.initialize(agent_names=[agent.name for agent in agents])
+    return gm
+
+
+def _inject_action_schedule(
+    action: str, args: dict[str, Any] | None = None
+) -> InterventionSchedule:
+    spec: dict[str, Any] = {"kind": "inject_action", "agent": "Alice", "action": action}
+    if args is not None:
+        spec["args"] = args
+    return InterventionSchedule.parse(
+        OmegaConf.create({"interventions": [{"at_step": 1, "actions": [spec]}]})
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "args", "reason"),
+    [
+        ("no_such_action", None, "Unknown action"),
+        ("SEND_MESSAGE", {"txt": "hi"}, "txt"),
+    ],
+)
+def test_an_injection_the_backend_rejects_fails_the_run(
+    tmp_path: Any, action: str, args: dict[str, Any] | None, reason: str
+) -> None:
+    """No agent reads an injected action's refusal, so a rejection raises instead of
+    passing as an intervention that fired.
+    """
+    gm = _messaging_gm(tmp_path)
+    schedule = _inject_action_schedule(action, args)
+    with pytest.raises(ValueError, match=r"interventions\[0\]\.actions\[0\].*rejected") as info:
+        schedule.apply_due(
+            step=1, engine=_Engine(), game_masters=[gm], agents=[_MessagingAgent("Alice")]
+        )
+    assert "'Alice' at step 1" in str(info.value)
+    assert reason in str(info.value)  # the backend's own reason rides on the error
+    assert gm.backend.count_committed_events() == 0
+
+
+def test_a_valid_injection_commits_and_returns_the_report(tmp_path: Any) -> None:
+    gm = _messaging_gm(tmp_path)
+    schedule = _inject_action_schedule("SEND_MESSAGE", {"recipient": "Bob", "text": "hi Bob"})
+    schedule.apply_due(
+        step=1, engine=_Engine(), game_masters=[gm], agents=[_MessagingAgent("Alice")]
+    )
+    (row,) = gm.backend.iter_committed_events(labels=["send_message"])
+    assert (row["source_user"], row["episode"]) == ("Alice", 1)
+    assert row["data"]["text"] == "hi Bob"
+    # The ctx seam hands a custom handler the GM's report (commit counts included).
+    report = _ctx(_Engine(), [gm], [], step=2).resolve_action(  # type: ignore[list-item]
+        gm, "Bob", ActionOutput.from_tool_calls([ToolCall("BROADCAST", {"text": "all"})])
+    )
+    assert (report.committed, report.attempted) == (1, 1)  # type: ignore[attr-defined]
+    assert gm.backend.count_committed_events(labels=["broadcast_message"], since_episode=2) == 1

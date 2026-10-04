@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -81,3 +82,27 @@ def test_rewrite_jsonl_keeps_only_accepted_rows(tmp_path: Path) -> None:
     rewrite_jsonl(path, lambda row: row["episode"] < 1)
 
     assert _lines(path) == [{"episode": 0}]
+
+
+def test_rewrite_jsonl_drops_a_torn_last_line_with_a_warning(tmp_path: Path) -> None:
+    """A writer killed mid-append leaves a partial last line; the rewrite recovers from it."""
+    path = tmp_path / "events.jsonl"
+    path.write_text(
+        '{"episode": 0}\n{"episode": 1}\n{"episode": 2, "label": "cre', encoding="utf-8"
+    )
+
+    with pytest.warns(UserWarning, match="torn last line"):
+        rewrite_jsonl(path, lambda _row: True)
+
+    assert _lines(path) == [{"episode": 0}, {"episode": 1}]
+
+
+def test_rewrite_jsonl_still_raises_on_corruption_before_the_last_line(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    original = '{"episode": 0}\n{"episode": 1, "label": "cre\n{"episode": 2}\n'
+    path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=re.escape(str(path))):
+        rewrite_jsonl(path, lambda _row: True)
+
+    assert path.read_text(encoding="utf-8") == original  # the file is left untouched

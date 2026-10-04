@@ -260,3 +260,53 @@ def test_openai_provider_honors_api_base(monkeypatch) -> None:
         api_base="http://proxy.local/v1",
     )
     assert str(model._client.base_url).startswith("http://proxy.local/v1")
+
+
+def _raw_tool_call(name: str | None, arguments: str) -> MagicMock:
+    call = MagicMock()
+    call.function.name = name
+    call.function.arguments = arguments
+    return call
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "match"),
+    [
+        ("post", "{not json", "malformed JSON"),
+        ("", '{"a": 1}', "without a name"),
+        ("post", "[1,2]", "must be a JSON object"),
+    ],
+    ids=["malformed-json", "blank-name", "non-object"],
+)
+def test_parse_tool_call_rejects_a_malformed_call(name: str, arguments: str, match: str) -> None:
+    from silisocs.runtime.language_models.openai import _parse_tool_call
+
+    with pytest.raises(ValueError, match=match):
+        _parse_tool_call(_raw_tool_call(name, arguments))
+
+
+def test_parse_tool_call_returns_a_typed_call() -> None:
+    from silisocs.runtime.language_models.openai import _parse_tool_call
+    from silisocs.runtime.types import ToolCall
+
+    assert _parse_tool_call(_raw_tool_call("name", '{"a": 1}')) == ToolCall("name", {"a": 1})
+
+
+def test_a_malformed_tool_call_is_re_asked_but_a_type_error_is_not() -> None:
+    """``catch_all`` covers the reply we could not use, never a programming error."""
+    model = _model(max_retries=3)
+    bad, good = _tool_response("f"), _tool_response("f")
+    bad.choices[0].message.tool_calls = [_raw_tool_call("f", "{not json")]
+    create = MagicMock(side_effect=[bad, good])
+    model._client = MagicMock()
+    model._client.chat.completions.create = create
+
+    calls = model.sample_tool_calls("hi", [{"type": "function", "function": {"name": "f"}}])
+    assert [call.name for call in calls] == ["f"]
+    assert create.call_count == 2
+
+    create = MagicMock(side_effect=TypeError("unexpected keyword argument"))
+    model._client.chat.completions.create = create
+    with pytest.raises(TypeError):
+        model.sample_tool_calls("hi", [{"type": "function", "function": {"name": "f"}}])
+    assert create.call_count == 1

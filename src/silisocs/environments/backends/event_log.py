@@ -21,8 +21,12 @@ from silisocs.environments.backends.event_semantics import resolve_event_semanti
 # Reserved checkpoint-payload key holding the committed-events mirror, written
 # beside a backend's own get_state() by BackendApp.checkpoint_state().
 COMMITTED_EVENTS_KEY = "committed_events"
-# Open while an action runs: a log_event inside it suppresses the automatic row.
-_ACTION_LOG_SCOPES: ContextVar[tuple[list[bool], ...]] = ContextVar(
+# One ``(id(backend), [logged])`` entry per action in flight on this thread/task,
+# outermost first: a log_event by that backend marks its innermost open action as
+# logged, which suppresses the automatic row for that action only. A nested action
+# (``outer`` invoking ``add``) and another backend's log_event leave the enclosing
+# action's own row intact.
+_ACTION_LOG_SCOPES: ContextVar[tuple[tuple[int, list[bool]], ...]] = ContextVar(
     "silisocs_action_log_scopes", default=()
 )
 # While replaying logged actions (checkpoint restore): ``(original_episode,)``.
@@ -145,8 +149,10 @@ class EventLog:
         attributes by, which is why this lives on the domain-neutral base rather
         than on the social subclass.
         """
-        for scope in _ACTION_LOG_SCOPES.get():
-            scope[0] = True
+        for owner, scope in reversed(_ACTION_LOG_SCOPES.get()):
+            if owner == id(self):
+                scope[0] = True
+                break
         replay = _REPLAY_EPISODE.get()
         self._committed_event_log().append(
             {

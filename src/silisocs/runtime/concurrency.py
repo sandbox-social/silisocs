@@ -54,7 +54,16 @@ class EventLoopThread:
 
     def _run(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        while True:
+            try:
+                self._loop.run_forever()
+            except (SystemExit, KeyboardInterrupt):
+                # Raised by a turn's task: asyncio records it on that task's future
+                # (whose caller re-raises it, as a thread pool would) and then lets it
+                # out of run_forever. Keep serving the other turns and the pending
+                # callbacks, or every future still in flight would hang forever.
+                continue
+            return
 
     @property
     def alive(self) -> bool:

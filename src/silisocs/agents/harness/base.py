@@ -224,23 +224,35 @@ class HarnessAgent(Agent):
         surface = action_spec.extra_args.get(TOOL_SURFACE_KEY)
         if not isinstance(surface, ToolSurface):
             return self._act_probe(action_spec)
-        request = self._build_turn_request(action_spec, surface)
-        result = self._coerce_turn_result(self._adapter.run_turn(request))
+        with self._observations_kept_on_failure():
+            request = self._build_turn_request(action_spec, surface)
+            result = self._coerce_turn_result(self._adapter.run_turn(request))
         return self._turn_to_output(result, surface)
 
     async def act_async(self, action_spec: ActionSpec) -> ActionOutput:
         surface = action_spec.extra_args.get(TOOL_SURFACE_KEY)
         if not isinstance(surface, ToolSurface):
             return await asyncio.to_thread(self._act_probe, action_spec)
-        request = self._build_turn_request(action_spec, surface)
-        run_turn_async = getattr(self._adapter, "run_turn_async", None)
-        if callable(run_turn_async):
-            result = self._coerce_turn_result(await run_turn_async(request))
-        else:
-            result = self._coerce_turn_result(
-                await asyncio.to_thread(self._adapter.run_turn, request)
-            )
+        with self._observations_kept_on_failure():
+            request = self._build_turn_request(action_spec, surface)
+            run_turn_async = getattr(self._adapter, "run_turn_async", None)
+            if callable(run_turn_async):
+                result = self._coerce_turn_result(await run_turn_async(request))
+            else:
+                result = self._coerce_turn_result(
+                    await asyncio.to_thread(self._adapter.run_turn, request)
+                )
         return self._turn_to_output(result, surface)
+
+    @contextmanager
+    def _observations_kept_on_failure(self) -> Iterator[None]:
+        """A turn that raises consumed nothing: its observations wait for the next one."""
+        pending = self._observations.items
+        try:
+            yield
+        except Exception:
+            self._observations.restore([*pending, *self._observations.items])
+            raise
 
     def _build_turn_request(
         self, action_spec: ActionSpec, surface: ToolSurface

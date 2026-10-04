@@ -387,3 +387,57 @@ def test_flow_turn_policies_without_flow_grouping_fail_at_build(built_in: str) -
     )
     with pytest.raises(ValueError, match="would be ignored"):
         build_engine(cfg)
+
+
+# ------------------------------------------------------------------ finalize hook
+
+
+class _FinalizingBackend:
+    def __init__(self) -> None:
+        self.finalized = 0
+
+    def finalize(self) -> None:
+        self.finalized += 1
+
+
+class _RaisingLoop:
+    name = "raising_loop"
+
+    def run(self, **kwargs: Any) -> None:
+        del kwargs
+        raise RuntimeError("mid-loop failure")
+
+
+def test_run_loop_finalizes_every_backend_once_after_the_loop() -> None:
+    backend = _FinalizingBackend()
+    with_hook = _GM("game")
+    with_hook.backend = backend  # type: ignore[attr-defined]
+    without_hook = _GM("plain")
+    without_hook.backend = object()  # type: ignore[attr-defined]
+    no_backend = _GM("bare")  # a duck-typed GM with no backend at all
+
+    RuntimeEngine(loop_strategy=_LoopIgnoringInterventions()).run_loop(  # type: ignore[arg-type]
+        game_masters=[with_hook, without_hook, no_backend],
+        agents=[],
+        max_steps=2,
+        start_step=0,
+        verbose=False,
+        checkpoint_callback=None,
+    )
+    assert backend.finalized == 1
+
+
+def test_run_loop_does_not_finalize_when_the_loop_fails() -> None:
+    backend = _FinalizingBackend()
+    gm = _GM("game")
+    gm.backend = backend  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="mid-loop failure"):
+        RuntimeEngine(loop_strategy=_RaisingLoop()).run_loop(  # type: ignore[arg-type]
+            game_masters=[gm],
+            agents=[],
+            max_steps=2,
+            start_step=0,
+            verbose=False,
+            checkpoint_callback=None,
+        )
+    assert backend.finalized == 0

@@ -32,6 +32,7 @@ across large agent populations.
 | `BinaryProbe` | Yes/No | "Would you vote for candidate X?" |
 | `ChoiceProbe` | One of N options | "Which candidate do you prefer: A, B, or C?" |
 | `FreeTextProbe` | Open-ended string | "What are your concerns about the election?" |
+| `StructuredProbe` | One JSON object matching `probe_data.schema`, through the model's structured-output path; asked on its own, never in the batched questionnaire | "Return `{mood, confidence}`." |
 
 ### Probe Configuration
 

@@ -186,6 +186,16 @@ inherited.
 | `sim.llm.extra_kwargs` | `{}` | Provider request kwargs such as OpenAI-compatible `extra_body` settings |
 | `sim.llm.pricing` | `null` | Optional `{input_per_1m, output_per_1m}` USD rate for cost reporting |
 
+**Retries.** Every provider shares one bounded retry loop: a transient provider error
+(connection, timeout, HTTP 408/409/429/5xx) and, for tool-call and structured-output
+requests, a reply that could not be used (no tool calls, malformed arguments,
+non-object JSON) are retried with capped exponential backoff; a programming or
+configuration error (a bad `model_kwargs` key, an unknown model, auth) raises at
+once. The loop is tuned per process by environment variables, not config:
+`SIM_LLM_MAX_RETRIES` (default 50), `SIM_LLM_BACKOFF_BASE_SECONDS` (5) and
+`SIM_LLM_BACKOFF_MAX_SECONDS` (30). Each retry is logged at WARNING by
+`silisocs.runtime.language_models.base`.
+
 **The no-op model cannot be combined with tool-call parsing.**
 `sim.llm.disabled: true` (equivalently `sim.llm.provider: disabled`) builds a
 no-op model whose tool-call sampling returns an **empty** list, which the agent
@@ -289,7 +299,7 @@ live in `sim.llm`, and they have opposite rules:
 | `sim.checkpoint.auto_resume` | `true` | Resume from this run's own output directory if it already contains checkpoints; ignored when `source_run` is set. Refused when the config changed since those checkpoints (see [Fresh start vs resume](#fresh-start-vs-resume)) |
 | `sim.checkpoint.branch.*` | `null` | Launcher-owned lineage metadata (`id`, `group_id`, `parent_run_id`, `checkpoint_step`, `mode`, `continuation_seed`, `override_keys` (default `[]`)). Studio writes it for checkpoint branches; ordinary resumes leave it unset. Any field set requires `id` and `sim.checkpoint.source_run` |
 | `sim.checkpoint.save.built_in` | `monolithic_json` | On-disk checkpoint layout: `monolithic_json` (one JSON per step, the long-standing format) or `sharded` (a `step_N_checkpoint.json` manifest + NDJSON object shards + raw SQLite sidecar `.db` files with sha256; `params.objects_per_shard`, default 500). Restore reads both layouts transparently; `class_path` accepts a custom `CheckpointSaveStrategy` |
-| `sim.checkpoint.restore.built_in` | `social_action_event_replay` | Checkpoint restore strategy when `source_run` is set |
+| `sim.checkpoint.restore.built_in` | `social_action_event_replay` | Checkpoint restore strategy for any resume (`source_run`, or an auto-resume of this run's own checkpoints) |
 | `sim.telemetry.record_active_agent_names` | `false` | Retain each episode's active-agent *name list* in `sim_metrics.json` (kept in memory for the whole run — O(active × steps)). Counts (`active_agents`) are always recorded |
 | `sim.engine.step.built_in` | `base` | Engine step policy: `base`, `sequential`, `flow`, `multi_gm`, `multi_gm_serial`, `multi_gm_staged`, or `autonomous` (agents free-run concurrently until an action budget or deadline ends the episode; see [Autonomous episodes](#autonomous-episodes)). The three `multi_gm*` strategies select the flow-chain traversal mode: `multi_gm` (concurrent, default — flows advance as independent pipelines, serializing only when two flows touch the same GM), `multi_gm_serial` (legacy row-major — each flow runs its full GM chain to completion before the next), `multi_gm_staged` (column-major with a global per-stage barrier — all flows advance one stage at a time). A `class_path` strategy is built the same way: the engine-level keys (`agent_to_flow`, `gm_turn_policies`, `gm_concurrency_caps`) are consumed by the engine, and `flow_order`, `flow_turn_policies` (as built turn policies), `flow_chains`, and `seed` are passed only when its constructor declares them; every other key is its own strict param |
 | `sim.engine.step.params.gm_turn_policies` | `{}` | Per-GM turn policy overrides keyed by GM name, each value a turn-policy [slot](#slots); applies under any step mode and is resolved per batch by GM name |
@@ -2132,6 +2142,10 @@ Every run makes one fresh-start-vs-resume decision before it writes anything:
   naming the changed keys. Keys the old config lacks (new defaults from an upgrade)
   only warn. Continue deliberately under a new config with `sim.checkpoint.source_run`.
   A resume whose checkpoint already covers `num_steps` fails: there is nothing to run.
+  Relaunching a run that already finished (`status: success`) with the same
+  `num_steps` also fails: its last checkpoint may predate its last episodes, and
+  resuming would re-run that tail and overwrite a finished result. Raise `num_steps`
+  to extend it, or use a new `output_dir`.
 - **In-place resume from checkpoint N** (auto-resume, or `source_run` pointing at the
   run itself — a deliberate rewind): once the checkpoint is restored, the abandoned
   timeline is dropped — checkpoints later than N, and event-log rows for episodes

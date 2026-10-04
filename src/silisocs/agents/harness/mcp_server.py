@@ -74,7 +74,14 @@ class McpTools:
         """Handle one JSON-RPC request (``initialize`` / ``tools/list`` / ``tools/call``)."""
         method = str(request.get("method") or "")
         request_id = request.get("id")
-        result = self._dispatch(method, request.get("params") or {}, agent_name=agent_name)
+        params = request.get("params") or {}
+        if not isinstance(params, Mapping):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32602, "message": "params must be an object."},
+            }
+        result = self._dispatch(method, params, agent_name=agent_name)
         if result is None:
             return {
                 "jsonrpc": "2.0",

@@ -197,6 +197,7 @@ def test_run_status_matches_what_the_session_records() -> None:
     assert {status.value for status in RunStatus} == {
         "running",
         "success",
+        "stopped",
         "failed",
         "interrupted",
     }

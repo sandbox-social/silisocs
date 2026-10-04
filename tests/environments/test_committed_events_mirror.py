@@ -14,9 +14,10 @@ from typing import Any, NoReturn
 
 import pytest
 
-from silisocs.environments.backends.base import ActionResult
+from silisocs.environments.backends.base import ActionResult, BackendApp, app_action
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from silisocs.runtime.types import SYSTEM_ACTOR
 
 
 def _rejected(result: Any) -> str:
@@ -265,3 +266,57 @@ def test_reddit_failed_invocation_leaves_no_committed_row(tmp_path: Any) -> None
     assert logger.rows == []
     assert app.count_committed_events(labels=["upvote"]) == 1  # only the real vote
     app.shutdown()
+
+
+# ------------------------------------------------- auto-log suppression is scoped
+
+
+class _Nesting(BackendApp):
+    """``outer`` invokes ``add`` through the public dispatch seam; both commit."""
+
+    def name(self) -> str:
+        return "nesting"
+
+    def description(self) -> str:
+        return "nested actions"
+
+    @app_action(selectable_name="add", description="Add.")
+    def add(self, agent_name: str, amount: int = 1) -> str:
+        return f"{agent_name} +{amount}"
+
+    @app_action(selectable_name="outer", description="Outer.")
+    def outer(self, agent_name: str) -> str:
+        ok, message = self.invoke_action_detailed("add", {"agent_name": agent_name, "amount": 2})
+        assert ok, message
+        return f"{agent_name} outer"
+
+    @app_action(selectable_name="ping", description="Ping another backend.")
+    def ping(self, agent_name: str) -> str:
+        OTHER.log_event(SYSTEM_ACTOR, "note", {"from": agent_name})
+        return f"{agent_name} pinged"
+
+
+OTHER = _Nesting()
+
+
+def test_a_nested_invoke_auto_logs_both_the_inner_and_the_outer_action() -> None:
+    """A log_event marks only the innermost open action of the SAME backend as
+    logged: ``add``'s own auto row must not swallow ``outer``'s.
+    """
+    logger = _RecordingLogger()
+    app = _Nesting()
+    app.action_logger = logger
+    ok, message = app.invoke_action_detailed("outer", {"agent_name": "Ada"})
+    assert (ok, message) == (True, "Ada outer")
+    assert [row["label"] for row in app.iter_committed_events()] == ["add", "outer"]
+    assert [row["label"] for row in logger.rows] == ["add", "outer"]
+    assert [row["source_user"] for row in logger.rows] == ["Ada", "Ada"]
+
+
+def test_another_backends_log_event_leaves_this_actions_auto_row_intact() -> None:
+    OTHER._committed_event_log().clear()
+    app = _Nesting()
+    ok, _message = app.invoke_action_detailed("ping", {"agent_name": "Ada"})
+    assert ok
+    assert [row["label"] for row in app.iter_committed_events()] == ["ping"]
+    assert [row["label"] for row in OTHER.iter_committed_events()] == ["note"]

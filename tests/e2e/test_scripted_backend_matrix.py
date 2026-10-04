@@ -391,11 +391,11 @@ def test_public_goods_scripted_full_pipeline_and_eval(tmp_path: Path) -> None:
         for agent, amount in PublicGoodsBehavior._AMOUNTS.items()
     }
     resolved = [row for row in rows if row.get("label") == "round_resolved"]
-    assert [row["data"]["round"] for row in resolved] == [0]  # final round has no update
+    assert [row["data"]["round"] for row in resolved] == [0, 1]  # finalize() resolves the last
     assert resolved[0]["data"]["pool"] == 35.0  # 20 + 10 + 5 + 0
 
     # The study's evaluator scores the real run output: rate = 35/80 per round,
-    # rounds from the manifest (so the update-less final round still counts).
+    # rounds from the manifest.
     from tests.evaluations.test_public_goods_eval import _EVAL
 
     result = _EVAL.evaluate_run_dir(output_dir)

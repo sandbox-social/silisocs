@@ -431,31 +431,32 @@ class ActionSurface:
         # the log's order is the order state actually changed.
         with self.state_lock:
             scope = [False]
-            token = _ACTION_LOG_SCOPES.set((*_ACTION_LOG_SCOPES.get(), scope))
+            # The scope stays open while this action's own automatic row is written,
+            # so that row marks this action (not an enclosing one) as logged.
+            token = _ACTION_LOG_SCOPES.set((*_ACTION_LOG_SCOPES.get(), (id(self), scope)))
             try:
                 raw = getattr(self, descriptor.name)(**processed)
+                committed: bool
+                message: str | None
+                extra: Mapping[str, Any] | None
+                if isinstance(raw, ActionResult):
+                    committed, message, extra = raw.committed, raw.message, raw.data
+                else:
+                    committed, message, extra = True, None if raw is None else str(raw), None
+
+                if committed and descriptor.log and not scope[0]:
+                    data = {
+                        key: value
+                        for key, value in processed.items()
+                        if key != RUNTIME_AGENT_PARAM and value is not None
+                    }
+                    data.update(dict(extra or {}))
+                    if "message" not in data:
+                        data["message"] = message
+                    source_user = str(processed.get(RUNTIME_AGENT_PARAM) or SYSTEM_ACTOR)
+                    self._log_action_event(source_user, descriptor.log_as, data)
             finally:
                 _ACTION_LOG_SCOPES.reset(token)
-
-            committed: bool
-            message: str | None
-            extra: Mapping[str, Any] | None
-            if isinstance(raw, ActionResult):
-                committed, message, extra = raw.committed, raw.message, raw.data
-            else:
-                committed, message, extra = True, None if raw is None else str(raw), None
-
-            if committed and descriptor.log and not scope[0]:
-                data = {
-                    key: value
-                    for key, value in processed.items()
-                    if key != RUNTIME_AGENT_PARAM and value is not None
-                }
-                data.update(dict(extra or {}))
-                if "message" not in data:
-                    data["message"] = message
-                source_user = str(processed.get(RUNTIME_AGENT_PARAM) or SYSTEM_ACTOR)
-                self._log_action_event(source_user, descriptor.log_as, data)
             return committed, message
 
     def action_accepts_param(self, action_name: str, parameter_name: str) -> bool:

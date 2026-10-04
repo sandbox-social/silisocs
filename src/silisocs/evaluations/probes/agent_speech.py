@@ -187,11 +187,18 @@ def _stamp_and_log(probe_event_logger, agent_results: list[dict], anchor: str) -
 
 
 def deploy_probes_to_agent(agent, probes, probe_event_logger, anchor: str = "pre_step"):
-    """Run all probes against a single agent, trying structured mode first."""
+    """Run all probes against a single agent: one text questionnaire for the probes
+    that batch, a call of its own for each probe that does not (``batchable = False``).
+    """
     if not probes:
         return
 
-    agent_results: list[dict] = []
+    alone = [probe for probe in probes if not getattr(probe, "batchable", True)]
+    agent_results: list[dict] = _run_single_probes(agent, alone) if alone else []
+    probes = [probe for probe in probes if probe not in alone]
+    if not probes:
+        _stamp_and_log(probe_event_logger, agent_results, anchor)
+        return
     try:
         answers_by_id = _ask_structured_questionnaire(agent, probes)
     except Exception as exc:
@@ -199,7 +206,7 @@ def deploy_probes_to_agent(agent, probes, probe_event_logger, anchor: str = "pre
             "Structured probe questionnaire failed for agent=%s. Falling back to single-probe mode.",
             _agent_name(agent),
         )
-        agent_results = _run_single_probes(agent, probes, structured_error=exc)
+        agent_results += _run_single_probes(agent, probes, structured_error=exc)
         _stamp_and_log(probe_event_logger, agent_results, anchor)
         return
 

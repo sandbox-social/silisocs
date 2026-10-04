@@ -307,6 +307,7 @@ def test_backend_app_body_is_the_authoring_contract() -> None:
         "initialize",
         "update",
         "observe",
+        "finalize",
         "shutdown",
         "get_state",
         "set_state",

@@ -6,6 +6,7 @@ answer parsing, bounded observation buffers, and Model Proxy hardening.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 import threading
@@ -188,6 +189,54 @@ def test_observation_buffer_is_bounded() -> None:
     for idx in range(10):
         agent.observe(f"obs {idx}")
     assert agent.get_state()["observations"] == ["obs 7", "obs 8", "obs 9"]
+
+
+class _FailOnceAdapter:
+    """Raises on its first turn, then records every request it serves."""
+
+    def __init__(self) -> None:
+        self.failures_left = 1
+        self.requests: list[Any] = []
+
+    def run_turn(self, request: Any) -> str:
+        if self.failures_left:
+            self.failures_left -= 1
+            raise RuntimeError("harness crashed mid-turn")
+        self.requests.append(request)
+        return "done"
+
+
+def test_a_failed_turn_keeps_its_observations_for_the_next_one(twitter: Any) -> None:
+    adapter = _FailOnceAdapter()
+    agent = HarnessAgent(ScriptedLanguageModel(), name="Alice", adapter=adapter)
+    agent.observe("Bob posted X")
+    agent.observe("Carol replied Y")
+    with pytest.raises(RuntimeError, match="crashed"):
+        agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    # The turn consumed nothing: both observations are still buffered, in order...
+    assert agent.get_state()["observations"] == ["Bob posted X", "Carol replied Y"]
+    # ...and an observation arriving before the retry lands after them.
+    agent.observe("Dan liked Z")
+    out = agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    assert out.text == "done"
+    (request,) = adapter.requests
+    assert request.observations == "Bob posted X\nCarol replied Y\nDan liked Z"
+    assert agent.get_state()["observations"] == []  # the successful turn drained them
+
+
+def test_a_failed_async_turn_keeps_its_observations_too(twitter: Any) -> None:
+    adapter = _FailOnceAdapter()
+    agent = HarnessAgent(ScriptedLanguageModel(), name="Alice", adapter=adapter)
+    agent.observe("Bob posted X")
+    agent.observe("Carol replied Y")
+    spec = _turn_spec(ToolSurface(backend=twitter, agent_name="Alice"))
+    with pytest.raises(RuntimeError, match="crashed"):
+        asyncio.run(agent.act_async(spec))
+    assert agent.get_state()["observations"] == ["Bob posted X", "Carol replied Y"]
+    out = asyncio.run(agent.act_async(spec))
+    assert out.text == "done"
+    (request,) = adapter.requests
+    assert request.observations == "Bob posted X\nCarol replied Y"
 
 
 # --------------------------------------------------------------------------- #

@@ -36,6 +36,18 @@ class EventSemantics:
     label_tags: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        groups: tuple[tuple[str, Mapping[str, Any]], ...] = (
+            ("roles", self.roles),
+            ("fields", self.fields),
+            ("labels", self.label_tags),
+        )
+        for group, mapping in groups:
+            for key, value in mapping.items():
+                if isinstance(value, str):  # would otherwise explode into characters
+                    raise TypeError(
+                        f"EventSemantics {group}[{key!r}] must be a list of names, "
+                        f"not the string {value!r}."
+                    )
         object.__setattr__(
             self,
             "roles",

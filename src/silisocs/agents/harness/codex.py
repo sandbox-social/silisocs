@@ -45,6 +45,7 @@ from silisocs.agents.harness.cli import (
     CliRun,
     HarnessProcessError,
     jsonl_events,
+    kill_process_group,
     preview,
 )
 from silisocs.agents.harness.mcp_server import MCP_SERVER_NAME, MCP_TOKEN_ENV
@@ -76,6 +77,7 @@ class CodexAdapter(CliHarnessAdapter):
     sandbox_credential_paths = ("~/.codex/auth.json",)
     sandbox_state_paths = ("~/.codex",)
     sandbox_domains = ("chatgpt.com", "*.chatgpt.com", "*.openai.com")
+    credential_env = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
     def __init__(
         self,
@@ -202,24 +204,19 @@ class CodexAdapter(CliHarnessAdapter):
                 "params": {"threadId": thread_id, "excludeTurns": True},
             },
         ]
-        try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=self._require_binding().workspace,
-                env=self._env(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except FileNotFoundError as exc:
-            raise HarnessProcessError(f"{self._program!r} is not installed ({exc}).") from exc
+        proc = self._spawn(argv, cwd=self._require_binding().workspace, stdin=subprocess.PIPE)
         timer = threading.Timer(_FORK_TIMEOUT_S, proc.kill)
         timer.start()
         try:
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write("".join(json.dumps(request) + "\n" for request in requests))
-            proc.stdin.flush()
+            try:
+                proc.stdin.write("".join(json.dumps(request) + "\n" for request in requests))
+                proc.stdin.flush()
+            except BrokenPipeError as exc:  # the server died before reading its requests
+                raise HarnessProcessError(
+                    f"codex app-server exited before forking session {thread_id} for "
+                    f"{self._name!r}."
+                ) from exc
             for line in proc.stdout:  # read as the server answers; it stays running
                 reply = next((e for e in jsonl_events(line) if e.get("id") == 2), None)
                 if reply is None:
@@ -236,8 +233,7 @@ class CodexAdapter(CliHarnessAdapter):
             )
         finally:
             timer.cancel()
-            proc.kill()
-            proc.wait()
+            kill_process_group(proc)
 
     def _parse(self, stdout: str) -> CliRun:
         run = CliRun()

@@ -129,6 +129,9 @@ class ProbeBase(ABC):
 
     name: str
     analysis_kind: ClassVar[str | None] = None
+    # Whether the deployer may fold this probe's question into one text questionnaire
+    # with the agent's other probes. A probe whose answer is not text asks alone.
+    batchable: ClassVar[bool] = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -174,20 +177,20 @@ class ProbeBase(ABC):
     # ------------------------------------------------------------------
     # Execution
     # ------------------------------------------------------------------
-    def ask(self, agent: Any) -> str:
-        """Send the probe to the agent and return the raw response text."""
+    def ask(self, agent: Any) -> Any:
+        """Send the probe to the agent and return the raw response (text, by default)."""
         prompt = self.form_probe_for_agent(agent)
         return str(agent.act(action_spec=self._make_action_spec(prompt)))
 
     @abstractmethod
-    def parse_answer(self, raw: str) -> str | None:
-        """Extract the structured answer from raw LLM text."""
+    def parse_answer(self, raw: Any) -> Any:
+        """Extract the answer from the raw response."""
 
     def submit(self, agent: Any) -> dict[str, Any]:
         """Ask the agent and return a structured probe result dict."""
         return self.submit_with_raw_response(self.ask(agent))
 
-    def submit_with_raw_response(self, raw: str) -> dict[str, Any]:
+    def submit_with_raw_response(self, raw: Any) -> dict[str, Any]:
         """Parse a raw response and return a structured probe result dict."""
         return {
             "probe_type": self.name,
@@ -359,9 +362,14 @@ class FreeTextProbe(ProbeBase):
 
 
 class StructuredProbe(ProbeBase):
-    """Probe that asks for one JSON object through structured-response mode."""
+    """Probe that asks for one JSON object through structured-response mode.
+
+    Asked alone (never in the text questionnaire), through the agent's structured
+    output path; its ``probe_return`` is the object the model produced.
+    """
 
     analysis_kind = "freetext"
+    batchable = False
 
     def __init__(self, probe_data: dict[str, Any] | None = None):
         cfg = probe_data or {}
@@ -374,19 +382,24 @@ class StructuredProbe(ProbeBase):
         )
 
     def _make_action_spec(self, prompt: str) -> ActionSpec:
-        try:
-            return ActionSpec(
-                prompt=prompt,
-                output_type=OutputType.STRUCTURED,
-                tag="structured_probe",
-                extra_args={SCHEMA_KEY: self._schema},
+        return ActionSpec(
+            prompt=prompt,
+            output_type=OutputType.STRUCTURED,
+            tag="structured_probe",
+            extra_args={SCHEMA_KEY: self._schema},
+        )
+
+    def ask(self, agent: Any) -> dict[str, Any]:
+        """The structured object the agent produced (its ``ActionOutput.structured``)."""
+        output = agent.act(action_spec=self._make_action_spec(self.form_probe_for_agent(agent)))
+        structured = getattr(output, "structured", None)
+        if not isinstance(structured, Mapping):
+            raise TypeError(
+                f"{self.name}: the agent returned no structured object for a structured "
+                f"probe (got {type(output).__name__}); its model must support "
+                "sample_structured."
             )
-        except TypeError:
-            return ActionSpec(
-                prompt=prompt,
-                output_type=OutputType.STRUCTURED,
-                extra_args={SCHEMA_KEY: self._schema},
-            )
+        return dict(structured)
 
     def form_question_for_agent(self, agent: Any) -> str:
         agent_name = _get_agent_name(agent)
@@ -397,8 +410,8 @@ class StructuredProbe(ProbeBase):
         parts.append(self._question.format(**subs))
         return " ".join(parts)
 
-    def parse_answer(self, raw: Any) -> dict[str, Any] | None:  # type: ignore[override]
-        if isinstance(raw, dict):
+    def parse_answer(self, raw: Any) -> dict[str, Any] | None:
+        if isinstance(raw, Mapping):
             return dict(raw)
         raise TypeError("StructuredProbe expects a typed dict response.")
 

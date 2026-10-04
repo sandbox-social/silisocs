@@ -9,7 +9,8 @@ re-derives from scratch:
   rejected so no player can revise after seeing others act.
 * **Resolve-at-the-round-boundary** — :meth:`update` (the generic ``app_update``
   component) reveals and resolves every round whose action phase has finished,
-  strictly before the next round's observations are built.
+  strictly before the next round's observations are built; :meth:`finalize`
+  resolves the last round when the episode loop ends.
 * **Payoff bookkeeping** — per-player cumulative payoffs and per-round result
   summaries, both available to observation text.
 * **Committed-event logging** — each resolved round appends a ``round_resolved``
@@ -117,7 +118,14 @@ class SimultaneousRoundGame(BackendApp):
         treats an absentee as contributing zero — a non-action is a free-ride).
         """
         del agent_names, context
-        for rnd in range(int(step)):
+        self._resolve_rounds_before(int(step))
+
+    def finalize(self) -> None:
+        """Resolve the last round: no later step's :meth:`update` will reveal it."""
+        self._resolve_rounds_before(self.current_episode() + 1)
+
+    def _resolve_rounds_before(self, step: int) -> None:
+        for rnd in range(step):
             if rnd not in self._resolved:
                 self._resolve_round(rnd)
 

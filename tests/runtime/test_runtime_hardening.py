@@ -59,6 +59,26 @@ def test_malformed_checkpoint_config_fails_at_validation(checkpoint: dict, match
         validate_runtime_structure(OmegaConf.create({"sim": {"checkpoint": checkpoint}}))
 
 
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"eval": {"probes": {"enabled": True}}},  # the switch is deployment.enabled
+        {"sim": {"tool_calling": {"mdoe": "single"}}},
+        {"sim": {"initialization": {"agents": {"buit_in": "default"}}}},
+        {"sim": {"prompt_additions": {"typo": "x"}}},
+    ],
+    ids=[
+        "eval.probes.enabled",
+        "sim.tool_calling.mdoe",
+        "initialization.buit_in",
+        "prompt_additions",
+    ],
+)
+def test_misspelled_keys_in_framework_sections_fail_at_validation(cfg: dict) -> None:
+    with pytest.raises(ValueError, match=r"Unsupported config key\(s\)"):
+        validate_runtime_structure(OmegaConf.create(cfg))
+
+
 def test_redaction_covers_overrides_headers_and_url_passwords() -> None:
     redacted = redact_secrets(
         {

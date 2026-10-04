@@ -163,8 +163,10 @@ gm:
 Features:
 
 - Simultaneous contributions: `CONTRIBUTE` only buffers the round's choice, and
-  the per-round reveal + payoff runs in the backend's `update()` — so no player
-  sees another's current-round contribution.
+  the per-round reveal + payoff runs in the backend's `update()` at the next step
+  boundary — so no player sees another's current-round contribution. The last
+  round has no next step, so the base's `finalize()` (the run-end hook every
+  backend has) resolves it when the episode loop ends.
 - Every committed `contribute` row carries `contribution`/`endowment`/
   `multiplier`/`group_size`, so the cooperation metric is derived from the action
   log alone (see the `public_goods_capability` study's `eval.py`).
@@ -718,8 +720,11 @@ The invocation layer records a plain return or
 `ActionResult(committed=True)` exactly once. Return
 `ActionResult(committed=False)` (or raise `ValueError`) after a rejected, failed,
 or idempotent call. This is a correctness contract: replay re-executes every
-logged row and evaluation metrics count every row. A rejection's message reaches
-the agent; any other raised exception is also counted in `backend_action_errors`.
+logged row the class does not list in `non_replayable_labels`, and evaluation
+metrics count every row. A rejection's message reaches the agent; a seed post or
+an injected intervention that is rejected fails the run instead (no agent would
+see the refusal); any other raised exception is also counted in
+`backend_action_errors`.
 Checkpoint replay runs actions inside `backend.replaying(episode)`, which updates
 the committed-events mirror without writing the already-logged rows again. Use
 `invoke_action_detailed(name, kwargs) -> (committed, result)` when a caller needs
@@ -728,8 +733,11 @@ the outcome; `invoke_action_with_kwargs` is the string-only view.
 Use `log_event(source_user, label, data)` only for a commit outside the
 normal invocation path, such as a scheduled update, initialization event, or
 custom direct dispatcher (inside the backend, `_log_action_event` is the same
-method). Calling it inside an invoked action suppresses the
-automatic row, so an existing manual action still records exactly once.
+method). Calling it inside an invoked action suppresses that action's own
+automatic row, so an existing manual action still records exactly once. The
+suppression is scoped to the innermost action of the same backend: an action that
+invokes another action of its backend logs both rows, and logging on a *different*
+backend from inside an action leaves the action's own row intact.
 
 **Episode stamping.** Every row carries the engine's episode: at each step
 boundary (and before an intervention fires) the runtime calls

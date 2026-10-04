@@ -170,3 +170,43 @@ def test_structured_uses_probe_name_as_log_label() -> None:
     assert len(logger.records) == 1
     assert logger.records[0]["label"] == "vote_intent"
     assert logger.records[0]["data"]["probe_type"] == "VoteIntent"
+
+
+class _TypedAgent:
+    """Answers a STRUCTURED spec with a typed object and a TEXT spec with answer lines."""
+
+    def __init__(self, name: str, structured: dict[str, Any], text: str) -> None:
+        self._agent_name = name
+        self._structured = structured
+        self._text = text
+        self.specs: list[entity.ActionSpec] = []
+
+    def act(self, action_spec: entity.ActionSpec) -> entity.ActionOutput:
+        self.specs.append(action_spec)
+        if action_spec.output_type == entity.OutputType.STRUCTURED:
+            return entity.ActionOutput.structured_response(self._structured)
+        return entity.ActionOutput.from_text(self._text)
+
+
+def test_non_batchable_probes_are_asked_alone_and_the_rest_in_one_questionnaire() -> None:
+    from silisocs.evaluations.probes.types import BinaryProbe, StructuredProbe
+
+    agent = _TypedAgent("Alice", {"mood": "ok"}, "Q0: yes")
+    logger = _DummyProbeLogger()
+    structured = StructuredProbe({"name": "Mood"})
+    binary = BinaryProbe({"name": "Intent"})
+
+    deploy_probes_to_agent(agent, [structured, binary], logger)
+
+    assert [spec.output_type for spec in agent.specs] == [
+        entity.OutputType.STRUCTURED,
+        entity.OutputType.TEXT,
+    ]
+    assert len(logger.records) == 2
+    mood, intent = logger.records
+    assert mood["label"] == "Mood"
+    assert mood["data"]["probe_mode"] == "single_probe"
+    assert mood["data"]["probe_return"] == {"mood": "ok"}
+    assert intent["label"] == "Intent"
+    assert intent["data"]["probe_mode"] == "single_structured_lines"
+    assert intent["data"]["probe_return"] == "Yes"

@@ -507,6 +507,8 @@ def _run_episode_loop(
             verbose=True,
             checkpoint_callback=checkpoint_callback,
         )
+    gate = getattr(sim_engine, "step_gate", None)
+    run.stopped = bool(gate is not None and gate.snapshot().get("stopped"))
     run.log_startup_phase("engine_run_loop", time.time() - t0, f"max_steps={cfg.num_steps}")
 
 

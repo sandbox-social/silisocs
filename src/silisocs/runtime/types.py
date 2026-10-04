@@ -308,3 +308,14 @@ class ResolveReport(str):
         report.attempted = attempted
         report.finished = finished
         return report
+
+
+def require_committed(report: Any, *, what: str) -> None:
+    """Raise when a resolved action is known to have committed nothing.
+
+    A framework-initiated action (an injected intervention, a seed post) has no agent
+    to read the backend's refusal, so a rejection fails the run instead of passing as
+    an action that fired. A plain string, or a report that cannot count, is trusted.
+    """
+    if getattr(report, "committed", None) == 0:
+        raise ValueError(f"{what} was rejected: {str(report).strip() or 'no reason given'}")

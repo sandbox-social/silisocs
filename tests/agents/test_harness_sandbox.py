@@ -456,6 +456,9 @@ def test_claude_declares_what_it_needs_in_a_sandbox() -> None:
         "SILISOCS_MCP_TOKEN",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
     )
     assert "api.anthropic.com" in profile.domains
     codex = CodexAdapter(name="A", codex_home="/x").sandbox_profile()

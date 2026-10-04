@@ -178,3 +178,26 @@ def test_initialize_resets_a_played_game() -> None:
     assert game._results == {}
     assert game._cumulative == {"Dana": 0.0, "Eli": 0.0}
     assert game._events == [game.opening_message()]
+
+
+def test_finalize_resolves_the_final_round_and_is_idempotent() -> None:
+    """The last round has no later step whose update() would reveal it: the engine's
+    run-end ``finalize()`` hook resolves every round up to the current episode.
+    """
+    game = _game()
+    for rnd, sides in enumerate((("A", "A", "B"), ("B", "B", "A"), ("A", "B", "B"))):
+        game.set_episode_index(rnd)
+        game.update(step=rnd, agent_names=[])  # as the engine does at each step start
+        for player, side in zip(("Alex", "Blair", "Casey"), sides, strict=True):
+            _pick(game, player, side)
+    assert game._resolved == {0, 1}  # round 2 is still hidden when the loop ends
+
+    game.finalize()
+    assert game._resolved == {0, 1, 2}
+    rounds = [row["data"]["round"] for row in game.iter_committed_events(labels=["round_resolved"])]
+    assert rounds == [0, 1, 2]
+    assert game._cumulative == {"Alex": 2.0, "Blair": 3.0, "Casey": 1.0}
+
+    game.finalize()  # a second call re-resolves nothing
+    assert game.count_committed_events(labels=["round_resolved"]) == 3
+    assert game._cumulative == {"Alex": 2.0, "Blair": 3.0, "Casey": 1.0}

@@ -66,8 +66,11 @@ Consequences:
   post) is recorded as `not-committed` in `harness_events.jsonl` but is not a failure,
   exactly as for native turns; an unexpected backend exception counts once, as
   `backend_action_errors`.
-- Every inner model call passes through the **Model Proxy**, so token usage and prompt
-  logs land in the same `llm_usage` / `prompts_and_responses.jsonl` as native agents.
+- An in-process harness's (Hermes's) inner model calls pass through the **Model
+  Proxy**, so token usage and prompt logs land in the same `llm_usage` /
+  `prompts_and_responses.jsonl` as native agents. A CLI harness calls its provider
+  itself and reports its usage, which is booked into the same `llm_usage` (see
+  "Telemetry" under the CLI section below).
 
 ## Configuration
 
@@ -205,9 +208,22 @@ How a CLI agent connects to the run:
   (`~/.claude`, `~/.codex`), so restore a checkpoint on the machine that wrote it.
 - **Probes.** With `probe_mode: harness` a probe runs on a fork of the session, so it
   never enters the agent's memory, and with no tools bound, so it cannot act.
+- **Process lifecycle.** Each invocation runs in its own process group. A turn that
+  exceeds `timeout_s` fails loudly *and* kills that whole group (the CLI and anything
+  it spawned), so nothing keeps acting under the agent's token in its next turn. (A
+  `command_prefix` such as `docker exec` is an exception: killing the client does not
+  reach the process inside the container; use the `docker` sandbox built-in, which
+  removes the container with the run.) The CLI's environment is the runner's minus
+  every secret-looking variable (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, passwords) except
+  the CLI's own login variables (`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` /
+  `CLAUDE_CODE_OAUTH_TOKEN`; `OPENAI_API_KEY` / `CODEX_API_KEY`) and the agent's
+  `SILISOCS_MCP_TOKEN`, so an agent with a shell cannot read the runner's other
+  provider keys. A turn that fails keeps the observations it was handed; the agent
+  sees them in its next turn.
 - **Telemetry.** The CLI's model calls do not pass through the Model Proxy. Each
   invocation's reported usage is booked into `llm_usage` under `claude:<model>` or
-  `codex:<model>`, as one call per invocation. Each `turn_completed` row in
+  `codex:<model>`, as one call per invocation (a failed invocation's usage is booked
+  too). Each `turn_completed` row in
   `harness_events.jsonl` carries the CLI's per-model usage and a `transcript`: its
   messages, tool uses and tool results, including built-in tools that never reach the
   Tool Bridge.

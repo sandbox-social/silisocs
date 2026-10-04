@@ -90,6 +90,7 @@ class RedditLikeApp(PlatformBackedSocialApp):
             "get_subreddit_feed",
             "get_post_comments",
             "get_trending",
+            "view_profile",
             "do_nothing",
         }
     )

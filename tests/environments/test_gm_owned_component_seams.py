@@ -113,14 +113,18 @@ def test_custom_components_get_harness_surface_filter_and_short_circuit(tmp_path
     assert BareResolve.calls == ["N"]
 
 
-def test_harness_payload_short_circuits_on_multiflow_gm(tmp_path: Any) -> None:
-    gm = MultiFlowGameMaster(
+def _multiflow_gm(tmp_path: Any, agents: list[Any]) -> MultiFlowGameMaster:
+    return MultiFlowGameMaster(
         name="g",
         backend_config={"backend_type": "messaging", "output_dir": str(tmp_path)},
-        agents=[_Native("H")],
+        agents=agents,
         components={"initialize": {"built_in": "none"}},
         action_mode="generic",
     )
+
+
+def test_harness_payload_short_circuits_on_multiflow_gm(tmp_path: Any) -> None:
+    gm = _multiflow_gm(tmp_path, [FakeHarnessAgent(ScriptedLanguageModel(), name="H")])
     payload = {HARNESS_TURN_KEY: {"tool_calls": 3, "failures": 1}}
     report = _report(
         gm.resolve_action("H", ActionOutput(output_type=OutputType.TEXT, structured=payload))
@@ -128,14 +132,21 @@ def test_harness_payload_short_circuits_on_multiflow_gm(tmp_path: Any) -> None:
     assert (report.finished, report.committed, report.attempted) == (True, 2, 3)
 
 
-def test_a_harness_finish_call_is_not_a_committed_action(tmp_path: Any) -> None:
-    gm = MultiFlowGameMaster(
-        name="g",
-        backend_config={"backend_type": "messaging", "output_dir": str(tmp_path)},
-        agents=[_Native("H")],
-        components={"initialize": {"built_in": "none"}},
-        action_mode="generic",
+def test_a_native_agent_cannot_forge_a_harness_turn(tmp_path: Any) -> None:
+    """Only an agent that declared ``wants_tool_surface`` has a Tool Bridge to report on;
+    the same payload from a native agent is ordinary structured output for its resolver.
+    """
+    gm = _multiflow_gm(tmp_path, [_Native("N")])
+    payload = {HARNESS_TURN_KEY: {"tool_calls": 3, "failures": 0}}
+    report = _report(
+        gm.resolve_action("N", ActionOutput(output_type=OutputType.TEXT, structured=payload))
     )
+    assert report.committed in (None, 0)
+    assert gm.backend.count_committed_events() == 0
+
+
+def test_a_harness_finish_call_is_not_a_committed_action(tmp_path: Any) -> None:
+    gm = _multiflow_gm(tmp_path, [FakeHarnessAgent(ScriptedLanguageModel(), name="H")])
     executed = [
         {"name": "BROADCAST", "ok": True},
         {"name": "SEND", "ok": False},

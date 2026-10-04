@@ -347,6 +347,12 @@ class RuntimeEngine(SchedulingMixin):
                         getattr(self.loop_strategy, "name", "") or type(self.loop_strategy).__name__
                     )
                 )
+            # The loop ended (ran out of steps, or was stopped at a boundary): give
+            # every backend its run-end hook, whatever loop strategy drove the run.
+            for game_master in game_masters:
+                finalize = getattr(getattr(game_master, "backend", None), "finalize", None)
+                if callable(finalize):
+                    finalize()
         finally:
             # Release executor resources deterministically with the run. Steps
             # driven outside run_loop (tests, custom callers) call close() or rely
