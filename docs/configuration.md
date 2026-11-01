@@ -57,6 +57,13 @@ only list that slot's built-ins, its base type, and its params:
 - **`params: null` clears** a params block a merged config group supplied. Hydra
   merging cannot remove sibling keys, so `params: {}` leaves the group's params
   in place; `params: null` is the way to reset them.
+- **A scenario file that picks another class starts from its params.** When a
+  scenario's flat `env.yaml` / `sim.yaml` / `agents.yaml` / `eval.yaml` (or a
+  world-variant group file) changes a slot's `built_in` or `class_path`, the
+  params the base group gave the old class are dropped, so e.g.
+  `initialize: {built_in: compose, params: {parts: [...]}}` over the social env
+  does not inherit the social initializer's `graph`. Keeping the same class
+  merges as before.
 - Slots override from the CLI like any other key:
   `sim.engine.turn_policy.built_in=open_ended sim.engine.turn_policy.params.count=3`.
 - A slot is where you extend the framework without editing it. Writing a custom
@@ -289,7 +296,7 @@ live in `sim.llm`, and they have opposite rules:
 |-----------|---------|-------------|
 | `sim.max_concurrent_actions` | `1000` | Max parallel LLM calls per step |
 | `sim.engine.loop.built_in` | `fixed_steps` | Episode-loop strategy. `fixed_steps` (the only built-in) runs steps from `start_step` up to `num_steps`, firing probe anchors, interventions, and checkpoints at each boundary; `class_path` swaps in a custom `LoopStrategy` (see [Interactive Stepping](#interactive-stepping)) |
-| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot follows the backend: `custom` on a `SocialBackendApp` resolves with `parsed_action` (the backend's declared custom verbs), anything else with `generic_action` |
+| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot gets `generic_action`; a social backend's custom verbs resolve with `parsed_action`, set explicitly. A game master acting in text (tool calling `none`) in `custom` mode needs an action prompt (`action_prompt.params.action_prompt`, or agent/flow templates, or a `class_path` prompt component); without one it fails at build, since nothing would show agents which actions exist |
 | `sim.tool_calling.mode` | `single` | Tool dispatch mode: `none`, `single`, or `multi` |
 | `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt |
 | `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set (a positive integer; any other value fails at startup) |
@@ -1141,6 +1148,124 @@ gm:
 `gm.backend` is a [slot](#slots), except that it selects a shipped backend with
 `type` rather than `built_in`.
 
+### Several backends in one game master {#several-backends}
+
+Most game masters have one backend (`gm.backend`). When agents act across several
+connected environments at once — a feed, a market and a town square, say — list
+them under `gm.backends` instead, each under a name:
+
+```yaml
+gm:
+  name: town
+  backend: null              # set backends instead (the two are exclusive)
+  backends:
+    feed:
+      type: twitter_like     # every gm.backend key: type, class_path, params, enabled_actions, ...
+    market:
+      type: resource_market
+      params: {initial_cash: 20}
+  components:
+    resolve: {built_in: tool_calling}
+```
+
+- **The components see one catalog.** Its actions are each backend's, named
+  `<backend>__<action>` (`feed__create_tweet`, `market__BUY_LISTING`); the
+  `FINISHED` control action appears once, unprefixed. Tool schemas, the generic
+  prompt, per-flow `flow_action_filters` (`enabled_actions: [feed__report_post]`)
+  and harness Tool Bridges all use these names, and executing one runs it on that
+  backend, which validates and commits it as it would alone. Backend names are
+  lowercase words joined by single underscores, and a prefixed name must fit the
+  64-character tool-name limit. `resolve` defaults to `generic_action` (set
+  `tool_calling` for tool-calling agents; harness agents work with either); the
+  social `parsed_action` grammar cannot read prefixed names.
+- **Every component gets all the backends.** An empty slot gets its neutral
+  default (`app_initialize`, `app_observation`, `app_update`, ...), which runs each
+  backend's own hook: the observation shows each backend's under a `[<backend>]`
+  heading. A component written for one backend works unchanged: when the backends
+  together lack what its code uses but exactly one backend has it all, it gets that
+  backend (`timeline_every_turn` reads the feed; its exposure rows name `feed`).
+  When two backends would fit, the build fails as ambiguous; the component then
+  reaches the one it means as `backend.backends["feed"]`. An `initialize`,
+  `observe` or `update` slot must still reach **every** backend — otherwise that
+  backend's world would never be set up, shown or advanced — so one that runs on
+  some backends only (a single-backend component alone in its slot, or a compose
+  leaving a backend out) fails the build, naming the `compose` parts to write.
+  Leave a backend out on purpose with a part `{backend: <name>, built_in: none}`. `resolve` and
+  `action_prompt` are the exception: the agent's prompt, its Tool Bridge and resolve
+  must name actions alike (`<backend>__<action>`), so one of them that fits only one
+  backend fails the build (the social `parsed_action` here) — write it for all the
+  backends and reach the one it means by name. See
+  [Component compatibility](#component-compatibility).
+- **`compose`** (initialize, observe, update) runs several components in one slot,
+  in order; each part is an ordinary slot of the role, built like any component (an
+  observation joins the parts'). A compose is the one place a backend is named: a
+  part with `backend: <name>` runs on that backend alone (its observation headed
+  `[<name>]`), so each backend gets the component meant for it; a part naming none
+  is given all of them, like any component:
+
+  ```yaml
+  observe:
+    built_in: compose
+    params:
+      parts:
+        - {backend: feed, built_in: timeline_every_turn, params: {timeline_posts: 8}}
+        - {backend: market}                             # the market's own observation
+  update:
+    built_in: compose
+    params:
+      parts:
+        - {backend: feed, built_in: social_recommendation}
+        - {built_in: app_update}                        # every backend's own update
+        - {class_path: my_project.town.MarketNews}      # all backends, its own rule
+  ```
+
+  Parts may themselves be composes (a bundle for one backend). Naming a backend the
+  game master does not have, or a part that cannot run on the backend it names,
+  fails at build, as does a compose that leaves a backend with no part (write
+  `{backend: <name>, built_in: none}` to leave it out on purpose, e.g. a moderators'
+  view without the market). Two backends of one type are told apart only by naming them.
+
+  A compose is one component: it may differ by flow (`instances` / `flow_map` on a
+  `MultiFlowGameMaster`), `set_component_params` reaches its parts, and its parts'
+  state checkpoints inside it (each part's state saved with its class and backend,
+  so a checkpoint of a reordered or reshaped compose is refused, not misapplied).
+  Each update part gets the roster it declares (`requires_full_roster`); a custom
+  compose that overrides `update` runs its parts itself and gets the roster it
+  declares. It serves a single-backend game master alike.
+- **Cross-backend rules and dynamics are components.** A custom `resolve`
+  (subclass `ToolCallingResolveComponent` and check before delegating) enforces a
+  rule spanning backends — for every agent kind, since harness tool calls run
+  through resolve too. A custom `update` moves one backend from another's activity,
+  acting through the catalog (`backend.invoke_action_detailed("feed__create_tweet",
+  ...)`). Both reach each backend as `backend.backends["market"]`. A backend never
+  holds a handle to another backend, so every effect is a recorded action and
+  replays with its backend. There are no transactions across backends.
+- **Layout and records.** The game master records everything, as every game master
+  does: one `action_events.jsonl` (and exposure and harness logs) in its directory
+  (the run directory, or `<output>/<gm_name>/` beside other game masters), each row
+  naming its `backend` and `backend_type`. Each backend keeps its database under
+  `<gm dir>/<backend>/`. The run manifest records each backend as
+  `<gm_name>.<backend>` (`town.feed`), with its database, event semantics and viewer.
+- **Interventions** target the game master by its name (`gm: town`): `inject_action`
+  with a prefixed `action`; `inject_post` with `backend: feed` (or none, when one
+  backend takes posts); `set_component_params` and `set_recsys` reach compose parts
+  too, every component declaring the name unless `backend: <name>` limits them to
+  the components running on that backend (a compose's parts naming it, or one
+  written for it alone) — e.g. `{kind: set_recsys, recsys_type: reddit, backend:
+  forum}` switches the forum's recommender and leaves the tweets'. A `backend` the
+  game master does not have fails before the first step.
+  Seed posts go to the one backend that takes posts, or to the one the seed-posts
+  initializer's `backend` param names.
+- **Checkpoints.** The game master checkpoints each backend's snapshot by name, and
+  its recorder's committed events once, and restores from those snapshots, so every
+  backend must provide checkpoint state (all shipped backends except `mastodon` do);
+  replay restore does not apply.
+- It is one game master to the engine: every step strategy, including `autonomous`
+  (one action budget spans all its backends), and every multi-GM chain or branch,
+  treats it like any other. For venues agents visit one at a time, or choose
+  between, use several game masters instead
+  ([Multi-GM](multi_gm_architecture.md)).
+
 ### Enabled Actions
 
 By default agents can use all backend actions. Restrict to a subset:
@@ -1247,9 +1372,9 @@ give that flow its own `action_prompt` instance via `MultiFlowGameMaster`.
 the GM binds it to whichever resolve component fills the slot, so a custom
 `class_path` resolver gets the filter without declaring the param (it calls
 `self.action_allowed(agent, action)` before executing and answers a refusal with
-`self.reject_filtered_action(agent, action)`). Harness agents, which execute
-during `act` (before resolve), get the same filter: their Tool Bridge hides and
-refuses whatever the resolve component serving their flow forbids.
+`self.reject_filtered_action(agent, action)`). Harness agents get the same filter:
+their Tool Bridge hides whatever the resolve component serving their flow forbids,
+and each tool call they make mid-turn runs through that resolve component.
 
 | Backend | Common actions |
 |---------|----------------|
@@ -1265,8 +1390,10 @@ game-master components. Point a persona class at a harness agent
 (`class_path: silisocs.agents.harness.fake.FakeHarnessAgent` / `hermes.HermesAgent`,
 optional `params.probe_mode` = `model` default or `harness`) and run on the **default** GM. The game master
 itself binds the per-turn Tool Bridge onto the action spec of every agent that wants one
-(whatever `action_prompt` component is configured) and records the self-describing
-harness turn before any resolve component runs — so harness and native agents mix
+(whatever `action_prompt` component is configured), runs each tool call the harness
+makes mid-turn through the agent's resolve component (under the GM's turn lock, as a
+typed tool call — so a custom resolver's rules bind harness agents too), and records
+the self-describing harness turn when it ends — so harness and native agents mix
 freely in one GM, including one with custom `action_prompt` / `resolve` components.
 
 ### Seed Posts
@@ -1299,7 +1426,8 @@ per-backend table to extend. `post_args` overrides that action's arguments (for
 example `{subreddit: news}` on a `reddit_like` backend; unset, the backend's own
 `default_subreddit`). A backend that declares no post action refuses seed posts
 loudly; seed a non-social backend with an `inject_action` intervention at step 0
-instead. With several game masters, an agent whose flow no GM owns is a startup
+instead. On a game master with several backends, seed posts go to the one that takes
+posts, or, when more than one does, to the one `backend` names. With several game masters, an agent whose flow no GM owns is a startup
 error (a single-GM run posts everything through its one GM).
 
 ```yaml
@@ -1313,6 +1441,7 @@ sim:
           built_in: agent       # agent | csv | json | fallback | none
           params: {}            # e.g. {file_path: seeds.csv} for csv/json/fallback
         post_args: {}           # overrides for the backend's post action
+        backend: null           # several backends: the one that takes the posts
 ```
 
 Agent and Game Master initialization are configured separately:
@@ -1414,7 +1543,7 @@ env:
       next_acting:
         built_in: all_agents            # all_agents | fixed_order (activity models moved to sim.engine.participation)
       observe:
-        built_in: timeline_every_turn   # app_observation | timeline_every_turn | episode_only
+        built_in: timeline_every_turn   # app_observation | timeline_every_turn | episode_only | compose | none
         params:
           episode_observation_flows: [fixed_pre]
       resolve:
@@ -1452,20 +1581,31 @@ to it when the list is unset, or to the listed flows only (others get an empty
 observation). The singular `episode_observation_flow: <flow>` is a deprecated
 alias (a `DeprecationWarning`), accepted by every observe component.
 
-`initialize: social_media`, `observe: timeline_every_turn`,
-`resolve: parsed_action`, and `update: social_recommendation` call
-`SocialBackendApp`-only methods; naming one on a generic backend raises a
-`TypeError` at game-master build (and at a `swap_component` hot-swap). Their generic
-counterparts are `app_initialize`, `app_observation`, `generic_action`/`tool_calling`,
-and `app_update`/`none`. An omitted `observe` slot follows the backend automatically
-(`timeline_every_turn` for a social backend, `app_observation` otherwise), so a
-generic scenario need not spell it out. The check reads each component's
-`required_backend` class attribute (default `None`: any `BackendApp`); a custom
-component that calls methods of a richer backend interface declares it, e.g.
-`required_backend = SocialBackendApp`, and is refused on any backend that is not an
-instance of that class. The older `requires_social_backend = True` flag still means
-`required_backend = SocialBackendApp` but is deprecated (a `DeprecationWarning` at
-class definition).
+#### Component compatibility {#component-compatibility}
+
+An empty component slot gets a backend-neutral built-in that uses only what every
+backend has: `app_initialize`, `all_agents`, `default`, `app_observation`,
+`generic_action` and `app_update` (the backend's own `initialize`, `observe` and
+`update` hooks; a social backend's are its accounts and follow network and its
+chronological timeline). The richer social built-ins — `initialize: social_media`,
+`observe: timeline_every_turn`, `resolve: parsed_action`,
+`update: social_recommendation` — are chosen explicitly.
+
+The game master checks every component against its backend when it builds it (and
+at a `swap_component` hot-swap), by reading the component class's code: each
+attribute it uses on its backend (`self.backend.x`, `self._backend.x`, a local
+`backend.x`, `gm_context.backend.x`) must exist there, or the build fails with a
+`TypeError` naming what is missing. A name read through
+`getattr(backend, "x", default)` or `hasattr(backend, "x")` is optional. With
+several backends the check also picks the backend a component runs on (see
+[Several backends](#several-backends)). A component may still declare the interface
+it needs as `required_backend = SocialBackendApp` (any class); the check then also
+requires the backend to be an instance of it. The older
+`requires_social_backend = True` flag still means `required_backend = SocialBackendApp`
+but is deprecated (a `DeprecationWarning` at class definition). What the code does
+not show — a name built at run time, a call inside a helper elsewhere — is not
+checked; with several backends, such a call on the set fails with an error naming
+the backends to choose from.
 
 ### Social Setup and Participation
 
@@ -1930,7 +2070,11 @@ keyword: the engine passes it only where the method declares it (it is ignored
 below the loop, and `engine.run_agent_step(...)` takes it as optional).
 `observe_before_act` controls whether repeated-action policies refresh the GM
 observation only before the first action, before every action, or never.
-Omit it to preserve the default `first` behavior.
+Omit it to preserve the default `first` behavior. A harness agent's actions are the
+tool calls it makes inside its one turn, so under `always` each tool result it gets
+is followed by its current observation (what other agents did meanwhile included).
+The `autonomous` step strategy takes the same param (`sim.engine.step.params`), with
+each act as a turn.
 
 `fixed_count` counts EMITTED actions by default: every action an agent produces
 consumes from `count`, whether or not it committed a backend change. Set
@@ -2392,8 +2536,8 @@ state) or *one-shot* (a single event):
 |------|-------|--------|
 | `set_participation` | persistent | rebuild the participation policy from `slot` (keeps any active ban) |
 | `ban_agents` / `unban_agents` | persistent | exclude/re-include `agents` from every step's active roster (a *soft* ban — a banned agent still exists in the world, can be mentioned/followed, and still receives `requires_full_roster` updates) |
-| `set_component_params` | persistent | retune declared component parameters on a GM (`params` mapping, applied to every component that declares the name; raises if a name lands nowhere) |
-| `set_recsys` | persistent | sugar for `set_component_params` with `params: {recsys_type: ...}` — swaps the recommender on a GM's observe + update components (the new type initializes on the next recsys refresh) |
+| `set_component_params` | persistent | retune declared component parameters on a GM (`params` mapping, applied to every component that declares the name; raises if a name lands nowhere, and a value one component refuses changes none); optional `backend` (a GM of [several backends](#several-backends)) limits it to the components running on that backend |
+| `set_recsys` | persistent | sugar for `set_component_params` with `params: {recsys_type: ...}` (and the same optional `backend`) — swaps the recommender on a GM's observe + update components (the new type initializes on the next recsys refresh) |
 | `set_turn_policy` | persistent | rebuild the turn policy (how many actions a turn takes) from `slot`; scope is `flow` (needs a flow-aware step strategy), `gm`, or neither = the global default. Batch-time precedence is unchanged: per-flow > per-GM > global |
 | `set_router` | persistent | re-point the router at `flow`'s branch node with `slot` (a stateless plain callable, rebuilt via `build_router`); needs a `multi_gm*` step strategy whose chain for `flow` contains a branch |
 | `swap_component` | persistent | hot-swap a **stateless** GM component — `role` ∈ `observe` / `next_acting` / `update` — with `slot` (rebuilt with the GM's live wiring); refused when the outgoing OR incoming component has non-empty `get_state()` (retune stateful components with `set_component_params` instead) |
@@ -2408,18 +2552,62 @@ keys (the fields shown above; `class_path`/`params` plus the declared keys for
 — a typo such as `recsys:` for `recsys_type:` — fails config validation with the
 list of allowed keys, instead of being silently ignored.
 
+**Checked before the first step.** Once the run is built, and before step 0 (on
+a resume, before the persistent actions already due are replayed), every action
+is checked against the live run: an agent no agent has, a `backend` its game
+master lacks, a `set_component_params` / `set_recsys` parameter no component
+takes, or a value a component refuses (a `recsys_type` its backend does not
+implement) fails the run at startup rather than at the step it fires. A game
+master's actions after a `swap_component` on it are checked when they fire,
+since the swap can change which components take them. A custom handler adds its
+own check by overriding `check(action, ctx)` (it must change nothing).
+
 **Component tunables.** `set_component_params` is the extension seam for
 mid-run retuning, applied through the game master's
-`set_component_params(params, *, role=None) -> applied names`: a component opts a
+`set_component_params(params, *, role=None, backend=None) -> applied names`: a component opts a
 parameter in by listing it in its class-level `runtime_tunable` frozenset
 (`BaseComponent.set_params` then routes each name through a `set_<name>()` setter
 when the component defines one, otherwise assigns the same-named attribute). A
-`set_<name>()` method alone does not opt in. The shipped social-media
+`set_<name>()` method alone does not opt in. A component validates a value by
+overriding `check_params(params) -> names` (raise on a value it refuses; return
+`super().check_params(params)`): every retune is checked on all components before
+any is applied, and a scheduled one before the run's first step
+(`set_component_params(..., dry_run=True)`). The shipped social-media
 components declare `recsys_type` + `timeline_mode` (observe) and
 `recsys_type` / `update_every_n_steps` / `lazy` / `max_posts` (update); a custom component —
 recsys or otherwise — declares its own names and is immediately addressable
 from config, no new intervention kind required. Only declare parameters that
 are safe to reassign at a step boundary.
+
+### Live interventions
+
+A run launched with the `control_file` controller (Studio's interactive launch)
+also takes interventions while it runs. Studio (or any writer, through
+`silisocs.simulation_engines.control.write_intervention_request(output_dir,
+action)`) drops one request per file into `<output>/interventions.inbox/`; each
+holds exactly one action, written like a scheduled one but without `at_step`. At
+the next episode boundary, after that step's scheduled actions, the run takes
+the requests in order, gives each every check a scheduled action gets (strict
+keys, agent names, `backend`, the handler's `check`), applies it, and only then
+appends it to `<output>/live_interventions.jsonl` (`{id, at_step, action,
+applied_at}`, flushed to disk before the step's checkpoint), emitting an
+`intervention_applied` row to `run_events.jsonl`. A request that fails a check or
+whose handler refuses it changes nothing: it is reported as
+`intervention_rejected` (with the reason), counted under the
+`live_interventions_rejected` health counter, and the run continues.
+
+The record is part of the run's schedule: a resume (or a CLI resume of a Studio
+run) re-applies its persistent entries before the restart step exactly like
+configured ones, and a branch from step k inherits the parent's entries before k
+(and refuses different ones). Requests written before the run (re)started are
+discarded with an `intervention_rejected` row whose `step` is null. What a live
+request cannot do: act mid-step (only at episode boundaries — under `autonomous`
+that is an episode end), change anything fixed when the run is built (agents,
+backends, models, action format, the `resolve` / `action_prompt` / `initialize`
+components, `num_steps`), or install a turn policy that ends turns with FINISHED
+on a game master whose actions lack it (schedule that policy in `interventions:`
+instead). `RunArtifact.live_interventions()` reads the record, and the manifest
+indexes it as `live_interventions`.
 
 **Turn policies, routers, and stateless components.** `set_turn_policy` rebuilds
 a turn policy from its `slot` and re-points the map the scheduler reads each step

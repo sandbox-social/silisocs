@@ -15,12 +15,14 @@ from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.runtime.checkpointing import register_replay_mapper
 from silisocs.runtime.checkpointing.restore import RestoreContext, SocialActionEventReplayRestore
 from silisocs.runtime.types import ActionOutput, ToolCall
+from tests._game_master import recorded
 
 
 class _GM:
     def __init__(self, backend: Any, backend_type: str) -> None:
         self.name = "gm"
-        self.backend = backend
+        # A game master records its backend's actions (replay re-executes through it).
+        self.backend = recorded(backend)
         self.backend_type = backend_type
         self.resolved: list[tuple[str, ActionOutput]] = []
 

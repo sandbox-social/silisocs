@@ -89,7 +89,6 @@ class SocialNetworkApp(SocialBackendApp):
     ``toot_id`` from a timeline.
     """
 
-    action_logger: Any = None
     # Self-described analysis semantics (custom-mode labels the decorators can't
     # see); decorator-declared tags on new actions merge in on top.
     event_semantics = social_event_semantics(
@@ -173,8 +172,8 @@ class SocialNetworkApp(SocialBackendApp):
     def set_state(self, state: dict[str, Any]) -> None:
         """Rebuild the server by replaying the checkpointed committed history.
 
-        ``restore_checkpoint_state`` restores the committed-events mirror before
-        calling this (and again after), so the history to replay is the mirror.
+        The game master restores its recorder's committed events before calling
+        this (and again after), so the history to replay is this backend's events.
         The live server is wiped during resume init (``reset_server_on_setup``).
         Each committed action is remapped (old->new toot ids) and re-executed as
         its original user, in order, without writing to the action log again.

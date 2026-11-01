@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from silisocs.environments.backends.base import BackendApp, app_action
+from tests._game_master import recorded
 
 
 class _Dummy(BackendApp):
@@ -37,7 +38,7 @@ class _Dummy(BackendApp):
 
 
 def _backend(aliases=None) -> _Dummy:
-    backend = _Dummy()
+    backend = recorded(_Dummy())
     if aliases is not None:
         backend.set_action_aliases(aliases)
     return backend
@@ -79,7 +80,7 @@ def test_configured_action_aliases_groups():
 
 def test_validation_unknown_collision_empty():
     """Unknown actions, cross-action collisions, and empty names fail loudly."""
-    backend = _Dummy()
+    backend = recorded(_Dummy())
     with pytest.raises(ValueError, match="unknown action"):
         backend.set_action_aliases({"nope": "x"})
     with pytest.raises(ValueError, match="collides"):

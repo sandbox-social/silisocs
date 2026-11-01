@@ -15,6 +15,7 @@ from silisocs.analysis.exploration.queries import has_relationships
 from silisocs.analysis.exploration.scenes import _panel_json, _scene_json, list_scenes
 from silisocs.analysis.panel import list_panels
 from silisocs.analysis.panels._shared import (
+    backend_choices,
     backend_types,
     run_semantic_roles,
 )
@@ -79,6 +80,8 @@ def run_capability_document(artifact: RunArtifact, artifact_id: str) -> dict[str
         "features": sorted(features),
         "streams": list(streams),
         "backend_types": backend_types(artifact),
+        # The Environment filter's choices (record names when two share a type).
+        "environments": backend_choices(artifact),
         "semantic_roles": sorted(roles),
         "viewer_backends": list(viewers),
         "scenes": [_scene_json(scene) for scene in scenes],

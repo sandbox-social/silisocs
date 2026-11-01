@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,6 +47,18 @@ class _DummyApp:
 
     def initialize(self, agent_names: list[str], **kwargs: Any) -> None:
         self.initialized_with = {"agent_names": agent_names, **kwargs}
+
+    # What the generic observe and resolve components use.
+    state_lock = threading.RLock()
+
+    def current_episode(self) -> int:
+        return 0
+
+    def invoke_action_by_name(self, action_name: str, args_text: str) -> str:
+        return action_name
+
+    def action_accepts_param(self, action_name: str, parameter_name: str) -> bool:
+        return False
 
 
 def test_shared_flow_gm_uses_base_initialization_contracts(tmp_path, monkeypatch) -> None:
@@ -94,7 +107,8 @@ def test_shared_flow_gm_uses_base_initialization_contracts(tmp_path, monkeypatch
         tool_calling_mode="none",
     )
 
-    assert created["action_logger"] is not None
+    assert "action_logger" not in created  # the game master owns the log, not the backend
+    assert gm.recorder.action_logger is not None
     assert created["db_path"] == str(tmp_path / "twitter_like.db")
     assert created["class_path"] == "tests.fake.CustomApp"
     assert created["params"] == {"answer": 42}

@@ -28,6 +28,11 @@ episode whatever it commits, so an agent that keeps emitting invalid actions can
 spin. An agent that emits nothing (``SKIP``) or the FINISHED control action rests until
 the next episode.
 
+``observe_before_act`` is the turn policies' knob, with each act as a turn: ``first``
+(the default) observes before every act, ``never`` does not, and ``always`` also
+follows each of a harness agent's tool results with its observation, so an agent in a
+long harness turn sees what others do while it acts.
+
 Every action still lands in ``action_events.jsonl`` and every harness call in
 ``harness_events.jsonl`` (stamped with the episode), and the step's ``action_phase``
 telemetry reports the episode's acts, committed actions and why each agent stopped.
@@ -48,6 +53,8 @@ from silisocs.simulation_engines.policies.loops import emit_run_event
 from silisocs.simulation_engines.policies.turns import (
     _count_structured_actions,
     _is_finished_event,
+    _normalize_observe_before_act,
+    bind_tool_observation,
 )
 from silisocs.simulation_engines.runtime_base import (
     AgentStepResult,
@@ -186,12 +193,14 @@ class AutonomousTurn:
         deadline: float | None,
         log: _EpisodeLog,
         notify_budget: bool = True,
+        observe_before_act: str = "first",
     ) -> None:
         self.budget = budget
         self.max_acts = max(1, int(max_acts))
         self.deadline = deadline
         self.log = log
         self.notify_budget = notify_budget
+        self.observe_before_act = observe_before_act
 
     def expected_actions_per_turn(self) -> float:
         return float(self.max_acts)
@@ -256,6 +265,17 @@ class AutonomousTurn:
             finished_signal="FINISHED",
         )
 
+    def _bind_tool_observation(
+        self, engine: Any, game_master: Any, agent: Any, spec: ActionSpec
+    ) -> None:
+        bind_tool_observation(
+            self.observe_before_act,
+            engine=engine,
+            game_master=game_master,
+            agent=agent,
+            action_spec=spec,
+        )
+
     def _end(self, name: str, acts: int, reason: str, last_action: str) -> str:
         self.log.acts[name] = acts
         self.log.ended[name] = reason
@@ -280,11 +300,12 @@ class AutonomousTurn:
                 if kind == "spec":
                     answer: Any = engine.fresh_turn_spec(game_master, agent.name)
                 else:
+                    self._bind_tool_observation(engine, game_master, agent, payload)
                     answer = engine.run_agent_step(
                         game_master=game_master,
                         agent=agent,
                         action_spec=payload,
-                        observe_before_action=True,
+                        observe_before_action=self.observe_before_act != "never",
                     )
                 kind, payload = drive.send(answer)
         except StopIteration as stop:
@@ -314,11 +335,12 @@ class AutonomousTurn:
                         engine.fresh_turn_spec, game_master, agent.name
                     )
                 else:
+                    self._bind_tool_observation(engine, game_master, agent, payload)
                     answer = await engine.run_agent_step_async(
                         game_master=game_master,
                         agent=agent,
                         action_spec=payload,
-                        observe_before_action=True,
+                        observe_before_action=self.observe_before_act != "never",
                     )
                 kind, payload = drive.send(answer)
         except StopIteration as stop:
@@ -361,8 +383,10 @@ class AutonomousStepStrategy(StepStrategy):
     max_acts_per_agent: int | None = None
     flow_actions_per_agent: Mapping[str, int | None] = field(default_factory=dict)
     budget_notice: bool = True
+    observe_before_act: str = "first"
 
     def __post_init__(self) -> None:
+        self.observe_before_act = _normalize_observe_before_act(self.observe_before_act)
         self.actions_per_agent = _optional_positive(self.actions_per_agent, "actions_per_agent")
         self.actions_per_episode = _optional_positive(
             self.actions_per_episode, "actions_per_episode"
@@ -434,6 +458,7 @@ class AutonomousStepStrategy(StepStrategy):
             deadline=deadline,
             log=log,
             notify_budget=self.budget_notice,
+            observe_before_act=self.observe_before_act,
         )
         batch = StepBatch(flow_name=self.name, game_master=gm, turns=turns, turn_policy=policy)
         # One stage holding every agent: they all run at once (within the worker limit).

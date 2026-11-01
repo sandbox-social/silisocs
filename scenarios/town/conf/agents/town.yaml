@@ -1,0 +1,44 @@
+# @package agents
+
+builder:
+  class_path: null
+  params: {}
+
+persona_pipeline:
+  defaults:
+    params:
+      seed_post: ""
+      bio: ""
+      style: ""
+      goal: null
+      world_context: ${event.context}
+    shared_memories:
+      - They live in a market town with one social feed and one market.
+      - ${event.context}
+  classes:
+    resident:
+      count: ${num_agents}
+      class_path: silisocs.agents.native.NativeAgent
+      sim_role_name: resident
+      data:
+        source: inline
+        records:
+          - name: Alex
+            persona: Alex farms and trades food for the wood they need.
+          - name: Blair
+            persona: Blair works wood and advertises loudly before every sale.
+          - name: Casey
+            persona: Casey mines ore and watches prices before trading.
+          - name: Devon
+            persona: Devon is a merchant who buys low and posts about bargains.
+      field_map:
+        name: name
+        context: persona
+
+shared_memories:
+  - They live in a market town with one social feed and one market.
+  - ${event.context}
+
+initial_observations:
+  - "{name} wakes up in town."
+  - "{name} can post in the feed and trade on the market each round."

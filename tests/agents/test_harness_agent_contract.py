@@ -37,6 +37,7 @@ from silisocs.environments.gm.components.social_media.resolve import ParsedActio
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import HARNESS_TURN_KEY, ActionOutput, ActionSpec, OutputType
+from tests._game_master import bridge_over, recorded
 
 
 class _NoModel:
@@ -78,7 +79,7 @@ def _gm(backend: Any, agents: list[Any], *, template: str = "") -> Any:
 
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
     yield app
     app.shutdown()
@@ -86,7 +87,7 @@ def twitter(tmp_path: Any) -> Any:
 
 @pytest.fixture
 def reddit(tmp_path: Any) -> Any:
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"])
     yield app
     app.shutdown()
@@ -106,7 +107,7 @@ def _reset_metrics() -> Any:
 
 def test_tool_surface_executes_and_logs_harness_event(twitter: Any) -> None:
     logger = _CaptureLogger()
-    surface = ToolSurface(backend=twitter, agent_name="Alice", harness_logger=logger)
+    surface = bridge_over(twitter, "Alice", harness_logger=logger)
     call = surface.execute("create_tweet", {"status": "bridge post"})
     assert call.ok
     assert "posted a tweet" in call.result
@@ -117,7 +118,7 @@ def test_tool_surface_executes_and_logs_harness_event(twitter: Any) -> None:
 
 
 def test_tool_surface_rejects_reserved_actor_argument(twitter: Any) -> None:
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     call = surface.execute("create_tweet", {"status": "x", "agent_name": "Mallory"})
     assert not call.ok
     assert call.error == "reserved-argument"
@@ -129,7 +130,7 @@ def test_tool_surface_respects_backend_action_filters(twitter: Any) -> None:
     # The surface adds no filtering of its own — it inherits the backend's own
     # enabled/excluded catalog, so an excluded action is neither offered nor executable.
     twitter.set_action_filters(enabled_actions=None, excluded_actions=["like_tweet"])
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     assert "create_tweet" in surface.tool_names()
     assert "like_tweet" not in surface.tool_names()
     call = surface.execute("like_tweet", {"post_id": "1"})
@@ -141,7 +142,7 @@ def test_tool_surface_backend_exception_becomes_result(monkeypatch: Any, twitter
         raise RuntimeError("backend exploded")
 
     monkeypatch.setattr(twitter, "create_tweet", _boom)
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     call = surface.execute("create_tweet", {"status": "x"})
     assert not call.ok
     assert "backend exploded" in call.result
@@ -168,7 +169,7 @@ def test_harness_agent_turn_on_twitter(twitter: Any) -> None:
         name="Alice",
         script=[{"name": "create_tweet", "arguments": {"status": "harness on twitter"}}],
     )
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     out = _harness_turn(agent, surface)
     assert out.output_type == OutputType.TEXT
     payload = out.structured[HARNESS_TURN_KEY]
@@ -193,7 +194,7 @@ def test_harness_agent_turn_on_reddit(reddit: Any) -> None:
             }
         ],
     )
-    surface = ToolSurface(backend=reddit, agent_name="Alice")
+    surface = bridge_over(reddit, "Alice")
     out = _harness_turn(agent, surface)
     payload = out.structured[HARNESS_TURN_KEY]
     assert payload["tool_calls"] == 1 and payload["failures"] == 0
@@ -205,7 +206,7 @@ def test_harness_agent_turn_on_reddit(reddit: Any) -> None:
 def test_harness_agent_auto_post_fills_first_string_param(twitter: Any) -> None:
     # No script: the fake adapter auto-detects a post action and fills its content.
     agent = FakeHarnessAgent(_NoModel(), name="Alice", post_content="auto content")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     out = _harness_turn(agent, surface)
     assert out.structured[HARNESS_TURN_KEY]["tool_calls"] >= 1
     posted = [call for call in surface.executed if call.name == "create_tweet"]
@@ -220,7 +221,8 @@ def test_harness_agent_auto_post_fills_first_string_param(twitter: Any) -> None:
 
 
 def test_game_master_records_harness_turn(twitter: Any) -> None:
-    twitter.harness_logger = _CaptureLogger()
+    logger = _CaptureLogger()
+    recorded(twitter, harness_logger=logger)  # the game master adopts this recorder
     gm = _gm(twitter, [FakeHarnessAgent(_NoModel(), name="Alice")])  # DEFAULT resolve
     output = ActionOutput(
         output_type=OutputType.TEXT,
@@ -231,7 +233,7 @@ def test_game_master_records_harness_turn(twitter: Any) -> None:
     assert "FINISHED" in resolved
     assert (resolved.finished, resolved.committed, resolved.attempted) == (True, 2, 2)
     assert SimMetricsCollector.get().counter(HARNESS_TURNS_COUNTER) == 1
-    assert twitter.harness_logger.rows[-1]["kind"] == "turn_completed"
+    assert logger.rows[-1]["kind"] == "turn_completed"
 
 
 def test_same_resolve_handles_native_output_normally(twitter: Any) -> None:
@@ -274,7 +276,7 @@ def test_probe_harness_mode_uses_adapter(twitter: Any) -> None:
 def test_harness_agent_state_roundtrip(twitter: Any) -> None:
     agent = FakeHarnessAgent(_NoModel(), name="Alice")
     # One turn advances adapter state; the observation after it stays pending.
-    _harness_turn(agent, ToolSurface(backend=twitter, agent_name="Alice"))
+    _harness_turn(agent, bridge_over(twitter, "Alice"))
     agent.observe("pending observation")
     state = agent.get_state()
     assert state["adapter"]["turns"] == 1
@@ -339,7 +341,7 @@ def test_compose_persona_folds_pipeline_fields() -> None:
 
 def test_fake_adapter_turn_result_shape(twitter: Any) -> None:
     adapter = FakeHarnessAdapter(script=[{"name": "create_tweet", "arguments": {"status": "x"}}])
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     result = adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
     assert isinstance(result, HarnessTurnResult)
     assert result.finished

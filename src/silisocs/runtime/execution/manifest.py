@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from silisocs.environments.backends.event_semantics import resolve_event_semantics
+from silisocs.environments.gm.base_game_master import named_backends
 from silisocs.evaluations.action_events import (
     EVENT_STREAMS,
     RUN_ARTIFACT_FILES,
@@ -60,11 +61,12 @@ def _portable_event_semantics(value: Any) -> dict[str, Any] | None:
     return result or None
 
 
-def _game_master_record(gm: Any, output_dir: Path) -> dict[str, Any]:
-    backend = getattr(gm, "backend", None)
+def _game_master_record(
+    name: str, backend_type: str, backend: Any, output_dir: Path
+) -> dict[str, Any]:
+    """One backend's run record (one per backend of a GM with several; see ``named_backends``)."""
     visualizer = getattr(type(backend), "visualizer", None) if backend is not None else None
     db_path = getattr(backend, "db_path", None)
-    backend_type = str(getattr(gm, "backend_type", "") or "")
     event_semantics = (
         resolve_event_semantics(backend_type, type(backend)) if backend is not None else None
     )
@@ -75,7 +77,7 @@ def _game_master_record(gm: Any, output_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         relative_db = str(db_path) if db_path else None
     return {
-        "name": str(getattr(gm, "name", "")),
+        "name": name,
         "backend_type": backend_type or None,
         "backend_class_path": (
             f"{type(backend).__module__}.{type(backend).__qualname__}"
@@ -93,8 +95,8 @@ def _game_master_record(gm: Any, output_dir: Path) -> dict[str, Any]:
     }
 
 
-def backend_committed_nothing(game_master: Any) -> bool:
-    """Whether a game master's backend logged no committed action events.
+def backend_committed_nothing(backend: Any) -> bool:
+    """Whether a backend recorded no committed action events.
 
     The committed-events mirror is the authoritative "did anything happen" signal;
     a backend whose actions bypass invoke-layer auto-logging and never call
@@ -103,7 +105,6 @@ def backend_committed_nothing(game_master: Any) -> bool:
     (``run_record.warn_silent_backends``) and the persisted health block below so both
     judge silence identically.
     """
-    backend = getattr(game_master, "backend", None)
     counter = getattr(backend, "count_committed_events", None)
     if backend is None or not callable(counter):
         return False
@@ -120,9 +121,10 @@ def _silent_backend_names(game_masters: Collection[Any]) -> list[str]:
     committed events — otherwise the panel reads all-green.
     """
     return [
-        str(getattr(gm, "name", "") or getattr(gm, "backend_type", "") or "?")
+        name or backend_type or "?"
         for gm in game_masters or []
-        if backend_committed_nothing(gm)
+        for name, backend_type, backend in named_backends(gm)
+        if backend_committed_nothing(backend)
     ]
 
 
@@ -170,7 +172,12 @@ def build_run_manifest(
         # (or `disabled`) run keeps the scenario's `sim.llm.name`, so llm_name
         # alone reads as if a real model answered.
         "llm_provider": meta.get("llm_provider"),
-        "game_masters": [_game_master_record(gm, out) for gm in (game_masters or [])],
+        # One record per backend, several for a GM with several.
+        "game_masters": [
+            _game_master_record(name, backend_type, backend, out)
+            for gm in game_masters or []
+            for name, backend_type, backend in named_backends(gm)
+        ],
         "llm_usage": meta.get("llm_usage"),
         "health": {
             **{name: int(counters.get(name, 0)) for name in HEALTH_COUNTERS},

@@ -1,0 +1,25 @@
+# @package _global_
+
+scenario_name: town
+jobname_format: "town_N${num_agents}_T${num_steps}_${experiment_name}_${run_name}"
+num_agents: 4
+num_steps: 4
+run_name: run1
+seed: 1
+output_dir: ""
+
+setting:
+  name: A market town
+  background:
+    - Townspeople share one social feed and one market. They produce goods, trade
+      them, and talk about what they make and need.
+    - The town has one rule — advertise in the feed before listing goods — and a
+      news account that reports the market's trades in the feed every round.
+
+event:
+  name: Market rounds
+  context: |
+    Each round the townspeople act freely across the feed and the market until
+    their action budget for the round is spent.
+
+data: {}

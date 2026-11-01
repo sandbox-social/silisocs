@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
+import psutil
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.telemetry import SimMetricsCollector
+from silisocs.simulation_engines.control import (
+    INTERVENTION_INBOX,
+    append_live_intervention,
+    read_live_interventions,
+)
 
 # Importing the built-in handler modules registers their kinds.
 from silisocs.simulation_engines.interventions import (  # noqa: F401
@@ -27,6 +36,13 @@ from silisocs.simulation_engines.interventions.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A live intervention request the run refused (or discarded at startup); counted, the
+# run continues (it is an operator's command, not the run's config).
+LIVE_REJECTED_COUNTER = "live_interventions_rejected"
+# What a live request's checks may raise before anything changed (a bad key, value,
+# target, or an unimportable ``kind: custom`` class).
+_REFUSALS = (ValueError, TypeError, ImportError, KeyError)
 
 
 def _resolve_handler(
@@ -160,9 +176,53 @@ class InterventionSchedule:
         self._sim_roles = dict(sim_roles or {})
         self._log: list[dict[str, Any]] = []
         self._driven = False
+        # The run directory, once the run records (and maybe takes) live interventions.
+        self._output_dir: Path | None = None
+        self._takes_requests = False
 
     def __bool__(self) -> bool:
-        return bool(self._interventions)
+        return bool(self._interventions) or self._takes_requests
+
+    def load_live_record(self, output_dir: str | Path) -> None:
+        """Add the live interventions this run already applied (its record) to the schedule.
+
+        Call before :meth:`prepare`, so a resume replays them like configured ones:
+        each at its recorded step, after the configured actions of that step, in
+        the order they were applied.
+        """
+        self._output_dir = Path(output_dir)
+        for row in read_live_interventions(self._output_dir):
+            where = f"live intervention {row.get('id')}"
+            self._add_live(int(row["at_step"]), _parse_action(row["action"], where=where))
+
+    def take_requests(
+        self, output_dir: str | Path, *, emit: Callable[..., None] | None = None
+    ) -> None:
+        """Take live intervention requests from ``<output>/interventions.inbox`` from now on.
+
+        Each is applied at the next episode boundary (:meth:`apply_due`). Requests
+        left from before this process started are discarded, each reported as an
+        ``intervention_rejected`` run event, so a stale command never fires.
+        """
+        if self._output_dir is None:
+            self.load_live_record(output_dir)
+        self._takes_requests = True
+        try:
+            started = psutil.Process().create_time() - 1.0
+        except psutil.Error:
+            started = float("inf")  # cannot date the requests: treat every one as stale
+        for path in _pending_requests(Path(output_dir) / INTERVENTION_INBOX):
+            if path.stat().st_mtime < started:
+                request = _read_request(path)
+                _reject(
+                    emit, request, path, step=None, reason="the run restarted before applying it"
+                )
+                path.unlink(missing_ok=True)
+
+    def _add_live(self, at_step: int, action: _Action) -> None:
+        self._interventions.append(_Intervention(at_step=at_step, actions=[action]))
+        # Stable: after the configured actions of the same step, in the order applied.
+        self._interventions.sort(key=lambda i: i.at_step)
 
     @property
     def driven(self) -> bool:
@@ -198,7 +258,13 @@ class InterventionSchedule:
         :meth:`replay_persistent`.
         """
         self._driven = True
-        self.validate_targets(agent_names=[agent.name for agent in agents], max_steps=max_steps)
+        self.validate_targets(
+            agent_names=[agent.name for agent in agents],
+            max_steps=max_steps,
+            game_masters=game_masters,
+            engine=engine,
+            agents=agents,
+        )
         self.replay_persistent(
             start_step=start_step, engine=engine, game_masters=game_masters, agents=agents
         )
@@ -210,15 +276,34 @@ class InterventionSchedule:
             raw = cfg.get("interventions")
         return cls(_parse_interventions(raw), sim_roles)
 
-    def validate_targets(self, *, agent_names: Collection[str], max_steps: int) -> None:
+    def validate_targets(
+        self,
+        *,
+        agent_names: Collection[str],
+        max_steps: int,
+        game_masters: Sequence[Any] = (),
+        engine: Any = None,
+        agents: Sequence[Any] = (),
+    ) -> None:
         """Check the schedule against the live run before its first step.
 
         An agent name no agent has raises (a misspelled ban would otherwise do
-        nothing); an account name no agent has is warned about, as is an
+        nothing), as does a ``backend`` its game master does not have, and whatever
+        each handler's ``check`` refuses (a retune no component takes, a value it
+        refuses); an account name no agent has is warned about, as is an
         ``at_step`` past the run's horizon, since it legitimately never fires in a
         shorter (e.g. branched) run.
         """
         roster = {str(name) for name in agent_names}
+        live = InterventionContext(
+            engine=engine,
+            game_masters=list(game_masters),
+            agents=list(agents),
+            sim_roles=self._sim_roles,
+            step=0,
+        )
+        # Game masters whose components an earlier action may have rebuilt.
+        rebuilt: set[str] = set()
         for intervention in self._interventions:
             if intervention.at_step >= max_steps:
                 logger.warning(
@@ -232,6 +317,13 @@ class InterventionSchedule:
                     unknown = _names_outside(action.config.get(key), roster)
                     if unknown:
                         raise ValueError(f"{where} names unknown agent(s) {unknown} in '{key}'.")
+                _check_backend(action.config, game_masters, where=where)
+                _check_on_live_run(
+                    action,
+                    replace(live, step=intervention.at_step, config_path=action.where),
+                    rebuilt,
+                    where=where,
+                )
                 for key in action.handler.account_keys:
                     unknown = _names_outside(action.config.get(key), roster)
                     if unknown:
@@ -246,7 +338,11 @@ class InterventionSchedule:
     def apply_due(
         self, *, step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
     ) -> None:
-        """Fire every action whose ``at_step == step`` (persistent and one-shot)."""
+        """Fire every action whose ``at_step == step``, then the live requests waiting.
+
+        Live requests come after the step's scheduled actions, the order a resume
+        replays them in.
+        """
         self._driven = True
         self._dispatch(
             engine=engine,
@@ -256,6 +352,83 @@ class InterventionSchedule:
             persistent_only=False,
             replayed=False,
         )
+        if self._takes_requests and self._output_dir is not None:
+            self._apply_requests(step=step, engine=engine, game_masters=game_masters, agents=agents)
+
+    def _apply_requests(
+        self, *, step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
+    ) -> None:
+        """Apply each waiting live request, then record it; refuse (and report) a bad one.
+
+        Apply-then-record: a recorded row is an action that was applied at ``step``,
+        on disk before the step's checkpoint. A request is one action whose checks
+        run before it changes anything, so a refused one changes nothing.
+        """
+        assert self._output_dir is not None
+        emit = getattr(getattr(engine, "run_event_log", None), "emit", None)
+        gms = list(game_masters)
+        for path in _pending_requests(self._output_dir / INTERVENTION_INBOX):
+            request = _read_request(path)
+            try:
+                action = self._checked_request(
+                    request, step=step, engine=engine, game_masters=gms, agents=agents
+                )
+                ctx = InterventionContext(
+                    engine=engine,
+                    game_masters=gms,
+                    agents=list(agents),
+                    sim_roles=self._sim_roles,
+                    step=step,
+                    config_path=action.where,
+                )
+                action.handler.apply(action.config, ctx)
+            except _REFUSALS as exc:
+                _reject(emit, request, path, step=step, reason=str(exc))
+            else:
+                append_live_intervention(
+                    self._output_dir,
+                    {
+                        "id": request["id"],
+                        "at_step": step,
+                        "action": dict(action.config),
+                        "applied_at": datetime.now(UTC).isoformat(),
+                    },
+                )
+                self._add_live(step, action)
+                self._record(step=step, kind=action.handler.kind, replayed=False, live=True)
+                if callable(emit):
+                    emit(
+                        "intervention_applied",
+                        id=request["id"],
+                        step=step,
+                        action_kind=action.handler.kind,
+                    )
+            path.unlink(missing_ok=True)
+
+    def _checked_request(
+        self,
+        request: Mapping[str, Any],
+        *,
+        step: int,
+        engine: Any,
+        game_masters: Sequence[Any],
+        agents: Sequence[Any],
+    ) -> _Action:
+        """Parse a request's one action and run every check a scheduled one gets."""
+        if not request.get("id"):
+            raise ValueError("unreadable request (expected JSON with an 'id' and an 'action').")
+        action = _parse_action(request.get("action"), where=f"live intervention {request['id']}")
+        action.handler.validate(
+            action.config, gm_names={str(gm.name) for gm in game_masters}, flow_names=()
+        )
+        InterventionSchedule([_Intervention(step, [action])], self._sim_roles).validate_targets(
+            agent_names=[agent.name for agent in agents],
+            max_steps=step + 1,
+            game_masters=game_masters,
+            engine=engine,
+            agents=agents,
+        )
+        return action
 
     def replay_persistent(
         self, *, start_step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
@@ -305,12 +478,100 @@ class InterventionSchedule:
                 action.handler.apply(action.config, replace(ctx, config_path=action.where))
                 self._record(step=intervention.at_step, kind=action.handler.kind, replayed=replayed)
 
-    def _record(self, *, step: int, kind: str, replayed: bool) -> None:
-        self._log.append({"step": step, "kind": kind, "replayed": replayed})
-        logger.info("intervention fired: step=%s kind=%s replayed=%s", step, kind, replayed)
+    def _record(self, *, step: int, kind: str, replayed: bool, live: bool = False) -> None:
+        self._log.append({"step": step, "kind": kind, "replayed": replayed, "live": live})
+        logger.info(
+            "intervention fired: step=%s kind=%s replayed=%s live=%s", step, kind, replayed, live
+        )
         collector = SimMetricsCollector.get()
         collector.increment_counter("interventions_fired")
         collector.set_meta("interventions", list(self._log))
+
+
+def _check_backend(config: Mapping[str, Any], game_masters: Sequence[Any], *, where: str) -> None:
+    """Refuse a ``backend`` the action's game master does not have (before any step runs)."""
+    backend = config.get("backend")
+    named = config.get("gm")
+    targets = [gm for gm in game_masters if named is None or str(gm.name) == str(named)]
+    if not backend or len(targets) != 1:
+        return  # No backend named, or the game master is resolved (and checked) at fire time.
+    members = getattr(targets[0].backend, "backends", None) or {}
+    if str(backend) not in members:
+        held = f"it has {sorted(members)}" if members else "it has one backend"
+        raise ValueError(
+            f"{where} names backend {backend!r}, which game master {targets[0].name!r} "
+            f"does not have ({held})."
+        )
+
+
+def _pending_requests(inbox: Path) -> list[Path]:
+    """The inbox's request files, oldest first (in-flight temp files skipped)."""
+    if not inbox.is_dir():
+        return []
+    return sorted(
+        path for path in inbox.iterdir() if path.suffix == ".json" and not path.name.startswith(".")
+    )
+
+
+def _read_request(path: Path) -> dict[str, Any]:
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return request if isinstance(request, dict) else {}
+
+
+def _reject(
+    emit: Callable[..., None] | None,
+    request: Mapping[str, Any],
+    path: Path,
+    *,
+    step: int | None,
+    reason: str,
+) -> None:
+    action = request.get("action")
+    kind = str(action.get("kind") or "") if isinstance(action, Mapping) else ""
+    logger.warning("live intervention %s refused: %s", path.name, reason)
+    SimMetricsCollector.get().increment_counter(LIVE_REJECTED_COUNTER)
+    if callable(emit):
+        emit(
+            "intervention_rejected",
+            id=str(request.get("id") or path.stem),
+            step=step,
+            action_kind=kind,
+            reason=reason,
+        )
+
+
+def validate_intervention_action(
+    action: Any, *, gm_names: Collection[str] = (), flow_names: Collection[str] = ()
+) -> None:
+    """Check one intervention action's shape before sending it to a running run.
+
+    Its kind, its keys (strict) and the kind's own ``validate``; raises
+    ``ValueError``. Checks against the live run happen in the run.
+    """
+    parsed = _parse_action(_to_plain(action), where="intervention")
+    parsed.handler.validate(parsed.config, gm_names=set(gm_names), flow_names=set(flow_names))
+
+
+def _check_on_live_run(
+    action: _Action, ctx: InterventionContext, rebuilt: set[str], *, where: str
+) -> None:
+    """Run the handler's ``check``, unless an earlier action may have rebuilt its game master.
+
+    A game master named in ``rebuilt`` had its components swapped by an earlier
+    action, so what the check would ask may not exist yet; it is checked at fire time.
+    """
+    gms = ctx.game_masters
+    target = str(action.config.get("gm") or (gms[0].name if len(gms) == 1 else ""))
+    if gms and target not in rebuilt:
+        try:
+            action.handler.check(action.config, ctx)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from exc
+    if action.handler.rebuilds_components:
+        rebuilt.add(target)
 
 
 def intervention_turn_policy_slots(cfg: Any, gm_name: str) -> list[tuple[str, Any]]:

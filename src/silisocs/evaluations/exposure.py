@@ -19,6 +19,7 @@ from silisocs.evaluations.content_refs import (
     ContentRef,
     created_ref,
     engaged_refs,
+    id_space,
     resolve_ref,
     root_ref,
 )
@@ -38,12 +39,12 @@ def _first_seen(
             continue
         exposure_counts[agent] += 1
         episode = safe_int(event.get("episode"))
-        backend_type = str(event.get("backend_type") or "")
+        space = id_space(event)
         semantics = artifact.semantics_for_event(event)
         seen = first_seen[agent]
         for post in event.get("posts") or []:
             if isinstance(post, dict) and post.get("id") is not None:
-                ref = root_ref(semantics, backend_type, post["id"])
+                ref = root_ref(semantics, space, post["id"])
                 seen[ref] = min(seen.get(ref, episode), episode)
     return first_seen, exposure_counts
 
@@ -62,15 +63,15 @@ def _action_refs(
         data = event.get("data")
         if not isinstance(data, dict):
             continue
-        backend_type = str(event.get("backend_type") or "")
+        space = id_space(event)
         label = str(event.get("label") or "")
         semantics = artifact.semantics_for_event(event)
         parsed.append(
             (
                 str(event.get("source_user") or ""),
                 safe_int(event.get("episode")),
-                created_ref(semantics, backend_type, label, data),
-                engaged_refs(semantics, backend_type, label, data),
+                created_ref(semantics, space, label, data),
+                engaged_refs(semantics, space, label, data),
             )
         )
     known = {created for _, _, created, _ in parsed if created is not None}

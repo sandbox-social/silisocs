@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import itertools
 import os
 from collections.abc import Mapping, Sequence
@@ -10,7 +9,7 @@ from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
-from silisocs.environments.backends.factory import resolve_backend_class, resolve_backend_db_path
+from silisocs.environments.backends.factory import resolve_backend_db_path
 from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.configuration.projection import (
@@ -58,6 +57,41 @@ def _collect_declared_flow_tags(cfg: DictConfig) -> set[str]:
     return declared
 
 
+def _require_text_action_prompt(
+    *, action_mode: str, tool_calling_mode: str, slot: Any, path: str
+) -> None:
+    """Refuse a text-mode game master whose built-in prompt would name no action.
+
+    In ``custom`` action mode the prompt is the world's own text; without tool
+    calling nothing else shows an agent which actions exist (``generic`` mode
+    writes the backend's catalog, tool calling carries the schemas, a
+    ``class_path`` prompt component writes its own).
+    """
+    if action_mode == "generic" or tool_calling_mode in {"single", "multi"}:
+        return
+    slot = _plain_mapping(slot)
+    if slot.get("class_path"):
+        return
+    params = _plain_mapping(slot.get("params"))
+    if any(params.get(key) for key in _PROMPT_TEXT_PARAMS):
+        return
+    raise ValueError(
+        f"{path}: this game master acts in text (tool calling 'none') with action_mode "
+        "'custom' but has no action prompt, so agents would never be shown which actions "
+        "exist. Write one under action_prompt.params.action_prompt, or set action_mode: "
+        "generic to show the backend's action catalog."
+    )
+
+
+# The built-in action-prompt params that give agents a prompt text.
+_PROMPT_TEXT_PARAMS = (
+    "action_prompt",
+    "action_prompt_template",
+    "agent_prompt_templates",
+    "flow_prompt_templates",
+)
+
+
 def _build_action_prompt(
     cfg: DictConfig,
     action_mode: str,
@@ -74,32 +108,6 @@ def _build_action_prompt(
         tool_calling_mode=tool_calling_mode,
         gm_prompt_cfg=action_prompt_params,
     )
-
-
-def _normalise_gm_initializer_cfg(raw: Any, *, path: str) -> dict[str, Any]:
-    if raw is None:
-        raise ValueError(f"{path} is missing required initialize component.")
-    if isinstance(raw, DictConfig):
-        raw = OmegaConf.to_container(raw, resolve=True)
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{path}.initialize must be a mapping.")
-    cfg = dict(raw)
-    if not str(cfg.get("built_in") or "").strip() and not str(cfg.get("class_path") or "").strip():
-        raise ValueError(f"{path}.initialize must set built_in or class_path.")
-    cfg.setdefault("class_path", None)
-    cfg.setdefault("params", {})
-    return cfg
-
-
-def _default_gm_initializer_cfg(cfg: DictConfig) -> dict[str, Any]:
-    configured = OmegaConf.select(cfg, "env.gm.components.initialize")
-    if configured is None:
-        raise ValueError("env.gm.components.initialize is required.")
-    if isinstance(configured, DictConfig):
-        configured = OmegaConf.to_container(configured, resolve=True)
-    if not isinstance(configured, Mapping):
-        raise ValueError("env.gm.components.initialize must be a mapping.")
-    return _normalise_gm_initializer_cfg(configured, path="env.gm.components")
 
 
 def _plain_mapping(value: Any) -> dict[str, Any]:
@@ -187,23 +195,17 @@ def _backend_config(
     }
 
 
-def _isolate_backend_paths(entries: list[tuple[str, dict[str, Any]]]) -> None:
-    """Give each game master a distinct backend output path; reject collisions.
+def _reject_shared_databases(entries: list[tuple[str, dict[str, Any]]]) -> None:
+    """Reject two backends resolving to one database path.
 
-    ``entries`` is a list of ``(gm_name, backend_config)``. With more than one GM
-    each backend's ``output_dir`` is nested under a per-GM subdirectory so
-    same-type GMs do not share one ``<backend_type>.db`` / ``action_events.jsonl``
-    and clobber one another on checkpoint restore. Single-GM runs keep the flat
-    layout. Mutates each ``backend_config`` in place. Raises ``ValueError`` if two
-    GMs still resolve to the same backend database path.
+    ``entries`` pairs a backend's label (its GM name, or ``<gm>.<backend>`` in a
+    game master of several) with its config, whose ``output_dir`` is already placed (see
+    :func:`_gm_output_dir`), so same-type backends never share one
+    ``<backend_type>.db`` / ``action_events.jsonl`` and clobber one another on
+    checkpoint restore.
     """
-    isolate = len(entries) > 1
     seen: dict[str, str] = {}
-    for gm_name, backend_config in entries:
-        if isolate:
-            backend_config["output_dir"] = os.path.join(
-                str(backend_config.get("output_dir") or ""), gm_name
-            )
+    for label, backend_config in entries:
         # Resolve the db path through the same helper ``create_backend_app`` uses
         # so the guard checks the exact path that will be opened, including any
         # configured ``params.db_path`` override.
@@ -215,11 +217,20 @@ def _isolate_backend_paths(entries: list[tuple[str, dict[str, Any]]]) -> None:
         )
         if db_key in seen:
             raise ValueError(
-                f"Game masters {seen[db_key]!r} and {gm_name!r} resolve to the same backend "
+                f"Backends {seen[db_key]!r} and {label!r} resolve to the same backend "
                 f"database path {db_key!r}; checkpoint restore would clobber one with the other. "
-                "Give them distinct gm_name values or backend output paths."
+                "Give them distinct names or backend output paths."
             )
-        seen[db_key] = gm_name
+        seen[db_key] = label
+
+
+def _gm_output_dir(cfg: DictConfig, gm_name: str, *, isolate: bool) -> str:
+    """A game master's directory: the run's, or ``<output>/<gm_name>`` beside other GMs.
+
+    Several backends of one game master nest one level further, under their names.
+    """
+    root = str(OmegaConf.select(cfg, "output_dir", default="") or "")
+    return os.path.join(root, gm_name) if isolate else root
 
 
 def _gm_tool_calling_mode(explicit: Any, alias: Any, *, path: str) -> str:
@@ -259,6 +270,7 @@ GM_ALLOWED_KEYS = frozenset(
         "sequence",
         "mode",
         "backend",
+        "backends",
         "components",
         "restore",
         "action_mode",
@@ -278,10 +290,10 @@ def _gm_spec(
     mode: str,
     backend: Mapping[str, Any],
     components: Mapping[str, Any],
-    initializer: dict[str, Any],
     action_mode: Any,
     tool_calling_mode: Any,
     tool_calling: Any,
+    backends: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """One GM's resolved spec; ``path`` is where it sits in the config (for errors)."""
     return {
@@ -291,13 +303,38 @@ def _gm_spec(
         "mode": mode,
         "backend": dict(backend),
         "backend_path": f"{path}.backend",
+        "backends": {str(name): dict(entry) for name, entry in (backends or {}).items()},
+        "backends_path": f"{path}.backends",
         "components": dict(components),
-        "initializer": initializer,
         "action_mode": str(action_mode or "").strip(),
         "tool_calling_mode": _gm_tool_calling_mode(tool_calling_mode, tool_calling, path=path),
         "index": index,
         "resolve_path": f"{path}.components.resolve",
     }
+
+
+def _backend_or_backends(
+    raw_backend: Any, raw_backends: Any, *, path: str
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """A GM's ``backend`` block, or its named ``backends`` blocks (exactly one is set)."""
+    backend = _plain_mapping(raw_backend)
+    backends = {
+        str(name): _plain_mapping(entry) for name, entry in _plain_mapping(raw_backends).items()
+    }
+    if backend and backends:
+        raise ValueError(
+            f"{path} sets both backend and backends; a game master has one backend or "
+            "several (set the other to null)."
+        )
+    if not backend and not backends:
+        raise ValueError(f"{path}.backend (or backends, for several) is required.")
+    for name, entry in backends.items():
+        unsupported = sorted(set(entry) - BACKEND_ALLOWED_KEYS)
+        if unsupported:
+            raise ValueError(
+                f"Unsupported config key(s) under {path}.backends.{name}: {unsupported}"
+            )
+    return backend, backends
 
 
 def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
@@ -308,6 +345,11 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
     default_name = str(OmegaConf.select(cfg, "env.gm.name", default=None) or "environment_gm")
     gm_specs_raw = OmegaConf.select(cfg, "env.gm_orchestration.gms", default=None)
     if not isinstance(gm_specs_raw, Sequence) or isinstance(gm_specs_raw, str) or not gm_specs_raw:
+        backend, backends = _backend_or_backends(
+            OmegaConf.select(cfg, "env.gm.backend", default=None),
+            OmegaConf.select(cfg, "env.gm.backends", default=None),
+            path="env.gm",
+        )
         return [
             _gm_spec(
                 path="env.gm",
@@ -316,9 +358,9 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
                 class_path=default_class_path,
                 sequence=0,
                 mode="shared",
-                backend=_plain_mapping(OmegaConf.select(cfg, "env.gm.backend", default={}) or {}),
+                backend=backend,
+                backends=backends,
                 components=_gm_components_cfg(cfg),
-                initializer=_default_gm_initializer_cfg(cfg),
                 action_mode=OmegaConf.select(cfg, "env.gm.action_mode", default=""),
                 tool_calling_mode=OmegaConf.select(cfg, "env.gm.tool_calling_mode"),
                 tool_calling=OmegaConf.select(cfg, "env.gm.tool_calling"),
@@ -333,13 +375,13 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
         unsupported = sorted(set(gm_raw) - GM_ALLOWED_KEYS)
         if unsupported:
             raise ValueError(f"Unsupported config key(s) under {path}: {unsupported}")
-        for required in ("backend", "components"):
-            if gm_raw.get(required) is None:
-                raise ValueError(f"{path}.{required} is required.")
-        components = _plain_mapping(gm_raw["components"])
+        backend, backends = _backend_or_backends(
+            gm_raw.get("backend"), gm_raw.get("backends"), path=path
+        )
+        components = _plain_mapping(gm_raw.get("components"))
         _validate_components_cfg(components, path=f"{path}.components")
-        backend = _plain_mapping(gm_raw["backend"])
-        _backend_config(cfg, backend, path=f"{path}.backend")
+        if backend:
+            _backend_config(cfg, backend, path=f"{path}.backend")
         gm_name = str(gm_raw.get("gm_name", gm_raw.get("name", default_name)) or "").strip()
         if not gm_name:
             raise ValueError(f"{path} is missing gm_name/name.")
@@ -352,10 +394,8 @@ def _resolve_gm_specs(cfg: DictConfig) -> list[dict[str, Any]]:
                 sequence=int(gm_raw.get("sequence", idx)),
                 mode=str(gm_raw.get("mode", "shared") or "shared").strip(),
                 backend=backend,
+                backends=backends,
                 components=components,
-                initializer=_normalise_gm_initializer_cfg(
-                    components.get("initialize"), path=f"{path}.components"
-                ),
                 action_mode=gm_raw.get("action_mode", ""),
                 tool_calling_mode=gm_raw.get("tool_calling_mode"),
                 tool_calling=gm_raw.get("tool_calling"),
@@ -582,20 +622,36 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
     flow_chains = _resolve_flow_chains(cfg, gm_specs, declared_flows)
 
     projection = RuntimeProjection.from_cfg(cfg)
-    # Build each GM's backend config, then isolate per-GM paths and reject db-path
-    # collisions before constructing GMs (so same-type GMs can't clobber each other).
-    backend_configs = [
-        (
-            str(spec["gm_name"]),
-            {
+    # Place every backend (a GM's, or each of its several) in its own directory and
+    # reject db-path collisions before constructing GMs, so same-type backends can't
+    # clobber each other.
+    isolate = len(gm_specs) > 1
+    output_dir_by_gm: dict[str, str] = {}
+    backend_config_by_gm: dict[str, dict[str, Any]] = {}
+    member_configs_by_gm: dict[str, dict[str, dict[str, Any]]] = {}
+    placed: list[tuple[str, dict[str, Any]]] = []
+    for spec in gm_specs:
+        gm_name = str(spec["gm_name"])
+        gm_dir = output_dir_by_gm[gm_name] = _gm_output_dir(cfg, gm_name, isolate=isolate)
+        keep_finished = _may_use_finish_action(cfg, gm_name)
+        if not spec["backends"]:
+            backend_config = backend_config_by_gm[gm_name] = {
                 **_backend_config(cfg, spec["backend"], path=str(spec["backend_path"])),
-                "keep_finished": _may_use_finish_action(cfg, str(spec["gm_name"])),
-            },
-        )
-        for spec in gm_specs
-    ]
-    _isolate_backend_paths(backend_configs)
-    backend_config_by_gm = dict(backend_configs)
+                "keep_finished": keep_finished,
+                "output_dir": gm_dir,
+            }
+            placed.append((gm_name, backend_config))
+            continue
+        members: dict[str, dict[str, Any]] = {}
+        for name, entry in spec["backends"].items():
+            members[name] = {
+                **_backend_config(cfg, entry, path=f"{spec['backends_path']}.{name}"),
+                "keep_finished": keep_finished,
+                "output_dir": os.path.join(gm_dir, name),
+            }
+            placed.append((f"{gm_name}.{name}", members[name]))
+        member_configs_by_gm[gm_name] = members
+    _reject_shared_databases(placed)
 
     game_masters: list[GameMasterConfig] = []
     for spec in gm_specs:
@@ -616,19 +672,17 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             normalize_tool_calling_mode(spec.get("tool_calling_mode"))
             or projection.tool_calling_mode
         )
-        _, resolve_class = selected_resolve_class(
-            gm_components_cfg.get("resolve"),
-            backend=functools.partial(
-                resolve_backend_class,
-                str(spec["backend"].get("type") or ""),
-                class_path=spec["backend"].get("class_path") or None,
-            ),
-            action_mode=eff_action_mode,
-        )
+        _, resolve_class = selected_resolve_class(gm_components_cfg.get("resolve"))
         validate_resolve_tool_calling(
             tool_calling_mode=eff_tool_calling_mode,
             resolve_class=resolve_class,
             resolve_path=str(spec["resolve_path"]),
+        )
+        _require_text_action_prompt(
+            action_mode=eff_action_mode,
+            tool_calling_mode=eff_tool_calling_mode,
+            slot=gm_components_cfg.get("action_prompt"),
+            path=str(spec["resolve_path"]).rsplit(".", 1)[0] + ".action_prompt",
         )
         action_prompt = _build_action_prompt(
             cfg,
@@ -636,10 +690,17 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             tool_calling_mode=eff_tool_calling_mode,
             action_prompt_params=action_prompt_params,
         )
-        gm_components_cfg["initialize"] = dict(spec["initializer"])
+        backend_params: dict[str, Any] = (
+            {
+                "backends": member_configs_by_gm[gm_name],
+                "output_dir": output_dir_by_gm[gm_name],
+            }
+            if spec["backends"]
+            else {"backend_config": backend_config_by_gm[gm_name]}
+        )
         gm_params = {
             "name": gm_name,
-            "backend_config": backend_config_by_gm[gm_name],
+            **backend_params,
             "components": gm_components_cfg,
             # Component errors name this GM's own config path, not env.gm's.
             "components_path": str(spec["resolve_path"]).rsplit(".", 1)[0],

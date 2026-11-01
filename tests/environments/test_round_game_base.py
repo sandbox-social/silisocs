@@ -16,6 +16,7 @@ from typing import Any
 
 from silisocs.environments.backends.base import ActionResult, app_action
 from silisocs.environments.backends.round_game import RoundResult, SimultaneousRoundGame
+from tests._game_master import recorded
 
 
 @dataclass
@@ -70,9 +71,8 @@ class _Logger:
 
 
 def _game() -> MatchingGame:
-    game = MatchingGame()
+    game = recorded(MatchingGame(), action_logger=_Logger())
     game.initialize(agent_names=["Alex", "Blair", "Casey"])
-    game.action_logger = _Logger()
     return game
 
 
@@ -97,11 +97,11 @@ def test_update_resolves_finished_rounds_with_payoffs_and_logged_rows() -> None:
     _pick(game, "Alex", "A")
     _pick(game, "Blair", "A")
     _pick(game, "Casey", "B")
-    game.action_logger.episode_idx = 1
+    game.recorder.set_episode(1)
     game.update(step=1, agent_names=[])
     assert game._results[0] == {"votes_a": 2.0, "votes_b": 1.0}
     assert game._cumulative == {"Alex": 1.0, "Blair": 1.0, "Casey": 0.0}
-    resolved = [row for row in game.action_logger.rows if row["label"] == "round_resolved"]
+    resolved = [row for row in game.recorder.action_logger.rows if row["label"] == "round_resolved"]
     assert len(resolved) == 1
     data = resolved[0]["data"]
     # Summary, extra fields, and the narrative all ride on the logged row.
@@ -127,13 +127,14 @@ def test_checkpoint_round_trips_including_an_in_flight_round() -> None:
     _pick(game, "Alex", "A")
     _pick(game, "Blair", "A")
     game.update(step=1, agent_names=[])
-    game.action_logger.episode_idx = 1
+    game.recorder.set_episode(1)
     _pick(game, "Casey", "B")  # round 1 is mid-buffer, unresolved
 
-    payload = json.loads(json.dumps(game.checkpoint_state()))  # a real checkpoint is JSON
-    restored = MatchingGame()
-    restored.action_logger = _Logger()
-    restored.restore_checkpoint_state(payload)
+    # A real checkpoint is JSON: the backend's state beside the GM's committed record.
+    payload = json.loads(json.dumps({"state": game.get_state(), "events": game.recorder.state()}))
+    restored = recorded(MatchingGame(), action_logger=_Logger())
+    restored.set_state(payload["state"])
+    restored.recorder.restore(payload["events"])
 
     assert restored._players == ["Alex", "Blair", "Casey"]
     assert restored._choices[1] == {"Casey": "B"}  # in-flight choice survives
@@ -156,9 +157,8 @@ def test_payoffs_for_non_players_fail_loudly() -> None:
             result.payoffs["Intruder"] = 99.0
             return result
 
-    game = _LeakyGame()
+    game = recorded(_LeakyGame(), action_logger=_Logger())
     game.initialize(agent_names=["Alex", "Blair"])
-    game.action_logger = _Logger()
     _pick(game, "Alex", "A")
     try:
         game.update(step=1, agent_names=[])
@@ -186,7 +186,7 @@ def test_finalize_resolves_the_final_round_and_is_idempotent() -> None:
     """
     game = _game()
     for rnd, sides in enumerate((("A", "A", "B"), ("B", "B", "A"), ("A", "B", "B"))):
-        game.set_episode_index(rnd)
+        game.recorder.set_episode(rnd)
         game.update(step=rnd, agent_names=[])  # as the engine does at each step start
         for player, side in zip(("Alex", "Blair", "Casey"), sides, strict=True):
             _pick(game, player, side)

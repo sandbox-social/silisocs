@@ -246,6 +246,24 @@ config keeps its behavior.
 
 ### Config keys
 
+- **A scenario slot that picks another class no longer inherits the old
+  class's params.** When a scenario's flat `env.yaml` / `sim.yaml` /
+  `agents.yaml` / `eval.yaml` changes a slot's `built_in` or `class_path`, the
+  base group's `params` for that slot are dropped (they belonged to the old
+  class, which is why e.g. a `compose` over the social initializer used to fail
+  on its inherited `graph`). A scenario that switched class *and* relied on an
+  inherited param the new class also takes (e.g. `episode_observation_flows`
+  when switching `observe` from `timeline_every_turn` to `episode_only`) repeats
+  that param in its own slot.
+- **A text-mode game master needs an action prompt.** With tool calling `none`
+  and `action_mode: custom`, a game master whose action prompt is empty fails at
+  build; write `action_prompt.params.action_prompt` or set `action_mode: generic`
+  (this includes populations of only fixed-plan or harness agents, which never
+  read it).
+- **Scheduled retunes are checked at startup.** A `set_component_params` /
+  `set_recsys` intervention that no component takes, or whose value a component
+  refuses, fails before step 0 instead of at the step it fires.
+
 - **Checkpoint schema v7.** Checkpoints persist the game master's backend config,
   which now carries `output_dir` (formerly `output_rootname`), so the schema
   version was bumped: a pre-rename (v6) checkpoint refuses to restore with a
@@ -904,14 +922,22 @@ config keeps its behavior.
   and `episode_observation_flows`; a subclass that passed `model=`/`agent_names=`
   to `super().__init__` drops them (the factory still offers both to a component
   whose own `__init__` declares them).
-- **Backends declare their default components.** `BackendApp.default_components`
-  (`{"observe": "app_observation", "resolve": "generic_action"}`;
-  `SocialBackendApp` overrides with `timeline_every_turn` / `parsed_action`) is
-  what an empty observe/resolve slot gets; a custom backend tier sets its own.
+- **Empty component slots get backend-neutral defaults.** `app_initialize`,
+  `all_agents`, `default`, `app_observation`, `generic_action` and `app_update`,
+  whatever the backend: they call the backend's own `initialize` / `observe` /
+  `update` hooks (a social backend's: accounts in the default follow network, its
+  chronological timeline). A social config that left `observe` or `resolve` empty
+  and relied on `timeline_every_turn` / `parsed_action` sets them explicitly (the
+  packaged env groups already do). `BackendApp.default_components` is gone, and so
+  is the requirement to set `initialize` (or a GM's `components`) at all.
+- **Component compatibility is read from the component's code.** The game master
+  checks, at build and hot-swap, that every attribute a component's class uses on
+  its backend exists there (`gm.components.backend_use`); `required_backend` is an
+  optional extra declaration. `validate_backend_compatibility` is gone and
+  `required_backend()` moved to `gm.components.backend_use`.
 - **Game-master internals moved.** `GameMasterComponentSlots` and the
   `component_slots=` constructor bypass are gone (configure `components=`); flow
-  routing lives in `gm.routing`, the checkpoint payload in `gm.checkpoint`, and
-  `required_backend` / `validate_backend_compatibility` in `gm.components.factory`.
+  routing lives in `gm.routing` and the checkpoint payload in `gm.checkpoint`.
 - **The engine is built from parts.** `RuntimeEngine` no longer takes `config`;
   construction passes a `recorder` and `worker_cap` (`sim.max_concurrent_actions`).
   A custom `sim.engine.class_path` engine no longer receives the raw config.

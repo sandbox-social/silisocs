@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -11,10 +12,13 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
+from silisocs.runtime.checkpointing.policy import checkpoint_schedule
 from silisocs.runtime.checkpointing.replay_mappers import replay_mapper_for
 from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.io.jsonl_read import iter_jsonl
 from silisocs.runtime.types import ActionOutput
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,14 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
             raise ValueError("Checkpoint replay requires action_events.jsonl.")
         _assert_backends_replayable(replay_gms)
         replay_names = frozenset(str(getattr(gm, "name", "")) for gm in replay_gms)
+        # The committed events the game master restored from the checkpoint; the
+        # replayed actions re-record them, so the record is put back afterwards (an
+        # older checkpoint without them keeps the record the replay rebuilds).
+        records = {
+            id(gm): (recorder, recorder.state())
+            for gm in replay_gms
+            if (recorder := getattr(gm, "recorder", None)) is not None
+        }
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
         for events_file in context.action_events_files:
@@ -139,6 +151,9 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
                 replaying = getattr(target_gm.backend, "replaying", None)
                 with replaying(int(row["episode"])) if replaying else contextlib.nullcontext():
                     target_gm.resolve_action(source_user, action)
+        for recorder, events in records.values():
+            if events:
+                recorder.restore(events)
 
 
 def _replay_event_fields(
@@ -172,6 +187,13 @@ def _assert_backends_replayable(game_masters: Sequence[Any]) -> None:
     for game_master in game_masters:
         if getattr(game_master, "backend", None) is None:
             continue
+        if getattr(game_master.backend, "backends", None):
+            raise ValueError(
+                f"Game master {game_master.name!r} combines several backends; it "
+                "restores only from its backends' authoritative snapshots "
+                "(provides_checkpoint_state=True on every backend), not by replay, and "
+                f"backend(s) {_without_snapshot(game_master)} provide none."
+            )
         backend_type = str(getattr(game_master, "backend_type", "") or "")
         if replay_mapper_for(game_master) is None:
             gm_name = str(getattr(game_master, "name", "")) or "<unnamed>"
@@ -183,6 +205,42 @@ def _assert_backends_replayable(game_masters: Sequence[Any]) -> None:
                 "replay_mapper on the backend class (or register_replay_mapper), or configure a custom "
                 "sim.checkpoint.restore.class_path strategy."
             )
+
+
+def _without_snapshot(game_master: Any) -> list[str]:
+    """The names of ``game_master``'s backends that provide no authoritative snapshot."""
+    backend = getattr(game_master, "backend", None)
+    members = getattr(backend, "backends", None) or {str(game_master.name): backend}
+    return sorted(
+        name
+        for name, member in members.items()
+        if member is not None and not getattr(member, "provides_checkpoint_state", False)
+    )
+
+
+def warn_unresumable(cfg: Any, game_masters: Sequence[Any]) -> None:
+    """Warn at startup when the checkpoints this run saves could not be resumed.
+
+    A game master whose backends do not all provide snapshots is restored by its
+    restore strategy; the built-in replay strategy needs a replay mapper and cannot
+    replay a game master of several backends. Such checkpoints still serve
+    evaluation (``silisocs-study`` saves them for its evaluators), so this warns
+    rather than refuses; resuming one raises.
+    """
+    every_n, explicit = checkpoint_schedule(OmegaConf.select(cfg, "sim.checkpoint"))
+    restore_cfg = OmegaConf.select(cfg, "sim.checkpoint.restore")
+    partial = [gm for gm in game_masters if _without_snapshot(gm)]
+    if (every_n is None and not explicit) or restore_cfg is None or not partial:
+        return
+    default = build_checkpoint_restore(restore_cfg)
+    per_gm = build_per_gm_checkpoint_restores(cfg)
+    for game_master in partial:
+        if type(per_gm.get(str(game_master.name), default)) is not SocialActionEventReplayRestore:
+            continue
+        try:
+            _assert_backends_replayable([game_master])
+        except ValueError as error:
+            _LOGGER.warning("This run's checkpoints cannot be resumed: %s", error)
 
 
 def build_checkpoint_restore(slot_cfg: Any) -> CheckpointRestoreStrategy:

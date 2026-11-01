@@ -79,12 +79,14 @@ def test_checkpoint_runtime_metadata_records_every_game_master(tmp_path) -> None
         SimpleNamespace(
             name="later_gm",
             backend_type="reddit_like",
-            backend=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
+            backend=SimpleNamespace(),
+            recorder=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
         ),
         SimpleNamespace(
             name="first_gm",
             backend_type="twitter_like",
-            backend=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
+            backend=SimpleNamespace(),
+            recorder=SimpleNamespace(action_logger=SimpleNamespace(output_filename=events_file)),
         ),
     ]
     runtime.object_specs["later_gm"] = RuntimeSpec(

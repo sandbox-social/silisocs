@@ -38,7 +38,7 @@ engine → GM.run_agent_step(agent)
   harness prompt     → ActionSpec(call-to-action) + a per-turn ToolSurface
   agent.act(spec)    → adapter.run_turn(...)
                          harness loop: model → tool → ToolSurface.execute()
-                                       → backend.invoke_action_detailed() → real result
+                                       → GM resolve (under its turn lock) → real result
                                        → model → … → done   (bounded by max_iterations)
                        returns ActionOutput(text=<final message>,
                                             structured={"harness_turn": {...}})
@@ -49,13 +49,17 @@ Consequences:
 
 - The harness's `max_iterations` supersedes our turn policy; for a harness class the
   effective turn policy is `single_action` around one complete harness run.
-- Every inner tool call still passes through the **Tool Bridge** individually, which
-  forwards to the backend's own `invoke_action_detailed` — so the backend's
-  `enabled_actions`/`excluded_actions` catalog restriction, actor-argument injection,
-  and `action_events.jsonl` logging behave exactly as for a native turn. The GM
-  resolve component's per-flow `flow_action_filters` apply too (the surface asks the
-  resolve component's public `action_allowed`, so a custom resolve filters the same
-  way): a filtered action is neither offered to the harness nor executable.
+- The agent observes once, before the turn, by default. Its actions are its tool calls,
+  so the turn policy's `observe_before_act: always` (or the `autonomous` step's) makes
+  the Tool Bridge follow each executed call's result with the agent's current
+  observation from its observe component, so it sees what others did while it acts.
+- Every inner tool call passes through the **Tool Bridge** individually, which hands
+  it to the game master: the GM resolves it exactly like a native agent's typed tool
+  call, through the agent's resolve component under the GM's turn lock. So the
+  backend's `enabled_actions`/`excluded_actions` catalog restriction, actor-argument
+  injection, `action_events.jsonl` logging, the per-flow `flow_action_filters`, and
+  any rule a custom resolve component enforces bind a harness agent exactly as a
+  native one. A filtered action is neither offered to the harness nor executable.
 - A tool call is `ok` only when the backend **committed** it; the turn's committed
   count excludes the rest. Calls the Bridge refuses — an action not in the offered
   tools, arguments that do not match its schema, a reserved actor argument, a
@@ -133,9 +137,11 @@ the action-prompt component's standard prompt/tool-schemas for native agents).
 
 ### Multi-GM chains
 
-The Tool Bridge is rebuilt per turn from the acting game master's backend, so a harness
-agent hopping through a multi-GM flow chain acts on each backend in its chain
-automatically — no extra configuration.
+The Tool Bridge is rebuilt per turn by the acting game master, so a harness agent
+hopping through a multi-GM flow chain acts on each backend in its chain automatically —
+no extra configuration. In a game master with
+[several backends](configuration.md#several-backends) the Bridge offers every backend's actions as `<backend>__<action>`, and an `autonomous`
+action budget spans them all.
 
 ## Coding-agent CLIs (Claude Code, Codex)
 
@@ -227,6 +233,11 @@ How a CLI agent connects to the run:
   `harness_events.jsonl` carries the CLI's per-model usage and a `transcript`: its
   messages, tool uses and tool results, including built-in tools that never reach the
   Tool Bridge.
+- **Side actions.** A tool the agent used that is not a backend action (its own
+  shell, web search or file edits) is recorded as the agent's own action, apart
+  from its backend actions: one `side_tool_used` row (`agent_name`, `tool`, `input`)
+  per use in `harness_events.jsonl`. Backend actions are only ever the Tool
+  Bridge's, recorded by the game master in `action_events.jsonl`.
 
 | Param | Claude Code | Codex | Meaning |
 |---|---|---|---|

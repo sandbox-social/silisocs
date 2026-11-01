@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from omegaconf import DictConfig, OmegaConf
 
+from silisocs.environments.gm.base_game_master import named_backends
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS, RunStatus
 from silisocs.runtime.execution.branching import branch_lineage as _branch_lineage
 from silisocs.runtime.execution.manifest import backend_committed_nothing, write_run_manifest
@@ -69,15 +70,19 @@ def warn_silent_backends(game_masters: Sequence[Any], logger: logging.Logger) ->
     bypassed invoke without calling ``BackendApp.log_event`` itself.
     """
     for gm in game_masters:
-        if not backend_committed_nothing(gm):
-            continue
-        logger.warning(
-            f"⚠ NO ACTION EVENTS: backend {getattr(gm, 'backend_type', '?')!r} "
-            f"(game master {getattr(gm, 'name', '?')!r}) committed no structured action events, "
-            "so analysis of this run will show nothing it did. Either no agent action succeeded, "
-            "its actions opted out of auto-logging, or a custom dispatch path bypassed the invoke "
-            "layer without calling log_event(source_user, label, data) (see docs/backends.md)."
-        )
+        for name, backend_type, backend in named_backends(gm):
+            if backend_committed_nothing(backend):
+                _warn_silent_backend(logger, name, backend_type)
+
+
+def _warn_silent_backend(logger: logging.Logger, name: str, backend_type: str) -> None:
+    logger.warning(
+        f"⚠ NO ACTION EVENTS: backend {backend_type or '?'!r} "
+        f"(game master {name or '?'!r}) committed no structured action events, "
+        "so analysis of this run will show nothing it did. Either no agent action succeeded, "
+        "its actions opted out of auto-logging, or a custom dispatch path bypassed the invoke "
+        "layer without calling log_event(source_user, label, data) (see docs/backends.md)."
+    )
 
 
 @dataclass

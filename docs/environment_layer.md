@@ -101,13 +101,11 @@ GM's next_acting runs (effective acting = participation ∩ next_acting). See
 `silisocs.environments.gm.components.social_media`. `app_observation` and
 `episode_only` are generic baselines for backends that do not use timeline components.
 
-**Omitted-slot default is backend-dependent.** When the `observe` slot is left
-unset, the GM picks the default that matches the backend: `timeline_every_turn`
-for a `SocialBackendApp`, and `app_observation` for any other (generic) backend.
-Set the slot explicitly to override this — but note that naming a social-only
-component on a non-social backend is rejected at build time (see
-`required_backend` below), so on a generic backend leave `observe` unset
-or set it to `app_observation` / `episode_only`.
+**An omitted slot gets the backend-neutral default.** `observe` gets
+`app_observation`, which renders the backend's own `observe()` (a social backend's
+chronological timeline); pick `timeline_every_turn` for timeline modes,
+recommenders and exposure logging. Naming a social-only component on a non-social
+backend is rejected at build time (see the compatibility check below).
 
 ### Built-in Resolve Components
 
@@ -213,8 +211,29 @@ subclassing only the public ABC gets it for free:
 
 - **Harness agents.** For an acting agent that declares `wants_tool_surface`,
   the GM binds the per-turn Tool Bridge onto whatever spec the `action_prompt`
-  component returns, and records the agent's self-describing harness turn
-  before the `resolve` component is called.
+  component returns, runs each tool call the harness makes mid-turn through the
+  `resolve` component as a typed tool call under its turn lock
+  (`ComponentGameMaster.execute_tool_call`), and records the agent's
+  self-describing harness turn when it ends.
+- **Recording.** The GM owns the record of what happens, an `EventRecorder`
+  (`environments/backends/event_log.py`, `gm.recorder`): the action, exposure and
+  harness logs, the episode clock and the committed events. Every backend it owns
+  reports into it; a backend no game master owns cannot act. Components reach it as
+  `context.recorder` (the timeline observe component writes exposures there).
+- **Several backends.** A game master with several backends (`backends:`) gives
+  every component them all, as a `BackendSet` (`environments/gm/backend_set.py`):
+  one catalog of `<backend>__<action>` names, executed on that backend, whose
+  `initialize` / `observe` / `update` hooks run each backend's own. A component
+  reaches each backend as `backend.backends[name]`; one written for a single backend
+  gets the backend that has what its code uses (see below). See
+  [Several backends](configuration.md#several-backends).
+- **`compose`** (`components/compose.py`, for initialize / observe / update) runs
+  several components in one slot, in order: each `parts` entry is an ordinary slot
+  of the role, built like any component, and may name the one backend it runs on
+  (`backend: feed`) — the only place a component is tied to a backend. It is one
+  component to the GM (flow routing, retuning, checkpoint, hot-swap); a custom one
+  subclasses `ComposedObservation` (or the initialize / update twin) and reads
+  `self.parts` / `self.part_backends`.
 - **Per-flow action filters.** The resolve slot's `flow_action_filters` param is
   consumed by the GM and bound to the component (`ResolveComponent.
   set_flow_action_filters`); a custom resolver checks
@@ -226,8 +245,11 @@ subclassing only the public ABC gets it for free:
   from `components.observe`) and
   implement `observe_agent(agent_name, flow)`; the base stores the backend and
   flow tags and applies the `episode_observation_flows` short-circuit.
-- **Retuning.** `ComponentGameMaster.set_component_params(params, *, role=None)`
-  applies each name to the components declaring it in `runtime_tunable`.
+- **Retuning.** `ComponentGameMaster.set_component_params(params, *, role=None,
+  backend=None, dry_run=False)` applies each name to the components declaring it
+  in `runtime_tunable`, after every one has checked the values
+  (`BaseComponent.check_params`, which a component overrides to refuse a value);
+  `dry_run` only checks.
 
 - Initialize component: subclass `InitializeComponent` and implement
   `initialize(*, agents, gm_context, context) -> None`.
@@ -252,30 +274,23 @@ component that only inherits the no-op `set_state()` fails loudly rather than
 dropping it. Keep backend domain state in the backend; component state is
 for component-local cursors, caches, or policy state.
 
-**A component that needs a backend capability declares `required_backend`.** A
-component that calls `SocialBackendApp`-only methods (timelines, followers,
-recsys, …) sets the class attribute `required_backend = SocialBackendApp`; one
-that only works on, say, a `SimultaneousRoundGame` names that class. At GM build
-time the compatibility guard refuses such a component on any backend that is not
-an instance of its `required_backend`, raising an actionable `TypeError` with a
-generic alternative to pick — instead of letting it crash mid-run with a deep `AttributeError` on the
-first social method call. The check also re-runs on a mid-run `swap_component`
-hot-swap, so it cannot be bypassed by swapping a social-only component onto a
-generic backend. Leave the attribute unset (default `None`, any backend) for
-backend-agnostic components. The older `requires_social_backend = True` still
-means `required_backend = SocialBackendApp` but warns as deprecated. An explicit
-`requires_social_backend = False` on a subclass of a social component opts that
-subclass out (any backend, no warning) unless the same class also sets
-`required_backend`, which wins.
-
-```python
-from silisocs.environments.backends.social.app import SocialBackendApp
-
-
-class MyTimelineObserve(ObservationComponent):
-    required_backend = SocialBackendApp  # rejected on a non-social backend at build
-    ...
-```
+**The game master checks a component against its backend by reading its code.**
+At build time (and on a `swap_component` hot-swap) `components/backend_use.py`
+parses the component class's source, once per class, and collects every attribute
+it uses on its backend (`self.backend.x`, `self._backend.x`, a local `backend.x`,
+`gm_context.backend.x`; `backend.backends["feed"].x` is checked on that backend).
+Each must exist on the backend, or the build fails with a `TypeError` naming what is
+missing — instead of an `AttributeError` mid-run. A name read through
+`getattr(backend, "x", default)` or `hasattr(backend, "x")` is optional, so guard an
+optional capability that way. With several backends the same reading picks the
+backend a component runs on. Nothing to declare; a component may still name the
+interface it needs (`required_backend = SocialBackendApp`, or any class), which the
+check also enforces. The older `requires_social_backend = True` still means
+`required_backend = SocialBackendApp` but warns as deprecated; an explicit
+`requires_social_backend = False` on a subclass of a social component opts it out
+unless the same class also sets `required_backend`, which wins. What the code does
+not show (a name built at run time, a call inside a helper elsewhere) is not
+checked.
 
 Use built-ins under `src/silisocs/environments/gm/components/` as templates.
 

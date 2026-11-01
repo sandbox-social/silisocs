@@ -420,3 +420,20 @@ def test_unknown_provider_error_mentions_extension_paths() -> None:
 
     with pytest.raises(ValueError, match="register_llm_provider"):
         select_large_language_model(model_name="x", log_file="", debug_mode=False, provider="nope")
+
+
+class _ChoosesLast:
+    def sample_choice(self, prompt: str, responses: list[str], *, model: Any) -> str:
+        return responses[-1]
+
+    def sample_float(self, prompt: str, *, model: Any) -> float:
+        return 0.25
+
+
+def test_a_scripted_behavior_overrides_choice_and_float_sampling() -> None:
+    model = ScriptedLanguageModel(
+        behavior_class_path="tests.runtime.test_language_model_providers._ChoosesLast",
+        debug=False,
+    )
+    assert model.sample_choice("prompt", ["A", "B", "C"]) == (2, "C", {})
+    assert model.sample_float("prompt") == 0.25

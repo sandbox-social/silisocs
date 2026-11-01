@@ -325,19 +325,18 @@ def test_build_resolve_component_threads_filter_and_flow_tags() -> None:
         agent_names=("Bob",),
         agent_flow_tags={"Bob": "lurker"},
         model=None,
-        event_logger=None,
     )
     component = build_component(
         "resolve",
         {
-            "built_in": "parsed_action",
+            "built_in": "generic_action",
             "params": {"flow_action_filters": {"lurker": {"enabled_actions": ["like"]}}},
         },
         ComponentWiring(context),
     )
-    blocked = component.resolve_action("Bob", ActionOutput.from_text(_parsed_action("post")))
+    blocked = component.resolve_action("Bob", ActionOutput.from_text("ACTION: create_tweet"))
     assert "not permitted" in blocked
-    assert backend.parse_calls == []
+    assert backend.generic_calls == []
 
 
 # --------------------------------------------------------------------------- #
@@ -430,6 +429,9 @@ class _GmApp(_FakeBackend):
 
     def initialize(self, agent_names, **kwargs) -> None:
         del agent_names, kwargs
+
+    def current_episode(self) -> int:
+        return 0
 
     def get_state(self) -> dict:
         return {}

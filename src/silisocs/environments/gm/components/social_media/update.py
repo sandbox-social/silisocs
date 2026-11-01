@@ -27,6 +27,22 @@ logger = logging.getLogger(__name__)
 RECSYS_UPDATE_FAILURE_COUNTER = "recsys_update_failures"
 
 
+def require_supported_recsys(backend: Any, recsys_type: str | None) -> None:
+    """Refuse a recommender ``backend`` does not implement (asked of the backend itself).
+
+    A non-social backend is left to the game master's compatibility check, which
+    refuses a social component on it with an actionable error.
+    """
+    if not recsys_type or not isinstance(backend, SocialBackendApp):
+        return
+    supported = backend.supported_recsys_types()
+    if recsys_type not in supported:
+        raise ValueError(
+            f"Unsupported recommendation algorithm {recsys_type!r} for backend "
+            f"{type(backend).__name__}. Supported: {sorted(supported)}"
+        )
+
+
 class SocialRecommendationUpdateComponent(UpdateComponent):
     """Schedules recommendation updates via the backend.
 
@@ -129,19 +145,12 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
             )
 
     def _require_supported(self, recsys_type: str | None) -> None:
-        """Refuse a recommender the backend does not implement (asked of the backend itself).
+        require_supported_recsys(self.backend, recsys_type)
 
-        A non-social backend is left to the game master's compatibility check,
-        which refuses this component on it with an actionable error.
-        """
-        if not recsys_type or not isinstance(self.backend, SocialBackendApp):
-            return
-        supported = self.backend.supported_recsys_types()
-        if recsys_type not in supported:
-            raise ValueError(
-                f"Unsupported recommendation algorithm {recsys_type!r} for backend "
-                f"{type(self.backend).__name__}. Supported: {sorted(supported)}"
-            )
+    def check_params(self, params: Mapping[str, Any]) -> set[str]:
+        if "recsys_type" in params:
+            self._require_supported(str(params["recsys_type"] or "").strip() or None)
+        return super().check_params(params)
 
     def _diagnose(self, event: str, **data: Any) -> None:
         """Log a recommendation-scheduling diagnostic (not a committed action)."""

@@ -22,6 +22,7 @@ from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.twitter_like.replay import microblog_event_to_replay_action
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from tests._game_master import recorded
 
 
 def _rejected(result: Any) -> str:
@@ -53,7 +54,7 @@ class _RecordingLogger:
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
     logger = _RecordingLogger()
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"), action_logger=logger)
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")), action_logger=logger)
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
     logger.rows.clear()  # drop init_* rows; tests assert on agent actions only
     yield app, logger
@@ -63,7 +64,7 @@ def twitter(tmp_path: Any) -> Any:
 @pytest.fixture
 def reddit(tmp_path: Any) -> Any:
     logger = _RecordingLogger()
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"), action_logger=logger)
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")), action_logger=logger)
     app.setup_social_state(agent_names=["Alice", "Bob"])
     logger.rows.clear()
     yield app, logger
@@ -139,7 +140,7 @@ def test_twitter_failed_read_logs_no_event(tmp_path: Any) -> None:
     propagates to the counted invoke boundary, and still logs no committed row.
     """
     logger = _RecordingLogger()
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"), action_logger=logger)
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")), action_logger=logger)
     app.setup_social_state(agent_names=["Alice"], following_graph={})
     logger.rows.clear()
 

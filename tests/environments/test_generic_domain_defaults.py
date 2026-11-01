@@ -39,10 +39,11 @@ def test_choosing_a_non_social_backend_writes_a_generic_component_pipeline():
     components = _env(composed)["gm"]["components"]
     assert {role: slot["built_in"] for role, slot in components.items()} == {
         "initialize": "app_initialize",
-        "observe": "app_observation",
-        "update": "none",
+        "next_acting": "all_agents",
         "action_prompt": "default",
+        "observe": "app_observation",
         "resolve": "tool_calling",
+        "update": "app_update",
     }
 
 

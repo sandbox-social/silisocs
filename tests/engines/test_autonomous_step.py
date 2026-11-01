@@ -24,6 +24,7 @@ from silisocs.simulation_engines.policies.autonomous import (
     AutonomousStepStrategy,
     EpisodeBudget,
 )
+from tests._game_master import bridge_over, recorded
 
 # --------------------------------------------------------------------------- #
 # Doubles
@@ -253,7 +254,7 @@ def test_autonomous_refuses_several_game_masters() -> None:
 def test_the_tool_bridge_enforces_the_budget_inside_a_harness_turn(tmp_path: Any) -> None:
     from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice"], following_graph={})
     try:
         # Each turn tries to read, then post three times; the budget allows two per episode.
@@ -283,14 +284,14 @@ def test_the_tool_bridge_enforces_the_budget_inside_a_harness_turn(tmp_path: Any
 
 
 def test_budget_refusal_tells_the_agent_to_stop(tmp_path: Any) -> None:
-    from silisocs.agents.harness.bridge import BUDGET_EXHAUSTED, ToolSurface
+    from silisocs.agents.harness.bridge import BUDGET_EXHAUSTED
     from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice"], following_graph={})
     try:
         budget = EpisodeBudget(per_agent={"Alice": 1})
-        surface = ToolSurface(backend=app, agent_name="Alice")
+        surface = bridge_over(app, "Alice")
         surface.bind_budget(budget.view("Alice"))
         first = surface.execute("create_tweet", {"status": "one"})
         second = surface.execute("create_tweet", {"status": "two"})
@@ -300,11 +301,42 @@ def test_budget_refusal_tells_the_agent_to_stop(tmp_path: Any) -> None:
         assert read.ok, "reads never draw on the budget"
         # A call that did not commit gives its reservation back.
         budget2 = EpisodeBudget(per_agent={"Alice": 1})
-        surface2 = ToolSurface(backend=app, agent_name="Alice")
+        surface2 = bridge_over(app, "Alice")
         surface2.bind_budget(budget2.view("Alice"))
         declined = surface2.execute("like_tweet", {"post_id": 999999})
         assert not declined.ok and declined.error == "not-committed"
         assert budget2.remaining("Alice") == 1
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize(("mode", "bound"), [("always", True), ("first", False)])
+def test_observe_before_act_always_follows_each_tool_result_with_an_observation(
+    tmp_path: Any, mode: str, bound: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+    from silisocs.runtime.types import TOOL_SURFACE_KEY
+    from silisocs.simulation_engines.policies.turns import bind_tool_observation
+
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
+    app.setup_social_state(agent_names=["Alice"], following_graph={})
+    try:
+        surface = bridge_over(app, "Alice")
+        engine = SimpleNamespace(observation=lambda gm, name: f"NOW: what {name} sees")
+        spec = ActionSpec(
+            prompt="act", output_type=OutputType.TEXT, extra_args={TOOL_SURFACE_KEY: surface}
+        )
+        bind_tool_observation(
+            mode, engine=engine, game_master=None, agent=_Agent("Alice"), action_spec=spec
+        )
+        posted = surface.execute("create_tweet", {"status": "one"})
+        refused = surface.execute("no_such_action", {})
+        assert posted.ok
+        assert posted.result.endswith("\n\nNOW: what Alice sees") is bound
+        # A call the Bridge refuses never reached the world, so it carries no observation.
+        assert "NOW:" not in refused.result
     finally:
         app.shutdown()
 

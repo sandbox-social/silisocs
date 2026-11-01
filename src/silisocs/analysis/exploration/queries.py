@@ -14,8 +14,11 @@ from silisocs.analysis.exploration.state import (
     _cursor_offset,
 )
 from silisocs.analysis.panels._shared import (
+    environment_of,
     event_semantics_for_event,
+    in_backend,
 )
+from silisocs.evaluations.content_refs import id_space
 from silisocs.evaluations.run_artifact import RunArtifact
 
 
@@ -50,7 +53,10 @@ def _matches(
         or (query.end is not None and episode > query.end)
         or (query.labels and label not in query.labels)
         or (query.actors and actor not in query.actors)
-        or (query.backend_types and backend_type not in query.backend_types)
+        or (
+            query.backend_types
+            and not any(in_backend(backend_type, id_space(row), w) for w in query.backend_types)
+        )
         or (query.tags and not set(query.tags) <= set(tags))
     )
 
@@ -92,6 +98,10 @@ def _query_events(artifact: RunArtifact, query: ExplorationQuery) -> dict[str, A
                 "actor": str(row.get("source_user") or ""),
                 "backend_type": str(row.get("backend_type") or ""),
                 "gm_name": str(row.get("gm_name") or ""),
+                # What the Environment filter calls this row's backend.
+                "environment": environment_of(
+                    artifact, str(row.get("backend_type") or ""), id_space(row)
+                ),
                 "tags": list(tags),
                 "data": row.get("data") if isinstance(row.get("data"), Mapping) else {},
             }

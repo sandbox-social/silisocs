@@ -27,11 +27,12 @@ from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.language_models import ScriptedLanguageModel
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import ActionSpec, OutputType
+from tests._game_master import bridge_over, game_master_over, recorded
 
 
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
     yield app
     app.shutdown()
@@ -66,7 +67,7 @@ def _turn_spec(surface: ToolSurface) -> ActionSpec:
 def test_malformed_calls_are_refused_and_counted(
     twitter: Any, name: str, arguments: dict, error: str
 ) -> None:
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     call = surface.execute(name, arguments)
     assert (call.ok, call.error) == (False, error)
     assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 1
@@ -75,7 +76,7 @@ def test_malformed_calls_are_refused_and_counted(
 def test_declined_well_formed_call_is_not_a_failure(twitter: Any) -> None:
     # A no-op the backend declines (here: no such post) is recorded, not counted: a
     # healthy harness run must not be flagged degraded for it.
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     call = surface.execute("like_tweet", {"post_id": "99999"})
     assert (call.ok, call.error) == (False, "not-committed")
     assert SimMetricsCollector.get().counter(HARNESS_TOOL_FAILURES_COUNTER) == 0
@@ -90,15 +91,17 @@ def test_turn_payload_counts_only_committed_calls(twitter: Any) -> None:
             {"name": "no_such_action", "arguments": {}},
         ],
     )
-    out = agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    out = agent.act(_turn_spec(bridge_over(twitter, "Alice")))
     turn = out.structured["harness_turn"]
     assert (turn["tool_calls"], turn["failures"]) == (2, 1)
 
 
 def test_flow_filter_hides_and_refuses_actions(twitter: Any) -> None:
+    gm = game_master_over(twitter)
     surface = ToolSurface(
         backend=twitter,
         agent_name="Alice",
+        dispatch=lambda name, arguments: gm.execute_tool_call("Alice", name, arguments),
         action_allowed=lambda agent, action: action != "like_tweet",
     )
     assert "like_tweet" not in surface.tool_names()
@@ -212,12 +215,12 @@ def test_a_failed_turn_keeps_its_observations_for_the_next_one(twitter: Any) -> 
     agent.observe("Bob posted X")
     agent.observe("Carol replied Y")
     with pytest.raises(RuntimeError, match="crashed"):
-        agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+        agent.act(_turn_spec(bridge_over(twitter, "Alice")))
     # The turn consumed nothing: both observations are still buffered, in order...
     assert agent.get_state()["observations"] == ["Bob posted X", "Carol replied Y"]
     # ...and an observation arriving before the retry lands after them.
     agent.observe("Dan liked Z")
-    out = agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+    out = agent.act(_turn_spec(bridge_over(twitter, "Alice")))
     assert out.text == "done"
     (request,) = adapter.requests
     assert request.observations == "Bob posted X\nCarol replied Y\nDan liked Z"
@@ -229,7 +232,7 @@ def test_a_failed_async_turn_keeps_its_observations_too(twitter: Any) -> None:
     agent = HarnessAgent(ScriptedLanguageModel(), name="Alice", adapter=adapter)
     agent.observe("Bob posted X")
     agent.observe("Carol replied Y")
-    spec = _turn_spec(ToolSurface(backend=twitter, agent_name="Alice"))
+    spec = _turn_spec(bridge_over(twitter, "Alice"))
     with pytest.raises(RuntimeError, match="crashed"):
         asyncio.run(agent.act_async(spec))
     assert agent.get_state()["observations"] == ["Bob posted X", "Carol replied Y"]
@@ -441,7 +444,7 @@ def test_harness_probe_usage_is_booked_as_probe(twitter: Any) -> None:
     assert proxy is not None
     try:
         agent.act(ActionSpec(prompt="How do you feel?", output_type=OutputType.TEXT, tag="probe"))
-        agent.act(_turn_spec(ToolSurface(backend=twitter, agent_name="Alice")))
+        agent.act(_turn_spec(bridge_over(twitter, "Alice")))
     finally:
         proxy.stop()
     accumulator = proxy.usage_models()[0]

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp
+from tests._game_master import recorded
 
 _REDDIT_SUBREDDIT_ACTIONS = {
     "create_subreddit",
@@ -36,7 +37,7 @@ _MASTODON_ACTIVATED_ACTIONS = {
 def test_reddit_subreddit_actions_work_through_app_invoke_path() -> None:
     """End-to-end: the activated subreddit actions run via the @app_action dispatch."""
     with tempfile.TemporaryDirectory() as tmp:
-        app = RedditLikeApp(db_path=str(Path(tmp) / "rd.db"))
+        app = recorded(RedditLikeApp(db_path=str(Path(tmp) / "rd.db")))
         try:
             app.setup_social_state(agent_names=["Alice Smith", "Bob Stone"], following_graph={})
 

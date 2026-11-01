@@ -1,8 +1,8 @@
 """A custom backend's mistakes surface as errors, not as empty output.
 
 The contracts a backend author must satisfy used to be discoverable only by
-noticing that something was missing: a swallowed ``action_logger`` wrote no
-events, an empty allow-list exposed no actions, a checkpoint flag with no state
+noticing that something was missing: a swallowed logger wrote no events (a
+game master now records every backend it owns), an empty allow-list exposed no actions, a checkpoint flag with no state
 methods restored nothing, and a social component on a generic backend crashed
 mid-run. Each of those now fails (or is repaired) where the cause is.
 """
@@ -24,13 +24,15 @@ from silisocs.environments.backends.event_semantics import (
 from silisocs.environments.backends.factory import build_game_master_backend, create_backend_app
 from silisocs.environments.gm.components.factory import ComponentWiring, build_component
 from silisocs.environments.gm.context import GameMasterContext
+from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.evaluations.vocabulary import HEALTH_COUNTERS
 from silisocs.runtime.io.jsonl import flush_jsonl_writers
 from silisocs.runtime.telemetry import SimMetricsCollector
+from tests._game_master import recorded
 
 
 class _PlainBackend(BackendApp):
-    """A hand-written backend: no dataclass fields, ``action_logger`` unnamed."""
+    """A hand-written backend: no dataclass fields, a constructor that takes nothing."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__()
@@ -51,15 +53,6 @@ class _DeclaringBackend(_PlainBackend):
     @app_action(tags=("market.trade",), fields={"market.qty": "n"})
     def ping(self, agent_name: str, n: int = 1) -> str:
         return "pong"
-
-
-_OWN_LOGGER = object()
-
-
-class _OwnLoggerBackend(_PlainBackend):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__()
-        self.action_logger = _OWN_LOGGER
 
 
 class _NoActionsBackend(BackendApp):
@@ -106,18 +99,34 @@ def _build(cls: type, tmp_path, **cfg: Any) -> Any:
     )
 
 
-def test_action_logger_is_wired_even_when_the_constructor_ignores_it(tmp_path):
-    """The trap: a swallowed kwarg used to mean an empty log and no error."""
-    backend = _build(_PlainBackend, tmp_path)
-    assert backend.action_logger is not None
+def _game_master(cls: type, tmp_path) -> ComponentGameMaster:
+    return ComponentGameMaster(
+        name="gm",
+        backend_config={
+            "backend_type": "custom_demo",
+            "class_path": _path(cls),
+            "output_dir": str(tmp_path),
+        },
+    )
+
+
+def test_the_game_master_records_a_backend_whose_constructor_takes_nothing(tmp_path):
+    """The trap: a swallowed logger kwarg used to mean an empty log and no error.
+
+    The game master owns the log, so no constructor can lose it.
+    """
+    backend = _game_master(_PlainBackend, tmp_path).backend
+    assert backend.recorder is not None
     backend.invoke_action_with_kwargs("ping", {"agent_name": "Ada"})
     flush_jsonl_writers()
     rows = (tmp_path / "action_events.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(rows) == 1 and '"label": "ping"' in rows[0]
 
 
-def test_a_constructor_that_installs_its_own_logger_keeps_it(tmp_path):
-    assert _build(_OwnLoggerBackend, tmp_path).action_logger is _OWN_LOGGER
+def test_a_backend_with_no_game_master_cannot_act(tmp_path):
+    backend = _build(_PlainBackend, tmp_path)
+    with pytest.raises(RuntimeError, match="no game master"):
+        backend.invoke_action_with_kwargs("ping", {"agent_name": "Ada"})
 
 
 def test_empty_allow_list_is_rejected_and_says_why(tmp_path):
@@ -278,18 +287,18 @@ def test_a_generic_backend_omitting_observe_gets_the_generic_component(tmp_path)
     assert type(component).__name__ == "AppObservationComponent"
 
 
-def test_a_social_backend_omitting_observe_keeps_the_timeline_default(tmp_path):
+def test_an_omitted_observe_is_backend_neutral_and_shows_the_timeline(tmp_path):
     backend = create_backend_app("twitter_like", db_path=str(tmp_path / "t.db"))
     component = build_component("observe", None, ComponentWiring(_context(backend)))
-    assert type(component).__name__ == "TimelineMakeObservation"
+    assert type(component).__name__ == "AppObservationComponent"
+    assert backend.observe.__qualname__ == "SocialBackendApp.observe"  # the timeline
 
 
-class _NarratingBackend(_PlainBackend):
-    """Emits human-readable narration but commits nothing analysis can attribute."""
+class _SilentBackend(_PlainBackend):
+    """Its action runs but opts out of logging: nothing analysis can attribute."""
 
-    @app_action(selectable_name="mumble", description="Mumble.")
+    @app_action(selectable_name="mumble", description="Mumble.", log=False)
     def mumble(self, agent_name: str) -> str:
-        self._emit_event_log(f"{agent_name} mumbled", event_type="mumble")
         return "ok"
 
 
@@ -301,14 +310,12 @@ class _GameMaster:
         self.backend = backend
 
 
-def test_a_backend_that_only_narrates_is_reported_at_run_end(tmp_path, caplog):
-    """Narration fills the log with rows nothing can group by, which is not committing."""
+def test_a_backend_that_commits_nothing_is_reported_at_run_end(tmp_path, caplog):
+    """Actions that ran but committed nothing leave every panel blank: say so."""
     from silisocs.runtime.execution.run_record import warn_silent_backends as _warn_silent_backends
 
-    backend = _build(_NarratingBackend, tmp_path)
-    backend.mumble("Ada")
-    flush_jsonl_writers()
-    assert (tmp_path / "action_events.jsonl").read_text(encoding="utf-8")  # log is not empty
+    backend = _game_master(_SilentBackend, tmp_path).backend
+    assert backend.invoke_action_with_kwargs("mumble", {"agent_name": "Ada"}) == "ok"
 
     _warn_silent_backends([_GameMaster(backend)], logging.getLogger("test"))
     assert "committed no structured action events" in caplog.text
@@ -318,7 +325,7 @@ def test_a_backend_that_only_narrates_is_reported_at_run_end(tmp_path, caplog):
 def test_a_backend_that_commits_is_not_reported(tmp_path, caplog):
     from silisocs.runtime.execution.run_record import warn_silent_backends as _warn_silent_backends
 
-    backend = _build(_PlainBackend, tmp_path)
+    backend = _game_master(_PlainBackend, tmp_path).backend
     backend.ping("Ada")
 
     _warn_silent_backends([_GameMaster(backend)], logging.getLogger("test"))
@@ -389,7 +396,7 @@ def test_uncoercible_argument_is_not_counted_as_a_dropped_action():
     it gets its own honest counter instead.
     """
     metrics = SimMetricsCollector.reset()
-    backend = _CoercingBackend()
+    backend = recorded(_CoercingBackend())
 
     committed, message = backend.invoke_action_detailed(
         "shout", {"agent_name": "Ada", "volume": "loud"}

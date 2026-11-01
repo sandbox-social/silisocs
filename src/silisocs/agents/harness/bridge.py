@@ -1,15 +1,16 @@
 """The Tool Bridge: exposes a GM backend's action catalog to a harness agent.
 
-A :class:`ToolSurface` is built per turn from the acting agent's GM backend. It is the
+A :class:`ToolSurface` is built per turn by the acting agent's game master. It is the
 single, backend-agnostic seam every harness adapter consumes. The backend owns the
 catalog: :meth:`schemas` returns ``backend.generate_tool_schemas()`` (already restricted
-to the backend's ``enabled_actions``/``excluded_actions``), and :meth:`execute` forwards
-to ``backend.invoke_action_detailed`` (which validates the call, logs committed actions
-just like a native turn, and reports whether it committed). The surface adds only the
-harness concerns: the GM's per-flow action filter (``action_allowed``, the same check the
-native resolve applies), refusing calls that do not match the tool schemas it offered,
-injecting the runtime-owned actor argument (via ``backend.action_accepts_param``, shared
-with the native resolve components), and recording each call to ``harness_events.jsonl``.
+to the backend's ``enabled_actions``/``excluded_actions``). The game master owns
+execution: :meth:`execute` hands each valid call to the GM's ``dispatch``, which runs it
+through the agent's resolve component under the GM's turn lock, so every rule a resolver
+enforces binds harness agents exactly as it binds native ones. The surface adds only the
+harness concerns: the GM's per-flow action filter (``action_allowed``), refusing calls
+that do not match the tool schemas it offered, the episode's action budget, and recording
+each call to ``harness_events.jsonl``. There is no path around the game master: a
+surface always executes through its ``dispatch``.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from silisocs.agents.harness.types import ExecutedToolCall
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.types import (
     FINISH_TOKENS,
-    RUNTIME_AGENT_PARAM,
     RUNTIME_OWNED_ACTION_PARAMS,
 )
 
@@ -34,6 +34,8 @@ HARNESS_TOOL_FAILURES_COUNTER = "harness_tool_failures"
 EVENT_TOOL_EXECUTED = "tool_executed"
 EVENT_TOOL_FAILED = "tool_failed"
 EVENT_TURN_COMPLETED = "turn_completed"
+# A tool the harness used that is not a backend action (its own shell, web or file tool).
+EVENT_SIDE_TOOL_USED = "side_tool_used"
 
 _RESERVED_ACTOR_ARGS = RUNTIME_OWNED_ACTION_PARAMS
 _RESULT_PREVIEW_CHARS = 500
@@ -72,6 +74,11 @@ def _schema_name(schema: Mapping[str, Any]) -> str:
     return str(((schema or {}).get("function") or {}).get("name") or "").strip()
 
 
+# Executes one validated call: ``(action name, arguments) -> (committed, result text)``.
+# The arguments never carry the actor; the dispatcher supplies it.
+ToolDispatch = Callable[[str, dict[str, Any]], tuple[bool, str]]
+
+
 class ToolSurface:
     """Per-turn view of a backend's action catalog for one harness agent."""
 
@@ -80,15 +87,22 @@ class ToolSurface:
         *,
         backend: Any,
         agent_name: str,
+        dispatch: ToolDispatch,
         harness_logger: Any = None,
         action_allowed: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._backend = backend
         self._agent_name = str(agent_name)
+        self._dispatch = dispatch
         self._harness_logger = harness_logger
         self._action_allowed = action_allowed
         self._executed: list[ExecutedToolCall] = []
         self._budget: ActionBudget | None = None
+        self._observe: Callable[[], str] | None = None
+        # The offered tools, computed once per turn: the catalog and filters are
+        # fixed for a turn, and every call is validated against them.
+        self._offered: dict[str, dict[str, Any]] | None = None
+        self._reads: frozenset[str] | None = None
 
     @property
     def agent_name(self) -> str:
@@ -97,6 +111,15 @@ class ToolSurface:
     def bind_budget(self, budget: ActionBudget | None) -> None:
         """Enforce ``budget`` on this turn's non-read actions (``None`` = unbounded)."""
         self._budget = budget
+
+    def bind_observation(self, observe: Callable[[], str] | None) -> None:
+        """Follow every executed call's result with ``observe()`` (``None`` = don't).
+
+        How ``observe_before_act: always`` reaches a harness agent: its actions are
+        tool calls, so the agent's ordinary observation arrives with each result,
+        before it picks its next call.
+        """
+        self._observe = observe
 
     @property
     def executed(self) -> tuple[ExecutedToolCall, ...]:
@@ -113,18 +136,31 @@ class ToolSurface:
         The backend's catalog (its ``enabled_actions``/``excluded_actions`` applied),
         minus any action the agent's per-flow filter forbids.
         """
-        schemas = list(self._backend.generate_tool_schemas() or [])
-        return [schema for schema in schemas if self._allowed(_schema_name(schema))]
+        return list(self._offered_schemas().values())
 
     def tool_names(self) -> list[str]:
         """Return just the callable action names (schema name field)."""
-        return [_schema_name(schema) for schema in self.schemas()]
+        return list(self._offered_schemas())
 
     def read_actions(self) -> list[str]:
         """Offered tools the backend declares as reads (empty when it declares none)."""
-        declared = getattr(self._backend, "read_actions", None)
-        reads = set(declared()) if callable(declared) else set()
-        return [name for name in self.tool_names() if name in reads]
+        return [name for name in self._offered_schemas() if name in self._declared_reads()]
+
+    def _offered_schemas(self) -> dict[str, dict[str, Any]]:
+        if self._offered is None:
+            schemas = self._backend.generate_tool_schemas() or []
+            self._offered = {
+                _schema_name(schema): schema
+                for schema in schemas
+                if self._allowed(_schema_name(schema))
+            }
+        return self._offered
+
+    def _declared_reads(self) -> frozenset[str]:
+        if self._reads is None:
+            declared = getattr(self._backend, "read_actions", None)
+            self._reads = frozenset(declared()) if callable(declared) else frozenset()
+        return self._reads
 
     # ------------------------------------------------------------------ #
     # Execution
@@ -172,9 +208,6 @@ class ToolSurface:
         refusal = self._refusal(name, arguments)
         if refusal is not None:
             return refusal
-        payload = dict(arguments)
-        if self._backend.action_accepts_param(name, RUNTIME_AGENT_PARAM):
-            payload[RUNTIME_AGENT_PARAM] = self._agent_name
         budgeted = self._budget is not None and self._draws_on_budget(name)
         if budgeted and not self._budget.acquire():  # type: ignore[union-attr]
             return ExecutedToolCall(
@@ -184,7 +217,7 @@ class ToolSurface:
                 error=BUDGET_EXHAUSTED,
                 result=BUDGET_EXHAUSTED_MESSAGE,
             )
-        committed, result = self._backend.invoke_action_detailed(name, payload)
+        committed, result = self._dispatch(name, dict(arguments))
         if budgeted and not committed:
             self._budget.release()  # type: ignore[union-attr]
         return ExecutedToolCall(
@@ -192,8 +225,12 @@ class ToolSurface:
             arguments=arguments,
             ok=bool(committed),
             error="" if committed else _NOT_COMMITTED,
-            result=str(result),
+            result=self._with_observation(str(result)),
         )
+
+    def _with_observation(self, result: str) -> str:
+        observation = self._observe().strip() if self._observe is not None else ""
+        return f"{result}\n\n{observation}" if observation else result
 
     def _refusal(self, name: str, arguments: dict[str, Any]) -> ExecutedToolCall | None:
         """Why the Bridge refuses this call before it reaches the backend (``None`` = valid)."""
@@ -218,7 +255,7 @@ class ToolSurface:
                 f"Action '{name}' is not permitted for your role in this scenario. "
                 "Choose a different action from your available options.",
             )
-        offered = {_schema_name(schema): schema for schema in self.schemas()}
+        offered = self._offered_schemas()
         if name not in offered:
             return refused(
                 "unknown-action",
@@ -238,7 +275,7 @@ class ToolSurface:
 
     def _draws_on_budget(self, name: str) -> bool:
         """Whether ``name`` is an action (not a declared read, not FINISHED)."""
-        return name.upper() not in FINISH_TOKENS and name not in self.read_actions()
+        return name.upper() not in FINISH_TOKENS and name not in self._declared_reads()
 
     # ------------------------------------------------------------------ #
     # Telemetry

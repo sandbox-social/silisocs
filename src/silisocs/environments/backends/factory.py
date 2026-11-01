@@ -11,13 +11,10 @@ to fully-qualified class path. Custom backends can set
 import logging
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from silisocs.environments.backends.base import BackendApp
 from silisocs.runtime.class_loading import instantiate_with_supported_kwargs, load_attr
-
-if TYPE_CHECKING:
-    from silisocs.runtime.io import EventLogger
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,7 +118,7 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
         Built-in environment selector (see ``_BUILTIN_BACKENDS``) or any
         string when ``class_path`` is also provided in kwargs.
     **kwargs:
-        Common keys: ``action_logger``, ``app_description``, ``db_path``,
+        Common keys: ``app_description``, ``db_path``,
         ``class_path``, ``params`` (the backend's strict constructor params).
 
     Returns
@@ -129,7 +126,6 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
     BackendApp
         A configured backend instance.
     """
-    action_logger = kwargs.get("action_logger")
     app_description = kwargs.get("app_description", "")
     class_path = str(kwargs.get("class_path") or "").strip()
     backend_params = dict(kwargs.get("params") or {})
@@ -151,10 +147,7 @@ def create_backend_app(backend_type: str, **kwargs: Any) -> BackendApp:
     else:
         db_path = base_db_path
 
-    init_kwargs: dict[str, Any] = {
-        "action_logger": action_logger,
-        "db_path": db_path,
-    }
+    init_kwargs: dict[str, Any] = {"db_path": db_path}
     # An unset description keeps the backend's own default rather than blanking it.
     if app_description:
         init_kwargs["app_description"] = app_description
@@ -180,40 +173,22 @@ def backend_config_type(backend_config: Mapping[str, Any]) -> str:
 
 
 def build_game_master_backend(backend_config: Mapping[str, Any], *, gm_name: str) -> Any:
-    """Create one game master's backend, wired with its loggers, aliases, and filters.
+    """Create one game master's backend, wired with its action aliases and filters.
 
     ``backend_config`` is the GM's resolved backend block (``backend_type``,
-    ``output_dir``, ``class_path``, ``params``, action aliases/filters, ...).
+    ``output_dir``, ``class_path``, ``params``, action aliases/filters, ...). The game
+    master attaches its recorder, which owns the event logs, before the backend acts.
     """
     cfg = dict(backend_config or {})
     backend_type = backend_config_type(cfg)
     output_dir = str(cfg.get("output_dir") or "")
-    static_fields = {"gm_name": gm_name, "backend_type": backend_type}
-    action_logger = _event_logger("action", output_dir, static_fields)
     backend = create_backend_app(
         backend_type=backend_type,
-        action_logger=action_logger,
         app_description=str(cfg.get("app_description") or ""),
         db_path=os.path.join(output_dir, f"{backend_type}.db"),
         class_path=cfg.get("class_path"),
         params=dict(cfg.get("params") or {}),
     )
-    # The factory can only pass action_logger to a constructor that names it (the
-    # shipped dataclass backends declare the field). A hand-written __init__ that
-    # omits it — or swallows it in **kwargs — would otherwise leave the class
-    # default None and silently write no action_events.jsonl, so guarantee it here
-    # the same way exposure/harness loggers are wired. The guard keeps a logger a
-    # custom constructor installed itself.
-    if getattr(backend, "action_logger", None) is None:
-        backend.action_logger = action_logger
-    # Exposure logger (what each agent SAW): a sibling of action_events.jsonl in
-    # the same per-GM directory. Written only when an observe component logs to
-    # it, so the file/writer-thread never materialize for runs that don't.
-    backend.exposure_logger = _event_logger("exposure", output_dir, static_fields)
-    # Harness-event logger (per-call detail of harness-agent tool loops): a sibling of
-    # action_events.jsonl in the same per-GM directory. Written only when a harness
-    # agent's Tool Bridge logs to it, so the file/writer never materialize otherwise.
-    backend.harness_logger = _event_logger("harness", output_dir, static_fields)
     # Apply config-driven agent-facing action renames/aliases before filters so
     # enabled/excluded lists may reference either canonical or aliased names.
     action_aliases = cfg.get("action_aliases")
@@ -221,21 +196,6 @@ def build_game_master_backend(backend_config: Mapping[str, Any], *, gm_name: str
         backend.set_action_aliases(action_aliases)
     _apply_action_filters(backend, cfg, gm_name=gm_name, backend_type=backend_type)
     return backend
-
-
-def _event_logger(kind: str, output_dir: str, static_fields: dict[str, str]) -> "EventLogger":
-    """Build a ``<kind>_events.jsonl`` logger in ``output_dir``, starting at episode 0."""
-    # Imported here: runtime.io pulls in omegaconf, and Studio imports this module
-    # at bind time (registered_backend_types) without building any backend.
-    from silisocs.runtime.io import EventLogger
-
-    logger = EventLogger(
-        kind,
-        os.path.join(output_dir, f"{kind}_events.jsonl"),
-        static_fields=static_fields,
-    )
-    logger.episode_idx = 0
-    return logger
 
 
 def _action_names(value: Any) -> list[str]:

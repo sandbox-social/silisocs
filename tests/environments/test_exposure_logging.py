@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
@@ -16,6 +17,7 @@ from silisocs.evaluations.action_events import (
 )
 from silisocs.evaluations.exposure import exposure_action_join
 from silisocs.runtime.io import EventLogger, flush_jsonl_writers
+from tests._game_master import recorded
 
 
 def _seed_platform(tmp_path: Path) -> TwitterLikePlatform:
@@ -27,13 +29,18 @@ def _seed_platform(tmp_path: Path) -> TwitterLikePlatform:
 
 
 def _app_with_exposure(tmp_path: Path, platform: TwitterLikePlatform) -> TwitterLikeApp:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    logger = EventLogger("exposure", str(tmp_path / "exposure_events.jsonl"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")), exposure_logger=logger)
     app._platform = platform
     app._user_mapping = {"alice": "alice", "bob": "bob"}
-    logger = EventLogger("exposure", str(tmp_path / "exposure_events.jsonl"))
-    logger.episode_idx = 3
-    app.exposure_logger = logger
+    app.recorder.set_episode(3)
     return app
+
+
+def _observe(app: TwitterLikeApp, **kwargs: Any) -> TimelineMakeObservation:
+    """A timeline observe component built by a game master owning ``app``'s recorder."""
+    context = SimpleNamespace(recorder=app.recorder)
+    return TimelineMakeObservation(backend=app, context=context, **kwargs)
 
 
 # --------------------------------------------------------------- source tagging
@@ -69,8 +76,8 @@ def test_observation_text_identical_with_logging_on_off(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
 
-    on = TimelineMakeObservation(backend=app, log_exposures=True)
-    off = TimelineMakeObservation(backend=app, log_exposures=False)
+    on = _observe(app, log_exposures=True)
+    off = _observe(app, log_exposures=False)
     assert on.make_observation("alice") == off.make_observation("alice")
     platform.shutdown()
 
@@ -88,7 +95,7 @@ def _read_exposures(path: Path) -> list[dict[str, Any]]:
 def test_exposure_events_written_with_ids_source_rank(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(backend=app)
+    component = _observe(app)
 
     component.make_observation("alice")
     rows = _read_exposures(tmp_path / "exposure_events.jsonl")
@@ -107,8 +114,10 @@ def test_exposure_events_written_with_ids_source_rank(tmp_path) -> None:
 def test_exposure_toggle_off_writes_nothing(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(backend=app, log_exposures=False)
+    component = _observe(app, log_exposures=False)
     component.make_observation("alice")
+    # Built outside a game master (no recorder), the component records nothing either.
+    TimelineMakeObservation(backend=app).make_observation("alice")
     assert _read_exposures(tmp_path / "exposure_events.jsonl") == []
     platform.shutdown()
 
@@ -116,7 +125,7 @@ def test_exposure_toggle_off_writes_nothing(tmp_path) -> None:
 def test_exposure_event_index_monotonic_under_concurrent_observes(tmp_path) -> None:
     platform = _seed_platform(tmp_path)
     app = _app_with_exposure(tmp_path, platform)
-    component = TimelineMakeObservation(backend=app)
+    component = _observe(app)
 
     def observe() -> None:
         component.make_observation("alice")
@@ -224,8 +233,8 @@ def test_exposure_log_failure_is_counted_not_swallowed(tmp_path) -> None:
         def log(self, _payload: Any) -> None:
             raise RuntimeError("disk full")
 
-    app.exposure_logger = _BrokenLogger()
-    component = TimelineMakeObservation(backend=app, log_exposures=True)
+    app.recorder.exposure_logger = _BrokenLogger()
+    component = _observe(app, log_exposures=True)
 
     SimMetricsCollector.reset()
     observation = component.make_observation("alice")

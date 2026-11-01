@@ -188,12 +188,12 @@ class BwrapSandbox(Sandbox):
         # need mounting back.
         for path in sorted({*profile.install_dirs(), *profile.credentials()}):
             if _under(path, home):
-                argv += ["--ro-bind", str(path), str(path)]
+                argv += _bind_same("--ro-bind", path, home)
         argv += ["--bind", str(workspace), str(workspace)]
         for raw in self._ro_binds:
-            argv += ["--ro-bind", str(_expand(raw)), str(_expand(raw))]
+            argv += _bind_same("--ro-bind", _expand(raw), home)
         for raw in self._rw_binds:
-            argv += ["--bind", str(_expand(raw)), str(_expand(raw))]
+            argv += _bind_same("--bind", _expand(raw), home)
         argv += ["--chdir", str(workspace), "--die-with-parent"]
         if self._unshare_pid:
             argv.append("--unshare-pid")
@@ -206,6 +206,20 @@ def _under(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _bind_same(flag: str, path: Path, home: Path) -> list[str]:
+    """The bwrap arguments that expose ``path`` at the same place inside the sandbox.
+
+    bwrap cannot mount onto a symlink, so a symlinked path (a virtualenv linked from a
+    project, say) is bound at its target; when the private home hides the link
+    itself, the link is recreated so the original path still works.
+    """
+    real = path.resolve()
+    args = [flag, str(real), str(real)]
+    if real != path and _under(path, home):
+        args += ["--symlink", str(real), str(path)]
+    return args
 
 
 class SrtSandbox(Sandbox):

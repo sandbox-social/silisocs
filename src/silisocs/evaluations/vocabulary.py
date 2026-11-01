@@ -64,6 +64,9 @@ _HEALTH_COUNTER_REGISTRY: dict[str, str] = {
     "backend_action_errors": "backend actions raised unexpected exceptions",
     "exposure_log_failures": "exposure rows could not be written to exposure_events.jsonl",
     "harness_tool_failures": "harness tool calls failed",
+    "live_interventions_rejected": (
+        "live intervention requests were refused or discarded (the run continued)"
+    ),
     "probe_failures": "probe questions raised and were logged without an answer",
     "recsys_update_failures": "scheduled recommendation updates failed",
     "routing_fallbacks": "branch routing calls fell back to a default choice",

@@ -8,6 +8,7 @@ from typing import Any
 
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.observe import ObservationComponent
+from silisocs.environments.gm.components.social_media.update import require_supported_recsys
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class TimelineMakeObservation(ObservationComponent):
         self,
         *,
         backend: Any,
+        context: Any | None = None,
         agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
         episode_observation_flow: str | None = None,
@@ -57,8 +59,15 @@ class TimelineMakeObservation(ObservationComponent):
         self._default_recsys_type = str(recsys_type or "").strip() or None
         self._timeline_posts = int(timeline_posts)
         self._timeline_config = dict(timeline_config or {})
-        # Record what each agent SAW (post ids + source) to exposure_events.jsonl.
+        # Record what each agent SAW (post ids + source) to exposure_events.jsonl,
+        # through the game master's recorder (none when built outside a game master).
         self._log_exposures = bool(log_exposures)
+        self._recorder = getattr(context, "recorder", None)
+
+    def check_params(self, params: Mapping[str, Any]) -> set[str]:
+        if "recsys_type" in params:
+            require_supported_recsys(self._backend, str(params["recsys_type"] or "").strip())
+        return super().check_params(params)
 
     def set_recsys_type(self, recsys_type: str) -> None:
         """Swap the recommender agents SEE (mid-run ``set_recsys`` intervention)."""
@@ -96,8 +105,7 @@ class TimelineMakeObservation(ObservationComponent):
         could not be written is COUNTED (``exposure_log_failures``), never
         silently dropped — ``exposure_events.jsonl`` is a first-class analysis input.
         """
-        exposure_logger = getattr(self._backend, "exposure_logger", None)
-        if exposure_logger is None or not isinstance(timeline, list):
+        if self._recorder is None or not isinstance(timeline, list):
             return
         try:
             posts = [
@@ -110,13 +118,14 @@ class TimelineMakeObservation(ObservationComponent):
                 for rank, post in enumerate(timeline)
                 if isinstance(post, dict)
             ]
-            exposure_logger.log(
+            self._recorder.record_exposure(
+                self._backend,
                 {
                     "agent": agent_name,
                     "timeline_mode": self._timeline_mode,
                     "recsys_type": self._default_recsys_type or "",
                     "posts": posts,
-                }
+                },
             )
         except Exception:
             SimMetricsCollector.get().increment_counter(EXPOSURE_LOG_FAILURE_COUNTER)

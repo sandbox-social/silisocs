@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import Any
 
+from silisocs.runtime.types import FINISH_TOKENS
 from silisocs.simulation_engines.interventions.base import (
     InterventionContext,
     InterventionHandler,
@@ -14,7 +15,11 @@ from silisocs.simulation_engines.interventions.base import (
     validate_flow_target,
     validate_gm_target,
 )
-from silisocs.simulation_engines.policies.factory import build_router, build_turn_policy
+from silisocs.simulation_engines.policies.factory import (
+    build_router,
+    build_turn_policy,
+    turn_policy_class,
+)
 
 
 @register_intervention
@@ -52,6 +57,25 @@ class _SetTurnPolicy(InterventionHandler):
         if action.get("gm") is not None:
             validate_gm_target(action, gm_names)
         validate_flow_target(action, flow_names)
+
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        """Refuse a policy that ends turns with FINISHED on a game master built without it.
+
+        Which game masters offer FINISHED is decided when the run is built, from
+        the config (scheduled ``set_turn_policy`` actions included), so a scheduled
+        one always passes; one sent to a running run may not.
+        """
+        cls = turn_policy_class(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
+        if not getattr(cls, "uses_finish_action", False):
+            return
+        targets = [resolve_gm(action, ctx)] if action.get("gm") is not None else ctx.game_masters
+        for gm in targets:
+            if not _offers_finish(gm.backend):
+                raise ValueError(
+                    f"set_turn_policy: {cls.__name__} ends turns with the FINISHED action, "
+                    f"which game master {gm.name!r} was built without; schedule this policy in "
+                    "the config's 'interventions:' instead, so the run is built with FINISHED."
+                )
 
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
         policy = build_turn_policy(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
@@ -110,3 +134,12 @@ class _SetRouter(InterventionHandler):
         )
         router = build_router(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
         set_branch_router(str(action["flow"]).strip(), router)
+
+
+def _offers_finish(backend: Any) -> bool:
+    """Whether ``backend``'s action catalog (several backends: their set's) has FINISHED."""
+    for schema in backend.generate_tool_schemas() or []:
+        function = schema.get("function") if isinstance(schema.get("function"), Mapping) else schema
+        if str(function.get("name") or "").upper() in FINISH_TOKENS:
+            return True
+    return False

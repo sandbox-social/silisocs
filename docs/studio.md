@@ -286,6 +286,23 @@ step, a paused or ended interactive run is resume-stable. Studio launches remain
 backend-neutral: the control channel names no backend action and adds no
 scheduler branch — it only decides *whether* the next episode runs.
 
+**Intervene.** Under the control bar, an interactive run has an *Intervene* panel:
+pick an intervention kind, edit the YAML skeleton Studio fills in from the kind's
+declared keys, and send it (`POST /api/jobs/<id>/intervene`, `{"action": {...}}`
+or `{"action_yaml": "..."}`; `GET /api/interventions/templates` lists the
+skeletons). Studio refuses an unknown kind or key, or a missing/unknown `gm`,
+before anything is sent; the run checks the rest against the live world. A request
+sent while the run is held before episode N applies at N when you press Step or
+Play; one sent while it runs applies at the next episode boundary. The panel
+marks each request *applied* or *rejected* (with the reason) from the run's
+`intervention_applied` / `intervention_rejected` events. A rejected request
+changes nothing and the run continues. The run page's Overview lists the live
+interventions applied and offers **Export as `interventions:` YAML** (`GET
+/api/interventions/export?run=<id>`): the configured schedule merged with the
+live entries at their exact steps, which reproduces the run. See
+[Mid-Run Interventions → Live interventions](configuration.md#live-interventions)
+for the runtime contract.
+
 ### Checkpoint branches
 
 The run page's **Branch from here** dialog creates an independent child from any
@@ -404,6 +421,27 @@ pipeline (`app_initialize`/`app_observation`/`update: none`, plus
 each slot so the social group's params are replaced rather than merged over.
 Selecting a social backend again removes the block. A backend Studio cannot
 import is left alone and reported by preflight.
+
+**Several backends.** The Platform group's *Backends* field edits
+`env.gm.backends` (each key a backend name, each value its slot: `type`,
+`class_path`, `params`, `enabled_actions`). Listing backends writes
+`env.gm.backend: null` and `action_mode: generic`, and gives `initialize` /
+`observe` / `update` slots that reach every backend: with a social backend among
+them, a `compose` whose parts give each social backend the default env group's
+own component (its timeline, recommender, follow graph) and every other backend
+its own hooks; without one, the backend-neutral defaults. As with a backend-type
+edit, only slots the composer wrote (or inherited) change, and emptying the field
+restores the single backend. The panel picker offers every panel any listed
+backend can feed. Other fields expose the rest of the run surface: action mode
+and tool calling, the action prompt, each component role's `params` (compose
+`parts`, `flow_action_filters`), seed posts (`sim.initialization.simulation`,
+including its `backend`), and the `interventions` schedule. Choosing *Default* in
+a dropdown removes the key so the packaged default applies.
+
+Run pages need nothing special: the manifest records each backend of a game
+master as `<gm>.<backend>`, so the topology, viewers (one per backend database)
+and branching work per backend, and analysis filters offer backend names when
+two backends share a type.
 
 **Scenario shapes.** The composer lists and edits both scenario layouts: the
 default-variant shape (`world/default.yaml`, flat `env.yaml`, …) and

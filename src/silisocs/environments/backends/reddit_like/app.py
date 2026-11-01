@@ -79,7 +79,6 @@ class RedditLikeApp(PlatformBackedSocialApp):
     Uses a local SQLite database as the backend.
     """
 
-    action_logger: Any = None
     # The SQLite engine the inherited lifecycle builds over db_path (and checkpoints).
     platform_class = RedditLikePlatform
     # Setup and read rows this app logs (replay skips them).
@@ -132,10 +131,6 @@ class RedditLikeApp(PlatformBackedSocialApp):
     def description(self) -> str:
         """Return a description of the app."""
         return self.app_description
-
-    def initialize(self, agent_names: list[str], **kwargs: Any) -> None:
-        """Compatibility no-op; runtime initializers own forum setup."""
-        del agent_names, kwargs
 
     def setup_social_state(
         self,

@@ -13,6 +13,7 @@ from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.backends.mastodon import apps as mastodon_apps
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from tests._game_master import recorded
 
 
 def _rejected(result: object) -> str:
@@ -116,8 +117,8 @@ def test_mastodon_user_mapping_clears_server_only_with_reset_flag() -> None:
 
 
 def test_mastodon_actions_tolerate_missing_action_logger() -> None:
-    """The optional Mastodon backend should support dry-run action methods without a logger."""
-    app = SocialNetworkApp(perform_operations=False, action_logger=None)
+    """Dry-run Mastodon actions work when the recorder writes no action log."""
+    app = recorded(SocialNetworkApp(perform_operations=False))
     app.set_user_mapping(
         {
             "AliceSmith": "user0001",
@@ -141,7 +142,7 @@ def test_mastodon_action_logger_accepts_runtime_positional_events() -> None:
             self.events.append(event)
 
     logger = Logger()
-    app = SocialNetworkApp(perform_operations=False, action_logger=logger)
+    app = recorded(SocialNetworkApp(perform_operations=False), action_logger=logger)
 
     app._log_action_event("system", "initialize", {"num_users": 2})
 
@@ -152,7 +153,7 @@ def test_mastodon_action_logger_accepts_runtime_positional_events() -> None:
 
 def test_mastodon_display_name_lookup_supports_single_and_two_token_names() -> None:
     """Mastodon actions should accept full display names and generated single-token names."""
-    app = SocialNetworkApp(perform_operations=False, action_logger=None)
+    app = recorded(SocialNetworkApp(perform_operations=False))
     app.set_user_mapping(
         {
             "Alice Smith": "user0001",
@@ -195,7 +196,7 @@ def test_mastodon_already_liked_or_boosted_noop_logs_no_event() -> None:
         like_toot=_boom,
         boost_toot=_boom,
     )
-    app = SocialNetworkApp(perform_operations=False, action_logger=logger)
+    app = recorded(SocialNetworkApp(perform_operations=False), action_logger=logger)
     app.set_user_mapping({"user_1": "user0003"})
     app.perform_operations = True
     app._mastodon_ops = ops
@@ -234,7 +235,7 @@ def test_mastodon_failed_live_op_leaves_no_committed_row() -> None:
         block_user=_boom,
         update_bio=_boom,
     )
-    app = SocialNetworkApp(perform_operations=False, action_logger=logger)
+    app = recorded(SocialNetworkApp(perform_operations=False), action_logger=logger)
     app.set_user_mapping({"Alice Smith": "user0001", "Bob Jones": "user0002"})
     app.perform_operations = True
     app._mastodon_ops = ops
@@ -278,7 +279,7 @@ class _EventLogger:
 
 def _live_app(ops: SimpleNamespace, logger: _EventLogger) -> SocialNetworkApp:
     """A Mastodon app in live mode with fake ops (no real server involved)."""
-    app = SocialNetworkApp(perform_operations=False, action_logger=logger)
+    app = recorded(SocialNetworkApp(perform_operations=False), action_logger=logger)
     app.set_user_mapping({"Alice Smith": "user0001", "Bob Jones": "user0002"})
     app.perform_operations = True
     app._mastodon_ops = ops

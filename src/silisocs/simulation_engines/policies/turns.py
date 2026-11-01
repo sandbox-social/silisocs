@@ -12,12 +12,13 @@ thread under the asyncio executor.
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
-from silisocs.runtime.types import FINISH_TOKENS, ActionOutput, OutputType
+from silisocs.runtime.types import FINISH_TOKENS, TOOL_SURFACE_KEY, ActionOutput, OutputType
 
 # One policy drive: yields observe_before_action per agent step, receives the
 # engine's AgentStepResult, and returns the policy's final action.
@@ -90,6 +91,24 @@ def _should_observe(mode: ObserveBeforeAct, *, action_index: int) -> bool:
     if mode == "never":
         return False
     return action_index == 0
+
+
+def bind_tool_observation(
+    mode: str, *, engine: Any, game_master: Any, agent: Any, action_spec: Any
+) -> None:
+    """Carry ``observe_before_act: always`` into a harness agent's turn.
+
+    A harness agent's actions are the tool calls it makes inside one ``act()``, so
+    "observe before every action" binds the agent's ordinary observation onto its
+    Tool Bridge, which follows each call's result with it. No-op for any other
+    mode or a spec without a Tool Bridge.
+    """
+    if _normalize_observe_before_act(mode) != "always":
+        return
+    surface = getattr(action_spec, "extra_args", {}).get(TOOL_SURFACE_KEY)
+    bind = getattr(surface, "bind_observation", None)
+    if callable(bind):
+        bind(functools.partial(engine.observation, game_master, agent.name))
 
 
 def _extract_structured_action_names(raw_action: ActionOutput | str) -> list[str]:
@@ -167,6 +186,17 @@ class _DrivenTurnPolicy:
     def _drive(self) -> _PolicyDrive:
         raise NotImplementedError
 
+    def _bind_tool_observation(
+        self, engine: Any, game_master: Any, agent: Any, action_spec: Any
+    ) -> None:
+        bind_tool_observation(
+            str(getattr(self, "observe_before_act", "first")),
+            engine=engine,
+            game_master=game_master,
+            agent=agent,
+            action_spec=action_spec,
+        )
+
     def expected_actions_per_turn(self) -> float:
         """Upper-bound actions one turn takes (estimate hook).
 
@@ -185,6 +215,7 @@ class _DrivenTurnPolicy:
         action_spec: Any,
         verbose: bool = False,
     ) -> str:
+        self._bind_tool_observation(engine, game_master, agent, action_spec)
         return _drive_policy(
             self._drive(),
             engine=engine,
@@ -203,6 +234,7 @@ class _DrivenTurnPolicy:
         action_spec: Any,
         verbose: bool = False,
     ) -> str:
+        self._bind_tool_observation(engine, game_master, agent, action_spec)
         return await _drive_policy_async(
             self._drive(),
             engine=engine,

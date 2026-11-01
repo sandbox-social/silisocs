@@ -9,12 +9,14 @@ wrappers all go through :func:`build_component` / :func:`build_role_components`.
 
 from __future__ import annotations
 
+import dataclasses
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from silisocs.environments.backends.social.app import SocialBackendApp
+from silisocs.environments.gm.backend_set import BackendSet
+from silisocs.environments.gm.components.backend_use import component_backend
 from silisocs.environments.gm.components.base import (
     ActionPromptComponent,
     BaseComponent,
@@ -24,6 +26,7 @@ from silisocs.environments.gm.components.base import (
     ResolveComponent,
     UpdateComponent,
 )
+from silisocs.environments.gm.components.compose import ComposedComponent, backends_run_on
 from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.runtime.class_loading import build_slot, slot_class, slot_parts
@@ -49,6 +52,10 @@ class ComponentWiring:
 class RoleSpec:
     """One component role: its base class, built-ins, default and runtime kwargs.
 
+    ``default`` is the backend-neutral built-in an empty slot gets: it uses only what
+    every backend has (``BackendApp``'s hooks and catalog), so it serves one backend
+    or several alike.
+
     ``runtime_kwargs(wiring)`` are framework-supplied (passed only where the class
     declares them); ``params`` stay the user's strict constructor arguments.
     ``owned_params`` are slot params the game master consumes itself — popped before
@@ -58,7 +65,7 @@ class RoleSpec:
 
     base: type[BaseComponent]
     built_ins: Mapping[str, str]
-    default: Callable[[ComponentWiring], str]
+    default: str
     runtime_kwargs: Callable[[ComponentWiring], dict[str, Any]]
     owned_params: frozenset[str] = frozenset()
     bind: Callable[[Any, Mapping[str, Any], ComponentWiring], None] | None = None
@@ -67,30 +74,6 @@ class RoleSpec:
 
 
 _GM = "silisocs.environments.gm.components"
-
-
-def _backend_default(backend: Any, role: str, fallback: str) -> str:
-    """The built-in a slot naming none gets, as the backend class declares it."""
-    backend_cls = backend if isinstance(backend, type) else type(backend)
-    return str(dict(getattr(backend_cls, "default_components", None) or {}).get(role, fallback))
-
-
-def _default_observe(backend: Any) -> str:
-    """The observe built-in a slot naming none gets (``BackendApp.default_components``)."""
-    return _backend_default(backend, "observe", "app_observation")
-
-
-def default_resolve_built_in(backend: Any, *, action_mode: str = "custom") -> str:
-    """Return the resolve built-in for a slot naming none.
-
-    ``backend`` is a backend instance or class. Generic action mode always reads
-    the domain-neutral ``generic_action`` (``ACTION: <name>`` / ``<param>: <value>``);
-    custom mode takes the backend's declared default (``default_components``:
-    ``parsed_action`` on a social backend, ``generic_action`` otherwise).
-    """
-    if str(action_mode or "custom").strip().lower() == "generic":
-        return "generic_action"
-    return _backend_default(backend, "resolve", "generic_action")
 
 
 def _context_kwargs(wiring: ComponentWiring, *names: str) -> dict[str, Any]:
@@ -130,8 +113,9 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             "disabled": _NO_OP_INITIALIZE,
             "social_media": f"{_GM}.social_media.initialize.SocialMediaGameMasterInitializer",
             "app_initialize": f"{_GM}.initialize.AppInitializeGameMasterInitializer",
+            "compose": f"{_GM}.compose.ComposedInitialize",
         },
-        default=lambda wiring: "none",
+        default="app_initialize",
         runtime_kwargs=lambda wiring: _context_kwargs(wiring, "context"),
     ),
     "next_acting": RoleSpec(
@@ -140,7 +124,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             "all_agents": f"{_GM}.next_acting.AllAgentsNextActing",
             "fixed_order": f"{_GM}.next_acting.FixedOrderNextActing",
         },
-        default=lambda wiring: "all_agents",
+        default="all_agents",
         runtime_kwargs=lambda wiring: {
             **_context_kwargs(wiring, "context", "agent_names"),
             "sim_roles": dict(wiring.sim_roles),
@@ -159,7 +143,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
     "action_prompt": RoleSpec(
         base=ActionPromptComponent,
         built_ins={"default": f"{_GM}.action_prompt.DefaultActionPromptComponent"},
-        default=lambda wiring: "default",
+        default="default",
         runtime_kwargs=lambda wiring: {
             **_context_kwargs(wiring, "context", "backend"),
             "action_prompt_template": wiring.action_prompt_template,
@@ -173,8 +157,10 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             "app_observation": f"{_GM}.observe.AppObservationComponent",
             "timeline_every_turn": f"{_GM}.social_media.observe.TimelineMakeObservation",
             "episode_only": f"{_GM}.observe.EpisodeObservation",
+            "none": f"{_GM}.observe.NoObservation",
+            "compose": f"{_GM}.compose.ComposedObservation",
         },
-        default=lambda wiring: _default_observe(wiring.backend),
+        default="app_observation",
         runtime_kwargs=lambda wiring: _context_kwargs(
             wiring, "context", "model", "agent_names", "backend", "agent_flow_tags"
         ),
@@ -186,9 +172,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             "generic_action": f"{_GM}.resolve.GenericActionResolveComponent",
             "tool_calling": f"{_GM}.resolve.ToolCallingResolveComponent",
         },
-        default=lambda wiring: default_resolve_built_in(
-            wiring.backend, action_mode=wiring.action_mode
-        ),
+        default="generic_action",
         runtime_kwargs=lambda wiring: {
             **_context_kwargs(
                 wiring, "context", "backend", "model", "agents_by_name", "agent_flow_tags"
@@ -207,8 +191,9 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             "social_recommendation": (
                 f"{_GM}.social_media.update.SocialRecommendationUpdateComponent"
             ),
+            "compose": f"{_GM}.compose.ComposedUpdate",
         },
-        default=lambda wiring: "none",
+        default="app_update",
         runtime_kwargs=lambda wiring: (
             _context_kwargs(wiring, "context", "backend") if wiring.context is not None else {}
         ),
@@ -240,24 +225,128 @@ def build_component(
     *,
     config_path: str | None = None,
 ) -> Any:
-    """Build one ``role`` component from its slot with the GM's live ``wiring``."""
+    """Build one ``role`` component from its slot with the GM's live ``wiring``.
+
+    The component gets the game master's backend, or the one of several it can run on
+    (``backend_use.component_backend``, which refuses a backend lacking what the
+    component's code uses). A ``compose``'s ``parts`` are built here, as components
+    of the same role. On several backends, an initialize, observe or update component
+    must run on every one of them (each backend's world is set up, shown and advanced).
+    """
+    component = _build(role, slot_cfg, wiring, config_path=config_path)
+    if role in _LIFECYCLE_ROLES and isinstance(wiring.backend, BackendSet):
+        _require_every_backend(role, component, wiring.backend, _config_path(role, config_path))
+    return component
+
+
+def _build(
+    role: str,
+    slot_cfg: Mapping[str, Any] | None,
+    wiring: ComponentWiring,
+    *,
+    config_path: str | None = None,
+) -> Any:
     spec = ROLE_SPECS[role]
     path = _config_path(role, config_path)
     built_in, class_path, params = slot_parts(slot_cfg or {})
     if built_in in spec.retired_built_ins:
         raise ValueError(spec.retired_built_ins[built_in])
     owned = {key: params.pop(key) for key in spec.owned_params if key in params}
+    slot = {"built_in": built_in, "class_path": class_path, "params": params}
+    cls = slot_class(
+        slot, built_ins=spec.built_ins, base=spec.base, config_path=path, default=spec.default
+    )
+    backend = component_backend(cls, wiring.backend, path=path)
+    if backend is not wiring.backend and role in _ACTING_ROLES:
+        raise TypeError(_acting_on_one(role, cls, wiring.backend, backend, path))
+    if backend is not wiring.backend and wiring.context is not None:
+        wiring = dataclasses.replace(
+            wiring, context=dataclasses.replace(wiring.context, backend=backend)
+        )
+    if issubclass(cls, ComposedComponent):
+        params["parts"] = _build_parts(role, params.get("parts"), wiring, path=path)
     component = build_slot(
-        {"built_in": built_in, "class_path": class_path, "params": params},
+        slot,
         built_ins=spec.built_ins,
         base=spec.base,
         config_path=path,
-        default=spec.default(wiring),
+        default=spec.default,
         runtime_kwargs=spec.runtime_kwargs(wiring),
     )
     if spec.bind is not None:
         spec.bind(component, owned, wiring)
     return component
+
+
+# Roles that run each backend's own hook by default: their component must reach
+# every backend, or that backend's world is never set up, shown or advanced.
+_LIFECYCLE_ROLES = frozenset({"initialize", "observe", "update"})
+
+
+def _require_every_backend(role: str, component: Any, backends: BackendSet, path: str) -> None:
+    reached = {id(backend) for backend in backends_run_on(component, backends)}
+    missing = [name for name, backend in backends.backends.items() if id(backend) not in reached]
+    if not missing:
+        return
+    on = [name for name, backend in backends.backends.items() if id(backend) in reached]
+    parts = ", ".join(f"{{backend: {name}}}" for name in missing)
+    if isinstance(component, ComposedComponent):
+        fix = f"add a part for each: {parts}"
+    else:
+        named = ", ".join(f"{{backend: {name}, <this slot>}}" for name in on)
+        fix = f"make it a compose: built_in: compose, params: {{parts: [{named}, {parts}]}}"
+    raise ValueError(
+        f"{path}: {type(component).__name__} runs on backend(s) {on} only, so this game "
+        f"master's backend(s) {missing} would get no {role}. To give each backend its own, "
+        f"{fix} (a part naming only a backend runs that backend's own {role}; "
+        f"{{backend: <name>, built_in: none}} leaves it out on purpose)."
+    )
+
+
+# Roles whose actions the agent's prompt, its Tool Bridge and resolve must name alike
+# (``<backend>__<action>`` on several backends), so they run on all of them.
+_ACTING_ROLES = frozenset({"action_prompt", "resolve"})
+
+
+def _acting_on_one(role: str, cls: type, backends: Any, member: Any, path: str) -> str:
+    name = next(key for key, value in backends.backends.items() if value is member)
+    return (
+        f"{path}: {cls.__name__} only fits backend {name!r} of this game master's "
+        f"backends {sorted(backends.backends)}, but a {role} component handles the "
+        "actions of all of them (named <backend>__<action>); write it for the game "
+        f"master's backends and reach that one as backend.backends[{name!r}]."
+    )
+
+
+def _build_parts(
+    role: str, raw: Any, wiring: ComponentWiring, *, path: str
+) -> list[tuple[str, Any]]:
+    """A ``compose``'s parts: ``(named backend or "", component)``, each an ordinary slot.
+
+    A part naming a ``backend`` is built on that one of the game master's several
+    backends; any other is given the game master's backend, like any component.
+    """
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence) or not raw:
+        raise TypeError(f"{path}.params.parts must list the component slots it runs.")
+    members = dict(getattr(wiring.backend, "backends", None) or {})
+    parts: list[tuple[str, Any]] = []
+    for index, raw_part in enumerate(raw):
+        part_path = f"{path}.params.parts[{index}]"
+        part_cfg = dict(raw_part or {})
+        name = str(part_cfg.pop("backend", "") or "").strip()
+        part_wiring = wiring
+        if name:
+            if name not in members or wiring.context is None:
+                held = f"its backends are {sorted(members)}" if members else "it has one"
+                raise ValueError(
+                    f"{part_path}.backend: {name!r} is not one of this game master's "
+                    f"backends ({held})."
+                )
+            part_wiring = dataclasses.replace(
+                wiring, context=dataclasses.replace(wiring.context, backend=members[name])
+            )
+        parts.append((name, _build(role, part_cfg, part_wiring, config_path=part_path)))
+    return parts
 
 
 def _slot_instances_cfg(slot_cfg: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -304,18 +393,12 @@ def build_role_components(
     return built
 
 
-def resolve_component_class(
-    slot_cfg: Mapping[str, Any] | None,
-    *,
-    backend: Any,
-    action_mode: str = "custom",
-) -> type[ResolveComponent]:
+def resolve_component_class(slot_cfg: Mapping[str, Any] | None) -> type[ResolveComponent]:
     """Return the resolve class a slot selects, without building it.
 
-    ``class_path`` wins over ``built_in``; a slot naming neither gets
-    :func:`default_resolve_built_in` for ``backend`` (an instance or class). Lets
-    config validation ask the selected class for its declared capabilities
-    (``consumes_tool_calls``) before any game master exists.
+    ``class_path`` wins over ``built_in``; a slot naming neither gets the role's
+    default. Lets config validation ask the selected class for its declared
+    capabilities (``consumes_tool_calls``) before any game master exists.
     """
     spec = ROLE_SPECS["resolve"]
     return cast(
@@ -325,89 +408,16 @@ def resolve_component_class(
             built_ins=spec.built_ins,
             base=spec.base,
             config_path="env.gm.components.resolve",
-            default=default_resolve_built_in(backend, action_mode=action_mode),
+            default=spec.default,
         ),
     )
 
 
-def generic_component_defaults(backend: Any, *, tool_calling_mode: str = "none") -> dict[str, str]:
-    """Return the component built-in, per role, a backend runs with in generic action mode.
+def generic_component_defaults(*, tool_calling_mode: str = "none") -> dict[str, str]:
+    """The component built-in, per role, an empty slot gets (Studio's composer writes these).
 
-    ``backend`` is a backend instance or class. The domain-neutral set: the
-    backend's own ``initialize`` hook (``app_initialize``), the observe default a
-    slot naming none gets for this backend, no scheduled update, the default
-    action prompt, and :func:`default_resolve_built_in` in ``generic`` action
-    mode — or ``tool_calling`` when ``tool_calling_mode`` is ``single``/``multi``.
-    Config authors (Studio's composer) write these instead of restating the
-    capability rules.
+    ``resolve`` is ``tool_calling`` when ``tool_calling_mode`` is ``single``/``multi``.
     """
     tool_calling = str(tool_calling_mode or "none").strip().lower() in {"single", "multi"}
-    return {
-        "initialize": "app_initialize",
-        "observe": _default_observe(backend),
-        "update": "none",
-        "action_prompt": "default",
-        "resolve": (
-            "tool_calling"
-            if tool_calling
-            else default_resolve_built_in(backend, action_mode="generic")
-        ),
-    }
-
-
-# Backend-agnostic built-ins for each slot, named in the error below so a run whose
-# backend lacks a component's required interface is told what to pick instead.
-_GENERIC_SLOT_ALTERNATIVES = {
-    "initialize": "app_initialize",
-    "observe": "app_observation",
-    "resolve": "generic_action or tool_calling",
-    "update": "app_update (or none)",
-}
-
-
-def required_backend(component: Any) -> type | None:
-    """The backend interface ``component`` declares it needs (None: any BackendApp).
-
-    Reads the ``required_backend`` class attribute. The deprecated
-    ``requires_social_backend`` flag is honoured where it is declared: the nearest
-    class in the MRO that declares either attribute decides (``required_backend``
-    wins when one class declares both), so ``requires_social_backend = True`` means
-    ``SocialBackendApp`` and an explicit ``requires_social_backend = False`` on a
-    subclass of a social component opts out (any backend).
-    """
-    is_class = isinstance(component, type)
-    owner = component if is_class else type(component)
-    instance_attrs = [] if is_class else [getattr(component, "__dict__", {})]
-    for attrs in (*instance_attrs, *(vars(klass) for klass in owner.__mro__)):
-        if "required_backend" in attrs:
-            return cast(type | None, attrs["required_backend"])
-        if "requires_social_backend" in attrs:
-            return SocialBackendApp if attrs["requires_social_backend"] else None
-    return None
-
-
-def validate_backend_compatibility(
-    registry: Mapping[str, Any],
-    *,
-    backend: Any,
-    backend_type: str,
-) -> None:
-    """Refuse a component whose declared ``required_backend`` this backend is not.
-
-    Without this check such a component fails on a method its backend lacks at run
-    time (an AttributeError deep in a step, or worse, at the first scheduled update),
-    long after the config that caused it. Custom components opt in by declaring the
-    same class attribute.
-    """
-    for key, component in registry.items():
-        required = required_backend(component)
-        if required is None or isinstance(backend, required):
-            continue
-        role = key.split("__", 1)[0]
-        alternative = _GENERIC_SLOT_ALTERNATIVES.get(role)
-        hint = f" Use a generic built-in for this slot ({alternative})." if alternative else ""
-        raise TypeError(
-            f"Component {key!r} ({type(component).__name__}) requires a "
-            f"{required.__name__} backend, but backend {backend_type!r} is "
-            f"{type(backend).__name__}.{hint}"
-        )
+    defaults = {role: spec.default for role, spec in ROLE_SPECS.items()}
+    return {**defaults, "resolve": "tool_calling" if tool_calling else defaults["resolve"]}

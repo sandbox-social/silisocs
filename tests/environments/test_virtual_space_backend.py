@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from silisocs.environments.backends.factory import create_backend_app
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
+from tests._game_master import recorded
 
 
 def test_virtual_space_initializes_agents_in_starting_room() -> None:
-    app = VirtualSpaceApp(
-        rooms=["atrium", "garden"],
-        starting_room="atrium",
-        room_descriptions={"atrium": "A bright central hall."},
+    app = recorded(
+        VirtualSpaceApp(
+            rooms=["atrium", "garden"],
+            starting_room="atrium",
+            room_descriptions={"atrium": "A bright central hall."},
+        )
     )
 
     app.initialize(agent_names=["Alice", "Bob"])
@@ -21,7 +24,7 @@ def test_virtual_space_initializes_agents_in_starting_room() -> None:
 
 
 def test_virtual_space_move_updates_location_and_observations() -> None:
-    app = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
+    app = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
     app.initialize(agent_names=["Alice", "Bob"])
 
     result = app.invoke_action_with_kwargs(
@@ -39,7 +42,7 @@ def test_virtual_space_move_updates_location_and_observations() -> None:
 
 
 def test_virtual_space_talk_requires_same_room_and_records_message() -> None:
-    app = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
+    app = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
     app.initialize(agent_names=["Alice", "Bob", "Casey"])
     app.move(agent_name="Casey", destination="garden")
 
@@ -67,18 +70,20 @@ def test_virtual_space_talk_requires_same_room_and_records_message() -> None:
 
 
 def test_virtual_space_notes_and_room_tasks_change_observations() -> None:
-    app = VirtualSpaceApp(
-        rooms=["atrium", "garden"],
-        starting_room="atrium",
-        room_tasks=[
-            {
-                "task_id": "welcome_board",
-                "room": "atrium",
-                "description": "Prepare a welcome board.",
-                "required_effort": 2,
-                "completion_message": "The board is ready.",
-            }
-        ],
+    app = recorded(
+        VirtualSpaceApp(
+            rooms=["atrium", "garden"],
+            starting_room="atrium",
+            room_tasks=[
+                {
+                    "task_id": "welcome_board",
+                    "room": "atrium",
+                    "description": "Prepare a welcome board.",
+                    "required_effort": 2,
+                    "completion_message": "The board is ready.",
+                }
+            ],
+        )
     )
     app.initialize(agent_names=["Alice", "Bob"])
 
@@ -116,9 +121,11 @@ def test_virtual_space_notes_and_room_tasks_change_observations() -> None:
 
 
 def test_virtual_space_factory_and_finished_action() -> None:
-    app = create_backend_app(
-        "virtual_space",
-        params={"rooms": ["atrium", "lab"], "starting_room": "lab"},
+    app = recorded(
+        create_backend_app(
+            "virtual_space",
+            params={"rooms": ["atrium", "lab"], "starting_room": "lab"},
+        )
     )
     app.initialize(agent_names=["Alice"])
 
@@ -128,13 +135,14 @@ def test_virtual_space_factory_and_finished_action() -> None:
 
 
 def test_virtual_space_checkpoint_state_restores_world() -> None:
-    app = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
+    app = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
     app.initialize(agent_names=["Alice", "Bob"])
     app.invoke_action_with_kwargs("MOVE", {"agent_name": "Alice", "destination": "garden"})
     app.invoke_action_with_kwargs("LEAVE_NOTE", {"agent_name": "Alice", "message": "Meet here."})
 
-    restored = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
 
     alice_observation = restored.observe("Alice")
     bob_observation = restored.observe("Bob")
@@ -146,14 +154,15 @@ def test_virtual_space_checkpoint_state_restores_world() -> None:
 def test_virtual_space_checkpoint_round_trips_committed_events_mirror() -> None:
     # C13: a snapshot backend must round-trip the committed-events mirror, or after
     # resume count_committed_events returns 0 while action_events.jsonl kept its rows.
-    app = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
+    app = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
     app.initialize(agent_names=["Alice", "Bob"])
     app.invoke_action_with_kwargs("MOVE", {"agent_name": "Alice", "destination": "garden"})
     app.invoke_action_with_kwargs("LEAVE_NOTE", {"agent_name": "Alice", "message": "Meet here."})
     expected = app.count_committed_events()
     assert expected > 0
 
-    restored = VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium")
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(VirtualSpaceApp(rooms=["atrium", "garden"], starting_room="atrium"))
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

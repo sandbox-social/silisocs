@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import yaml
@@ -27,6 +28,10 @@ from silisocs.runtime.checkpointing import (
     resolve_checkpoint_source,
 )
 from silisocs.runtime.execution.config_drift import config_drift, interpolated_paths, under
+from silisocs.simulation_engines.control import (
+    append_live_intervention,
+    read_live_interventions,
+)
 
 # Config keys the branch launcher sets on every child (Studio strips them from the
 # parent's argv before appending its own); a user override may not touch them.
@@ -402,6 +407,46 @@ def _validate_game_master(  # noqa: PLR0913 - one GM's checkpoint contract
     saved = record.get("state")
     if not isinstance(saved, dict):
         raise ValueError(f"Checkpoint game master {name!r} has invalid state")
+    _validate_backend_snapshot(name, live_gm, saved, output_dir)
+    saved_sequence = int(metadata.get("sequence", 0) or 0)
+    live_sequence = int(spec.params.get("sequence", 0) or 0)
+    scheduling = saved.get("scheduling")
+    if not isinstance(scheduling, Mapping):
+        raise ValueError(f"Checkpoint game master {name!r} is missing scheduling metadata")
+    saved_routing = (
+        dict(scheduling.get("agent_flow_tags") or {}),
+        tuple(scheduling.get("owned_flows") or ()),
+        saved_sequence,
+    )
+    live_routing = (
+        dict(getattr(live_gm, "agent_flow_tags", {}) or {}),
+        tuple(getattr(live_gm, "owned_flows", ()) or ()),
+        live_sequence,
+    )
+    if saved_routing != live_routing:
+        raise ValueError(
+            f"Branch cannot change game master {name!r} flow ownership, agent-flow "
+            "assignment, or sequence"
+        )
+    _validate_component_records(name, live_gm, saved)
+
+
+def _validate_backend_snapshot(
+    name: str, live_gm: Any, saved: Mapping[str, Any], output_dir: Path
+) -> None:
+    """Check a checkpointed backend snapshot fits the live game master (each of several)."""
+    members = getattr(getattr(live_gm, "backend", None), "backends", None) or {}
+    if members:
+        saved_backends = saved.get("backends")
+        if not isinstance(saved_backends, Mapping) or set(saved_backends) != set(members):
+            raise ValueError(f"Branch cannot change the backends of game master {name!r}")
+        for key, backend in members.items():
+            # Each backend is checked as a single-backend game master's would be.
+            one = SimpleNamespace(backend=backend, backend_type=live_gm.backend.backend_types[key])
+            _validate_backend_snapshot(
+                f"{name}.{key}", one, {"backend": saved_backends[key]}, output_dir
+            )
+        return
     backend = saved.get("backend")
     if not isinstance(backend, Mapping):
         raise ValueError(f"Checkpoint game master {name!r} has invalid backend metadata")
@@ -428,27 +473,6 @@ def _validate_game_master(  # noqa: PLR0913 - one GM's checkpoint contract
             f"output directory {output_dir}; restoring would overwrite a store shared with "
             "the parent or sibling branches. Use a relative db_path."
         )
-    saved_sequence = int(metadata.get("sequence", 0) or 0)
-    live_sequence = int(spec.params.get("sequence", 0) or 0)
-    scheduling = saved.get("scheduling")
-    if not isinstance(scheduling, Mapping):
-        raise ValueError(f"Checkpoint game master {name!r} is missing scheduling metadata")
-    saved_routing = (
-        dict(scheduling.get("agent_flow_tags") or {}),
-        tuple(scheduling.get("owned_flows") or ()),
-        saved_sequence,
-    )
-    live_routing = (
-        dict(getattr(live_gm, "agent_flow_tags", {}) or {}),
-        tuple(getattr(live_gm, "owned_flows", ()) or ()),
-        live_sequence,
-    )
-    if saved_routing != live_routing:
-        raise ValueError(
-            f"Branch cannot change game master {name!r} flow ownership, agent-flow "
-            "assignment, or sequence"
-        )
-    _validate_component_records(name, live_gm, saved)
 
 
 def validate_runtime_branch_compatibility(
@@ -488,6 +512,26 @@ def _fired_interventions(config: Mapping[str, Any], step: int) -> list[Any]:
         and isinstance(entry.get("at_step"), int)
         and entry["at_step"] < step
     ]
+
+
+def inherit_live_interventions(source_run: str | Path, output_dir: str | Path, step: int) -> None:
+    """Give a branch from ``step`` the live interventions its parent applied before it.
+
+    They already happened in the parent, so they are the child's history too (a
+    resume of the child replays them); the parent's later ones are its own future.
+    A child that already has a record (a re-launch into its directory) must agree.
+    """
+    inherited = [row for row in read_live_interventions(source_run) if int(row["at_step"]) < step]
+    present = [row for row in read_live_interventions(output_dir) if int(row["at_step"]) < step]
+    if present:
+        if present != inherited:
+            raise ValueError(
+                f"Branch's live interventions before checkpoint step {step} differ from its "
+                "parent's: they already happened in the parent and cannot change."
+            )
+        return
+    for row in inherited:
+        append_live_intervention(output_dir, row)
 
 
 def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str, Any]) -> None:
@@ -532,3 +576,4 @@ def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str
             "they already fired in the parent. Schedule new interventions at or after "
             f"step {step}."
         )
+    inherit_live_interventions(source_run.resolve(), output_dir, step)

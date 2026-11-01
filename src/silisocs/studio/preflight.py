@@ -127,7 +127,9 @@ def _parse_documents(
     return parsed
 
 
-def _check_backend(backend: dict[str, Any], findings: list[dict[str, str]]) -> None:
+def _check_backend(
+    backend: dict[str, Any], findings: list[dict[str, str]], *, path: str = "env.gm.backend"
+) -> None:
     """Report a backend that does not resolve, or action filters it does not declare."""
     from silisocs.environments.backends.factory import resolve_backend_class  # noqa: PLC0415
 
@@ -137,7 +139,7 @@ def _check_backend(backend: dict[str, Any], findings: list[dict[str, str]]) -> N
             class_path=str(backend.get("class_path") or "") or None,
         )
     except (ImportError, AttributeError, TypeError, ValueError) as exc:
-        findings.append({"severity": "error", "path": "env.gm.backend", "message": str(exc)})
+        findings.append({"severity": "error", "path": path, "message": str(exc)})
         return
     known_actions = {
         name
@@ -154,7 +156,7 @@ def _check_backend(backend: dict[str, Any], findings: list[dict[str, str]]) -> N
         findings.append(
             {
                 "severity": "error",
-                "path": "env.gm.backend.enabled_actions",
+                "path": f"{path}.enabled_actions",
                 "message": f"Unknown backend actions: {', '.join(unknown_actions)}",
             }
         )
@@ -271,8 +273,31 @@ def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
     agents, steps = _run_size(world, findings)
     gm = _section(env.get("gm"), "env.gm", findings)
     backend = _section(gm.get("backend"), "env.gm.backend", findings)
+    backends = _section(gm.get("backends"), "env.gm.backends", findings)
+    if backend and backends:
+        findings.append(
+            {
+                "severity": "error",
+                "path": "env.gm.backend",
+                "message": "Set either backend or backends: a game master with several "
+                "backends lists them all under backends (set backend: null).",
+            }
+        )
     if backend:
         _check_backend(backend, findings)
+    if len(backends) == 1:
+        findings.append(
+            {
+                "severity": "error",
+                "path": "env.gm.backends",
+                "message": "List at least two backends, or set the one under backend.",
+            }
+        )
+    # Several backends: check each one.
+    for name, entry in backends.items():
+        path = f"env.gm.backends.{name}"
+        if section := _section(entry, path, findings):
+            _check_backend(section, findings, path=path)
     llm = _section(sim.get("llm"), "sim.llm", findings)
     _check_llm_key(llm, findings)
     estimate = _scale_estimate(agents, steps, sim, llm, findings)

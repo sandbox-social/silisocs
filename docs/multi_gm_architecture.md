@@ -13,7 +13,8 @@ masters.
 The multi-GM architecture provides:
 
 1. **Flow-to-GM routing**: each configured agent flow maps to one or more GMs.
-2. **Per-GM backends**: each GM owns exactly one backend for this release.
+2. **Per-GM backends**: each GM owns its backend — or several under `backends:` (see
+   [Several backends](configuration.md#several-backends)).
 3. **Per-GM components**: each GM defines its own typed component slots.
 4. **Concurrent flow chains**: a flow can pass through multiple GMs as a
    pipeline; under the default `multi_gm` step strategy distinct flows advance
@@ -23,9 +24,16 @@ The multi-GM architecture provides:
 
 ### When to Use
 
-- Simulating different backend worlds in the same run.
-- Routing agent cohorts through different decision environments.
-- Multi-stage pipelines such as public action → audit → moderation.
+- Separate worlds in one run, e.g. treatment and control arms that must not share
+  content (each GM its own feed).
+- Stages within a step, e.g. talk, then contribute (both offered in one turn, an agent
+  could skip the talk).
+- Alternatives an agent (or a router) chooses between, e.g. which platform to open
+  today.
+
+A GM sees only its own backends, so work on the same content (moderating the posts
+agents make, auditing their trades) belongs in that one GM — a moderator flow run
+after the users (`flow_order`), with its own action filter — not in a later GM.
 
 ### When NOT to Use
 
@@ -121,8 +129,21 @@ The barrier keeps differently-shaped chains stage-aligned at the cost of leaving
 the worker pool idle at stage tails (a fast flow waits for slow flows at the
 barrier); use `multi_gm` when you do not need stage alignment.
 
-**Key property**: a GM owns one backend. Multi-backend simulations use multiple
-GMs, each with its own backend and components.
+**Key property**: a GM owns its backends. Several backends combine two ways, and
+they answer different questions:
+
+- **One game master with several backends** (`gm.backends`, see
+  [Several backends](configuration.md#several-backends)): one turn sees every
+  backend and chooses among all their actions, call by call; its components may
+  couple them (a rule spanning backends, one backend's activity moving another), and
+  the game master keeps one record of all of it. Use it when agents are in all the
+  environments at once.
+- **Several game masters** (this page): a flow's chain gives each agent a turn in
+  each GM in order within a step, or a branch router (e.g. `agent_choice`, which
+  asks the agent's model) sends it to one. Each turn sees only that GM's backends
+  and actions; no component spans two GMs, and each GM keeps its own record and
+  lock. Use it when the venues are separate stages or alternatives; the agent's
+  own memory carries what it saw from one to the next.
 
 Each GM updates exactly once at the start of a step, before flow routing and
 actor selection. Flow chains route agent turns through GMs; they do not trigger

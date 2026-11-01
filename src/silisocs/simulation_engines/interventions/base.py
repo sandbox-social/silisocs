@@ -27,14 +27,12 @@ class InterventionContext:
     config_path: str = "interventions"
 
     def stamp_episode(self, game_master: Any) -> None:
-        """Stamp this intervention's step on the GM backend's event loggers.
+        """Stamp this intervention's step on the GM's recorder.
 
         Interventions fire BEFORE ``run_step`` stamps the episode index, so a
-        handler that logs backend events (directly or via ``resolve_action``)
-        must stamp first — otherwise its rows land under the previous step's
-        index (or step 0 on resume). Delegates to the backend's
-        ``set_episode_index`` (every logger it owns), same as the engine's
-        per-step stamping.
+        handler that records events (directly or via ``resolve_action``) must
+        stamp first — otherwise its rows land under the previous step's index (or
+        step 0 on resume). Same as the engine's per-step stamping.
         """
         set_gm_episode_index(game_master, self.step)
 
@@ -71,6 +69,10 @@ class InterventionHandler(ABC):
     # Keys this kind no longer takes, each mapped to its migration hint: the parser
     # refuses them with that hint instead of the generic unknown-key error.
     retired_keys: ClassVar[Mapping[str, str]] = {}
+    # Whether applying this kind can change which components a game master has
+    # (``swap_component``): that game master's later actions are then checked when
+    # they fire, not before the run's first step (see ``check``).
+    rebuilds_components: ClassVar[bool] = False
 
     def validate(
         self,
@@ -80,6 +82,14 @@ class InterventionHandler(ABC):
         flow_names: Collection[str] = (),
     ) -> None:
         """Raise ``ValueError`` on a malformed action config. Default: no-op."""
+
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        """Raise if ``action`` cannot apply to the live run. Default: no-op.
+
+        Called once before the run's first step (and before a resume replays
+        persistent actions), with ``ctx.step`` the action's ``at_step``, so a bad
+        value fails at startup instead of when it fires. It must change nothing.
+        """
 
     @abstractmethod
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
@@ -174,15 +184,24 @@ def require_name_list(action: Mapping[str, Any], key: str, kind: str) -> None:
         raise ValueError(f"{kind} requires a non-empty '{key}' list of agent names.")
 
 
-def apply_component_params(gm: Any, params: Mapping[str, Any], *, kind: str) -> set[str]:
-    """Retune ``gm``'s components through its ``set_component_params`` seam."""
+def apply_component_params(
+    gm: Any, params: Mapping[str, Any], *, kind: str, backend: Any = None, dry_run: bool = False
+) -> set[str]:
+    """Retune ``gm``'s components through its ``set_component_params`` seam.
+
+    ``backend`` (a name) limits it to the components running on that backend;
+    ``dry_run`` only checks the values and returns the names that would apply.
+    """
     set_component_params = getattr(gm, "set_component_params", None)
     if not callable(set_component_params):
         raise ValueError(
             f"{kind}: game master '{getattr(gm, 'name', '')}' does not support runtime "
             "component retuning (no set_component_params method)."
         )
-    return set(set_component_params(dict(params)))
+    options: dict[str, Any] = {"dry_run": True} if dry_run else {}
+    if backend:
+        options["backend"] = str(backend)
+    return set(set_component_params(dict(params), **options))
 
 
 def step_strategy_setter(ctx: InterventionContext, name: str, *, kind: str, needs: str) -> Any:

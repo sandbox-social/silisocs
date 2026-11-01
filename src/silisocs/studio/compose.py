@@ -88,14 +88,12 @@ def field_values(files: dict[str, str], schema: FormSchema | None = None) -> dic
 # OmegaConf.merge cannot clear sibling keys — an empty mapping leaves the social
 # params (graph, recsys, timeline) in place, and the generic component then rejects
 # them as unsupported. Null replaces the node.
-def _generic_components_block(backend_class: type[Any], tool_calling_mode: Any) -> dict[str, Any]:
+def _generic_components_block(tool_calling_mode: Any) -> dict[str, Any]:
     from silisocs.environments.gm.components.factory import (  # noqa: PLC0415
         generic_component_defaults,
     )
 
-    slots = generic_component_defaults(
-        backend_class, tool_calling_mode=str(tool_calling_mode or "")
-    )
+    slots = generic_component_defaults(tool_calling_mode=str(tool_calling_mode or ""))
     return {
         role: {"built_in": built_in, "class_path": None, "params": None}
         for role, built_in in slots.items()
@@ -136,16 +134,69 @@ def _gm_components(env: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]
     return gm, components
 
 
-def _reclaim_generated_components(
-    gm: dict[str, Any], components: dict[str, Any], backend_class: type[Any]
-) -> None:
+# The lifecycle roles that must reach every one of several backends: a social
+# backend's part is the default env group's own slot, any other's names only it.
+_LIFECYCLE_ROLES = ("initialize", "observe", "update")
+
+
+def _is_generated_compose(slot: Any) -> bool:
+    """True only for a per-backend compose this composer wrote itself."""
+    if not (
+        isinstance(slot, dict)
+        and set(slot) == {"built_in", "class_path", "params"}
+        and slot.get("built_in") == "compose"
+        and slot.get("class_path") is None
+        and isinstance(slot.get("params"), dict)
+        and set(slot["params"]) == {"parts"}
+        and isinstance(slot["params"]["parts"], list)
+    ):
+        return False
+    return all(
+        isinstance(part, dict)
+        and set(part) <= {"backend", "built_in", "params"}
+        and part.get("built_in", "")
+        in {"", *(_packaged_env_component(role).get("built_in") for role in _LIFECYCLE_ROLES)}
+        for part in slot["params"]["parts"]
+    )
+
+
+def _is_generated(slot: Any) -> bool:
+    return _is_generated_component_slot(slot) or _is_generated_compose(slot)
+
+
+def _social_part(role: str, name: str, cls: Any) -> dict[str, Any]:
+    """A social backend's compose part for ``role``: the default env group's slot."""
+    base = _packaged_env_component(role)
+    part: dict[str, Any] = {"backend": name, "built_in": base.get("built_in")}
+    params = dict(base.get("params") or {})
+    if role == "initialize" and params.get("graph"):
+        part["params"] = {"graph": params["graph"]}
+    recsys = params.get("default_recsys_type") if role == "update" else None
+    if recsys and recsys in cls.supported_recsys_types():
+        part["params"] = {"default_recsys_type": recsys}
+    return part
+
+
+def _packaged_env_component(role: str) -> dict[str, Any]:
+    """The default env group's slot for ``role`` (what a scenario's env.yaml merges onto)."""
+    from importlib.resources import files  # noqa: PLC0415
+
+    conf = files("silisocs") / "conf"
+    defaults = (yaml.safe_load((conf / "experiment.yaml").read_text()) or {}).get("defaults")
+    group = next(item["env"] for item in defaults or [] if isinstance(item, dict) and "env" in item)
+    env = yaml.safe_load((conf / "env" / f"{group}.yaml").read_text())
+    slot = (((env or {}).get("gm") or {}).get("components") or {}).get(role)
+    return slot if isinstance(slot, dict) else {}
+
+
+def _reclaim_generated_components(gm: dict[str, Any], components: dict[str, Any]) -> None:
     """Drop the generic block this composer wrote once a social backend is back.
 
     The social env group already supplies these; reclaim only the generic block
     this composer previously wrote, never a user-authored slot.
     """
-    for role in _generic_components_block(backend_class, None):
-        if _is_generated_component_slot(components.get(role)):
+    for role in _generic_components_block(None):
+        if _is_generated(components.get(role)):
             components.pop(role, None)
     if not components:
         gm.pop("components", None)
@@ -155,16 +206,13 @@ def _fill_generic_components(
     documents: dict[str, Any],
     components: dict[str, Any],
     touched: set[str],
-    backend_class: type[Any],
 ) -> None:
     """Give a non-social backend the generic components and ``generic`` action mode."""
-    sim_file = _group_file("sim", list(documents)) or "sim.yaml"
-    sim = documents.get(sim_file)
-    tool_calling = ((sim or {}).get("tool_calling") or {}).get("mode") if sim else None
+    sim_file, sim, tool_calling = _sim_tool_calling(documents)
     # Fill only slots that are absent or hold our own prior generic block;
     # never overwrite a slot the user customized with params or a class_path.
-    for role, slot in _generic_components_block(backend_class, tool_calling).items():
-        if role not in components or _is_generated_component_slot(components.get(role)):
+    for role, slot in _generic_components_block(tool_calling).items():
+        if role not in components or _is_generated(components.get(role)):
             components[role] = slot
     # The social group's prompt text is written for a timeline; a generic
     # backend describes itself through its own action catalog instead (and the
@@ -172,6 +220,85 @@ def _fill_generic_components(
     if isinstance(sim, dict):
         sim["action_mode"] = "generic"
         touched.add(sim_file)
+
+
+def _sim_tool_calling(documents: dict[str, Any]) -> tuple[str, Any, str]:
+    """The sim document, and the tool-calling mode a run of the draft gets.
+
+    A draft that sets no mode runs with the packaged default (``sim/base.yaml``),
+    so the resolve written for it must consume tool calls too.
+    """
+    sim_file = _group_file("sim", list(documents)) or "sim.yaml"
+    sim = documents.get(sim_file)
+    tool_calling = ((sim or {}).get("tool_calling") or {}).get("mode") if sim else None
+    return sim_file, sim, str(tool_calling or _packaged_tool_calling_mode())
+
+
+def _packaged_tool_calling_mode() -> str:
+    from importlib.resources import files  # noqa: PLC0415
+
+    base = yaml.safe_load((files("silisocs") / "conf" / "sim" / "base.yaml").read_text())
+    return str(((base or {}).get("tool_calling") or {}).get("mode") or "none")
+
+
+def _apply_backends_component_defaults(documents: dict[str, Any], touched: set[str]) -> None:
+    """Keep a draft's GM components valid for the several backends it lists.
+
+    The default (social) env group's components run on one backend, and an
+    ``initialize`` / ``observe`` / ``update`` slot must reach every backend. With a
+    social backend among them, each of those slots becomes a ``compose`` with one
+    part per backend — a social backend its social built-in, any other its own
+    hooks; without one, each gets its backend-neutral default. ``env.gm.backend`` is
+    cleared, and emptying ``env.gm.backends`` restores the single backend. Like a
+    backend-type edit, only slots this composer wrote (or inherited ones) change.
+    """
+    from silisocs.environments.backends.social.app import SocialBackendApp  # noqa: PLC0415
+    from silisocs.studio.form_providers import configured_backends  # noqa: PLC0415
+
+    env_file = _group_file("env", list(documents)) or "env.yaml"
+    env = documents.get(env_file)
+    if not isinstance(env, dict):
+        return
+    gm, components = _gm_components(env)
+    touched.add(env_file)
+    if not gm.get("backends"):
+        gm.pop("backends", None)
+        if "backend" in gm and gm["backend"] is None:
+            gm.pop("backend")
+        _reclaim_generated_components(gm, components)
+        _apply_backend_component_defaults(documents, touched)
+        return
+    gm["backend"] = None
+    files = {
+        name: yaml.safe_dump(document, sort_keys=False) for name, document in documents.items()
+    }
+    members = configured_backends(files)
+    social = {
+        name: cls
+        for name, _, cls in members
+        if cls is not None and issubclass(cls, SocialBackendApp)
+    }
+    sim_file, sim, tool_calling = _sim_tool_calling(documents)
+    for role, neutral in _generic_components_block(tool_calling).items():
+        if role in components and not _is_generated(components[role]):
+            continue
+        components[role] = neutral
+        if role in _LIFECYCLE_ROLES and social:
+            parts = [
+                _social_part(role, name, social[name]) if name in social else {"backend": name}
+                for name, _, _ in members
+            ]
+            components[role] = {
+                "built_in": "compose",
+                "class_path": None,
+                "params": {"parts": parts},
+            }
+    # No social prompt fits several backends: they describe themselves (the
+    # generic catalog in text; the tool schemas with tool calling).
+    if not isinstance(sim, dict):
+        sim = documents[sim_file] = {}
+    sim["action_mode"] = "generic"
+    touched.add(sim_file)
 
 
 def _apply_backend_component_defaults(documents: dict[str, Any], touched: set[str]) -> None:
@@ -203,10 +330,14 @@ def _apply_backend_component_defaults(documents: dict[str, Any], touched: set[st
         return
     gm, components = _gm_components(env)
     if issubclass(cls, SocialBackendApp):
-        _reclaim_generated_components(gm, components, cls)
+        _reclaim_generated_components(gm, components)
     else:
-        _fill_generic_components(documents, components, touched, cls)
+        _fill_generic_components(documents, components, touched)
     touched.add(env_file)
+
+
+def _select_keys() -> frozenset[str]:
+    return frozenset(field.key for field in form_schema().fields if field.widget == "select")
 
 
 def compose_files(files: dict[str, str], updates: dict[str, Any]) -> dict[str, str]:
@@ -232,11 +363,16 @@ def compose_files(files: dict[str, str], updates: dict[str, Any]) -> dict[str, s
             if not isinstance(child, dict):
                 raise ValueError(f"Cannot write {key!r}; {part!r} is not a mapping")
             cursor = child
-        cursor[parts[-1]] = value
+        if value == "" and str(key) in _select_keys():
+            cursor.pop(parts[-1], None)  # A select's "Default": inherit the key.
+        else:
+            cursor[parts[-1]] = value
     # Re-derive GM components only when the backend TYPE/class actually changes,
     # never on other backend.* edits (enabled_actions, params) — those must not
     # disturb authored component config.
-    if any(str(key) in ("env.gm.backend.type", "env.gm.backend.class_path") for key in updates):
+    if "env.gm.backends" in updates:
+        _apply_backends_component_defaults(documents, touched)
+    elif any(str(key) in ("env.gm.backend.type", "env.gm.backend.class_path") for key in updates):
         _apply_backend_component_defaults(documents, touched)
     composed = {}
     for relative, document in documents.items():

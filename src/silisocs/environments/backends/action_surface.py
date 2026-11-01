@@ -33,7 +33,7 @@ from silisocs.environments.backends.actions import (
 from silisocs.environments.backends.event_log import _ACTION_LOG_SCOPES
 from silisocs.environments.backends.event_semantics import resolve_event_semantics
 from silisocs.exceptions import BackendError
-from silisocs.runtime.types import RUNTIME_AGENT_PARAM, SYSTEM_ACTOR
+from silisocs.runtime.types import FINISH_TOKENS, RUNTIME_AGENT_PARAM, SYSTEM_ACTOR
 
 COLOR_TYPE = (
     Literal[
@@ -59,6 +59,16 @@ COLOR_TYPE = (
 )
 
 
+# The closing block of a generic action prompt: the one format every generic agent writes.
+GENERIC_OUTPUT_STYLE = (
+    "[OUTPUT STYLE]",
+    "Respond with EXACTLY ONE action using this format:",
+    "ACTION: <action_name>",
+    "<param_name>: <value>",
+    "<param_name>: <value>",
+)
+
+
 class ActionSurface:
     """The action catalog, filters, aliases, invocation and schemas of a backend."""
 
@@ -75,6 +85,8 @@ class ActionSurface:
         def description(self) -> str: ...
 
         def _log_action_event(self, source_user: str, label: str, data: dict[str, Any]) -> None: ...
+
+        def _require_recorder(self) -> Any: ...
 
     @property
     def state_lock(self) -> threading.RLock:
@@ -337,7 +349,11 @@ class ActionSurface:
         return processed
 
     def _invoke(self, action: ActionDescriptor, processed: Mapping[str, Any]) -> tuple[bool, str]:
-        """Dispatch a validated call; a rejection (see ``is_action_rejection``) is uncommitted."""
+        """Dispatch a validated call; a rejection (see ``is_action_rejection``) is uncommitted.
+
+        A backend no game master owns cannot act: that raises, never a soft refusal.
+        """
+        self._require_recorder()
         try:
             committed, message = self._dispatch_action(action, processed)
             return committed, message or ""
@@ -422,7 +438,7 @@ class ActionSurface:
         descriptor: ActionDescriptor,
         processed: Mapping[str, Any],
     ) -> tuple[bool, str | None]:
-        """Call one validated action and auto-log a committed result exactly once.
+        """Call one validated action and record a committed result exactly once.
 
         Runs under the backend state lock, so every action (native resolve, harness
         tool call, replay) and every framework ``observe()`` see consistent state.
@@ -483,25 +499,26 @@ class ActionSurface:
         """
         description = str(self.description() or "").strip()
         lines = [description] if description else []
-        lines += ["", "Available actions:"]
-        actions = list(self.actions())
-        for action in actions:
+        lines += ["", "Available actions:", *self.generic_action_lines(), "", *GENERIC_OUTPUT_STYLE]
+        return "\n".join(lines)
+
+    def generic_action_lines(self, *, prefix: str = "", include_finish: bool = True) -> list[str]:
+        """The generic prompt's entry for each action, its name prefixed by ``prefix``.
+
+        A game master of several backends lists each backend's actions under its own
+        ``<backend>__`` prefix and the shared FINISHED control action once.
+        """
+        lines: list[str] = []
+        for action in self.actions():
+            if not include_finish and action.selectable_name.upper() in FINISH_TOKENS:
+                continue
             params_desc = ", ".join(
                 f"{p.name} ({'required' if p.required else 'optional'}, {p.kind})"
                 for p in action.agent_visible_parameters
             )
-            lines.append(f"  {action.selectable_name}({params_desc})")
+            lines.append(f"  {prefix}{action.selectable_name}({params_desc})")
             lines.append(f"    {action.description.strip()}")
-
-        lines += [
-            "",
-            "[OUTPUT STYLE]",
-            "Respond with EXACTLY ONE action using this format:",
-            "ACTION: <action_name>",
-            "<param_name>: <value>",
-            "<param_name>: <value>",
-        ]
-        return "\n".join(lines)
+        return lines
 
     def generate_tool_schemas(self) -> list[dict]:
         """Return OpenAI-compatible tool schemas for all @app_action methods.

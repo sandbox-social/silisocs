@@ -29,6 +29,7 @@ from silisocs.environments.gm.components.social_media.update import (
 )
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.types import ACTION_FORMAT_KEY, ActionFormat, ActionOutput, ToolCall
+from tests._game_master import recorded
 
 
 class _Logger:
@@ -43,9 +44,9 @@ class _Logger:
 
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
-    app.action_logger = _Logger()
+    app.recorder.action_logger = _Logger()
     yield app
     app.shutdown()
 
@@ -81,8 +82,7 @@ class _Shouter(SocialBackendApp):
 
 
 def test_declared_verbs_drive_dispatch_aliases_and_targets() -> None:
-    app = _Shouter()
-    app.action_logger = _Logger()
+    app = recorded(_Shouter(), action_logger=_Logger())
     result = app.parse_and_resolve_action("Ada", {"action_type": "YELL", "content": "hi"})
     assert isinstance(result, ActionResult) and result.committed
     assert result.message == "Ada shouts hi"
@@ -94,7 +94,7 @@ def test_declared_verbs_drive_dispatch_aliases_and_targets() -> None:
     assert app.verb_needs_target("poke") and not app.verb_needs_target("yell")
     assert not app.verb_needs_target("nonexistent")
     # Committed through the invoke path: auto-logged once each.
-    assert [row["label"] for row in app.action_logger.rows] == ["shout", "poke"]
+    assert [row["label"] for row in app.recorder.action_logger.rows] == ["shout", "poke"]
 
 
 def test_a_target_verb_without_a_numeric_target_is_an_invalid_target() -> None:
@@ -130,7 +130,7 @@ def test_a_backend_without_verbs_has_no_custom_mode() -> None:
 def test_twitter_custom_post_logs_exactly_the_direct_action_row(twitter: Any) -> None:
     twitter.parse_and_resolve_action("Alice", {"action_type": "post", "content": "via verb"})
     twitter.create_tweet("Alice", "direct")
-    rows = twitter.action_logger.rows
+    rows = twitter.recorder.action_logger.rows
     assert [(row["label"], sorted(row["data"])) for row in rows] == [
         ("post", ["post_id", "post_text"]),
         ("post", ["post_id", "post_text"]),
@@ -199,7 +199,7 @@ def test_post_action_comes_from_the_post_verb(twitter: Any) -> None:
 
 
 def test_reddit_post_action_targets_the_backends_default_subreddit(tmp_path: Any) -> None:
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         app.setup_social_state(
             agent_names=["Alice"],
@@ -256,7 +256,7 @@ def test_recommenders_are_declared_by_the_backend(twitter: Any) -> None:
     twitter.init_recsys(recsys_type="twitter_tfidf", like_trace_window=3)
     assert twitter.recsys_active_types() == {"twitter_tfidf"}
     assert twitter._platform.active_recsys_types() == frozenset({"twitter_tfidf"})
-    init_row = twitter.action_logger.rows[-1]
+    init_row = twitter.recorder.action_logger.rows[-1]
     assert init_row["label"] == "recsys_init"
     assert init_row["data"] == {"recsys_type": "twitter_tfidf", "like_trace_window": 3}
 
@@ -285,7 +285,7 @@ def test_recsys_diagnostics_stay_out_of_the_committed_action_log(
     with caplog.at_level(logging.DEBUG):
         component.update(step=0, agents=[])  # nobody active: skipped
     component.update(step=1, agents=[])
-    labels = {row["label"] for row in twitter.action_logger.rows}
+    labels = {row["label"] for row in twitter.recorder.action_logger.rows}
     assert not {label for label in labels if label.startswith("recsys_update_")}
     assert "recsys_reinit_after_restore" not in labels
     assert "update_skipped" in caplog.text
@@ -297,7 +297,7 @@ def test_recsys_diagnostics_stay_out_of_the_committed_action_log(
 
 
 def test_text_filter_reads_each_backends_declared_text_fields() -> None:
-    app = MessagingApp()
+    app = recorded(MessagingApp())
     app.initialize(["Ada", "Bo"])
     app.invoke_action_detailed(
         "send_message", {"agent_name": "Ada", "recipient": "Bo", "text": "Vaccines"}
@@ -319,7 +319,7 @@ def test_a_backend_declaring_no_text_fields_never_matches_text() -> None:
             """Say something."""
             return text
 
-    app = _Plain()
+    app = recorded(_Plain())
     app.invoke_action_detailed("say", {"agent_name": "Ada", "text": "vaccine"})
     assert app.count_committed_events() == 1
     assert app.count_committed_events(text_contains_any=["vaccine"]) == 0
@@ -361,29 +361,29 @@ _GENERIC_SLOTS = {
 }
 
 
-def test_custom_mode_resolve_default_follows_the_backend_capability(twitter: Any) -> None:
-    generic = ComponentGameMaster(
-        name="gm", backend=_Counter(), backend_type="counter", components=_GENERIC_SLOTS
-    )
-    assert isinstance(generic.resolve_component, GenericActionResolveComponent)
-    social = ComponentGameMaster(
-        name="gm", backend=twitter, backend_type="twitter_like", components=_GENERIC_SLOTS
-    )
-    assert isinstance(social.resolve_component, ParsedActionResolveComponent)
+def test_the_resolve_default_is_backend_neutral(twitter: Any) -> None:
+    for backend, backend_type in ((_Counter(), "counter"), (twitter, "twitter_like")):
+        gm = ComponentGameMaster(
+            name="gm", backend=backend, backend_type=backend_type, components=_GENERIC_SLOTS
+        )
+        assert isinstance(gm.resolve_component, GenericActionResolveComponent)
 
 
 def test_a_text_resolver_gm_executes_typed_tool_calls(twitter: Any) -> None:
     """Seed posts and injected actions are typed calls; a text resolver must not drop them."""
     gm = ComponentGameMaster(
-        name="gm", backend=twitter, backend_type="twitter_like", components=_GENERIC_SLOTS
+        name="gm",
+        backend=twitter,
+        backend_type="twitter_like",
+        components={**_GENERIC_SLOTS, "resolve": {"built_in": "parsed_action"}},
     )
     assert isinstance(gm.resolve_component, ParsedActionResolveComponent)
     gm.resolve_action("Alice", ActionOutput.from_tool_calls([twitter.post_action("Alice", "hi")]))
     assert twitter.count_committed_events(labels=["post"], agent="Alice") == 1
 
 
-def test_parsed_action_on_a_non_social_backend_names_the_generic_choices() -> None:
-    with pytest.raises(TypeError, match=r"generic_action or tool_calling"):
+def test_parsed_action_on_a_non_social_backend_names_what_it_lacks() -> None:
+    with pytest.raises(TypeError, match=r"_Counter is not a SocialBackendApp and lacks"):
         ComponentGameMaster(
             name="gm",
             backend=_Counter(),
@@ -398,7 +398,7 @@ def test_the_documented_custom_verb_example_runs() -> None:
     assert block is not None
     namespace: dict[str, Any] = {}
     exec(textwrap.dedent(block.group(1)), namespace)
-    board = namespace["Board"]()
+    board = recorded(namespace["Board"]())
     assert board.parse_and_resolve_action("Ada", {"action_type": "upvote", "target_id": "3"}) == (
         ActionResult("Ada liked post 3", committed=True)
     )
@@ -419,7 +419,7 @@ def test_the_gm_stamps_its_resolvers_action_format_into_the_action_spec(twitter:
         name="gm",
         backend=twitter,
         backend_type="twitter_like",
-        components=_GENERIC_SLOTS,
+        components={**_GENERIC_SLOTS, "resolve": {"built_in": "parsed_action"}},
         action_prompt_template="Act, {name}.",
     )
     assert social.action_prompt("Alice").extra_args[ACTION_FORMAT_KEY] == (
@@ -450,9 +450,9 @@ def test_an_overridden_custom_mode_dispatcher_runs_under_the_state_lock() -> Non
 
 def test_bio_updates_match_the_committed_text_filter(tmp_path: Any) -> None:
     """``new_bio`` is declared authored text (``profile.text``), as it was pre-wave-2."""
-    twitter = TwitterLikeApp(db_path=str(tmp_path / "t.db"))
-    reddit = RedditLikeApp(db_path=str(tmp_path / "r.db"))
-    mastodon = SocialNetworkApp()
+    twitter = recorded(TwitterLikeApp(db_path=str(tmp_path / "t.db")))
+    reddit = recorded(RedditLikeApp(db_path=str(tmp_path / "r.db")))
+    mastodon = recorded(SocialNetworkApp())
     try:
         for app in (twitter, reddit, mastodon):
             app.setup_social_state(
@@ -493,7 +493,7 @@ def test_platform_init_recsys_forwards_options_to_a_kwargs_platform() -> None:
         def description(self) -> str:
             return ""
 
-    app = _App()
+    app = recorded(_App())
     app._platform = _Platform()
     app.init_recsys("any", depth=3)
     assert received == {"recsys_type": "any", "depth": 3}

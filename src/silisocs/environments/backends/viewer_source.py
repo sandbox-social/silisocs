@@ -103,8 +103,12 @@ def _manifest_game_masters(run_dir: Path) -> list[dict[str, Any]]:
 
 
 def _find_run_dir(database: Path) -> Path:
-    """The nearest ancestor holding ``run_manifest.json`` (per-GM layouts nest one level)."""
-    for folder in (database.parent, database.parent.parent):
+    """The nearest ancestor holding ``run_manifest.json``.
+
+    Per-GM layouts nest a database one level below the run, and a GM with several
+    backends nests each one level further.
+    """
+    for folder in (database.parent, database.parent.parent, database.parent.parent.parent):
         if (folder / _RUN_MANIFEST).is_file():
             return folder
     return database.parent

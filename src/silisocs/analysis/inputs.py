@@ -11,6 +11,7 @@ from typing import Any, cast, overload
 from silisocs.evaluations import content_refs
 from silisocs.evaluations.content_refs import ContentRef
 from silisocs.evaluations.normalize import is_agent_event
+from silisocs.evaluations.run_artifact import RunArtifact
 from silisocs.evaluations.vocabulary import EventSemantics
 
 _UNSET = object()
@@ -34,6 +35,16 @@ class Event:
     tags: tuple[str, ...]
     _semantics: EventSemantics = field(repr=False, compare=False)
     is_agent: bool = True
+    # The backend whose ids ``data`` holds (``content_refs.id_space``).
+    id_space: str = ""
+
+    def in_backend(self, wanted: str) -> bool:
+        """Whether this event is in Environment ``wanted`` (a ``backend_select`` value).
+
+        ``wanted`` is a backend type or, when two backends share one, a run-record
+        name (``<gm>`` / ``<gm>.<backend>``); empty means every backend.
+        """
+        return not wanted or wanted in (self.backend_type, self._space)
 
     def field(self, name: str) -> Any:
         """Resolve a semantic field from this event's backend payload."""
@@ -43,16 +54,36 @@ class Event:
         """Return action labels assigned to a semantic tag."""
         return self._semantics.labels(name)
 
+    @property
+    def _space(self) -> str:
+        return self.id_space or self.backend_type
+
     def created_ref(self) -> ContentRef | None:
         """The namespaced content this root/reply event created (see ``content_refs``)."""
-        return content_refs.created_ref(self._semantics, self.backend_type, self.label, self.data)
+        return content_refs.created_ref(self._semantics, self._space, self.label, self.data)
 
     def engaged_refs(self) -> tuple[ContentRef, ...]:
         """Candidate refs for the content this reply answers or reaction targets.
 
         :meth:`ContentIndex.engaged` resolves them against the run's content.
         """
-        return content_refs.engaged_refs(self._semantics, self.backend_type, self.label, self.data)
+        return content_refs.engaged_refs(self._semantics, self._space, self.label, self.data)
+
+
+def backend_choices(artifact: Any) -> list[str]:
+    """Return the run's backends as an Environment control offers them.
+
+    Their types, unless two backends share one (two feeds of one game master, or
+    two arms' game masters): then each backend's run-record name (``<gm>`` or
+    ``<gm>.<backend>``, the rows' ``content_refs.id_space``), so each can be chosen.
+    """
+    if not isinstance(artifact, RunArtifact):
+        return []
+    records = [gm for gm in artifact.game_masters if gm.backend_type]
+    types = [gm.backend_type for gm in records]
+    if len(set(types)) == len(types):
+        return types
+    return [gm.name for gm in records]
 
 
 def _key_value(event: Event, key: str | Callable[[Event], Hashable]) -> Hashable:
@@ -191,6 +222,7 @@ def event_frame(artifact: Any) -> EventFrame:
                 tags=semantics.tags_of(label),
                 _semantics=semantics,
                 is_agent=is_agent_event(row),
+                id_space=content_refs.id_space(row),
             )
         )
     frame = EventFrame(events)

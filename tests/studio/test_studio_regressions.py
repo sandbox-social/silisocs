@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytest.importorskip("fastapi")
 
@@ -244,3 +245,20 @@ def test_connected_repositories_never_shadow_installed_packages(tmp_path):
     finally:
         catalog.remove(source.id)
     assert str(project) not in sys.path
+
+
+def test_preflight_refuses_a_backend_beside_backends() -> None:
+    from silisocs.studio.preflight import preflight_payload
+
+    env = {"gm": {"backend": {"type": "twitter_like"}, "backends": {"dm": {"type": "messaging"}}}}
+    report = preflight_payload({"env.yaml": yaml.safe_dump(env)})
+    assert not report["ok"]
+    assert any(
+        item["path"] == "env.gm.backend" and "either backend or backends" in item["message"]
+        for item in report["findings"]
+    )
+    env["gm"]["backend"] = None
+    assert not any(
+        "either backend or backends" in item["message"]
+        for item in preflight_payload({"env.yaml": yaml.safe_dump(env)})["findings"]
+    )

@@ -68,6 +68,48 @@ def _slots(job: Job) -> int:
     return max(1, int(job.command.get("slots", 1)))
 
 
+def _section(node: Any, *keys: str) -> dict[str, Any]:
+    """The mapping at ``keys`` under ``node``, or ``{}`` when any level is not a mapping."""
+    for key in keys:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _declared_targets(output_dir: Path) -> tuple[set[str], set[str]]:
+    """The game-master and flow names a run's effective config declares.
+
+    Empty means "not statically known" (a custom step strategy, an unreadable
+    config): the run then checks that target itself.
+    """
+    try:
+        cfg = yaml.safe_load((output_dir / "effective_config.yaml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return set(), set()
+    gms = [
+        gm
+        for gm in _section(cfg, "env", "gm_orchestration").get("gms") or []
+        if isinstance(gm, dict)
+    ]
+    if gms:
+        gm_names = {str(gm.get("gm_name") or gm.get("name")) for gm in gms}
+    else:
+        name = _section(cfg, "env", "gm").get("name")
+        gm_names = {str(name)} if name else set()
+    classes = _section(cfg, "agents", "persona_pipeline", "classes")
+    flows = {
+        str(spec["flow_tag"])
+        for spec in classes.values()
+        if isinstance(spec, dict) and spec.get("flow_tag")
+    }
+    step = _section(cfg, "sim", "engine", "step")
+    params = _section(step, "params")
+    flows.update(str(flow) for flow in params.get("flow_order") or [])
+    flows.update(str(flow) for flow in _section(params, "agent_to_flow").values())
+    if step.get("class_path"):
+        flows = set()  # A custom strategy's flows are its own.
+    return gm_names, flows
+
+
 def _child_environment() -> dict[str, str]:
     """Studio's environment minus its own control-plane secret."""
     return {key: value for key, value in os.environ.items() if key != "STUDIO_AUTH_TOKEN"}
@@ -377,6 +419,46 @@ class JobManager:
         else:
             raise ValueError("control requires 'target' or 'stopped'")
         return {"job": job_id, **state}
+
+    def intervene(self, job_id: str, action: Any) -> dict[str, Any]:
+        """Queue one intervention action for a live interactive run's next step boundary.
+
+        The action is checked here only structurally (its kind, its keys, and the
+        game masters and flows the run's effective config declares); the run
+        checks it against its live state when it takes the request, applies it,
+        and reports ``intervention_applied`` / ``intervention_rejected`` in its run
+        events. Returns the request and when it applies: the held episode when the
+        run is paused, else the next step boundary.
+        """
+        job = self.store.get(job_id)  # raises KeyError -> 404 at the route
+        if not job.control_path:
+            raise ValueError("Job is not interactive")
+        if job.status != "running" or not job.output_dir:
+            raise ValueError(f"Job is {job.status}; interventions only apply to a running run")
+        if not isinstance(action, Mapping):
+            raise ValueError("intervene requires an 'action' mapping with a 'kind'")
+        # Lazy, like control(): the engine tree is not paid for on Studio's bind path.
+        from silisocs.simulation_engines.control import (  # noqa: PLC0415
+            write_intervention_request,
+        )
+        from silisocs.simulation_engines.interventions.schedule import (  # noqa: PLC0415
+            validate_intervention_action,
+        )
+
+        gm_names, flow_names = _declared_targets(Path(job.output_dir))
+        validate_intervention_action(dict(action), gm_names=gm_names, flow_names=flow_names)
+        request = write_intervention_request(job.output_dir, dict(action))
+        held = last_run_event(job.output_dir)
+        step = (
+            held.get("step")
+            if held is not None and held.get("kind") == "held" and _written_by_this_job(held, job)
+            else None
+        )
+        return {
+            "job": job_id,
+            "request": request,
+            "applies_at": step if isinstance(step, int) else "next step boundary",
+        }
 
     def reconcile(self) -> None:
         """Heal persisted running jobs after a Studio restart."""

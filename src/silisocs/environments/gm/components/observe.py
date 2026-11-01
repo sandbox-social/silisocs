@@ -102,9 +102,20 @@ class EpisodeObservation(ObservationComponent):
         return "" if self._episode_observation_flows else episode_observation(self._backend)
 
 
+class NoObservation(ObservationComponent):
+    """An empty observation (a compose part leaving one backend unshown on purpose)."""
+
+    read_only = True
+
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        del agent_name, flow
+        return ""
+
+
 __all__ = [
     "AppObservationComponent",
     "EpisodeObservation",
+    "NoObservation",
     "ObservationComponent",
     "episode_observation",
 ]

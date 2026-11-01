@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from silisocs.environments.backends.public_goods.app import PublicGoodsApp
+from tests._game_master import recorded
 
 
 class _Logger:
@@ -17,9 +18,8 @@ class _Logger:
 
 
 def _app(**kwargs) -> PublicGoodsApp:
-    app = PublicGoodsApp(**kwargs)
+    app = recorded(PublicGoodsApp(**kwargs), action_logger=_Logger())
     app.initialize(agent_names=["Alex", "Blair", "Casey", "Devon"])
-    app.action_logger = _Logger()
     return app
 
 
@@ -77,7 +77,7 @@ def test_public_goods_update_resolves_round_and_pays_out() -> None:
     _contribute(app, "Casey", 10)
     _contribute(app, "Devon", 10)
     # update at the start of the next step resolves the finished round.
-    app.action_logger.episode_idx = 1
+    app.recorder.set_episode(1)
     app.update(step=1, agent_names=["Alex", "Blair", "Casey", "Devon"])
 
     result = app._results[0]
@@ -95,7 +95,7 @@ def test_public_goods_observation_shows_resolved_history() -> None:
     _contribute(app, "Blair", 0)
     _contribute(app, "Casey", 10)
     _contribute(app, "Devon", 10)
-    app.action_logger.episode_idx = 1
+    app.recorder.set_episode(1)
     app.update(step=1, agent_names=["Alex", "Blair", "Casey", "Devon"])
 
     observation = app.observe("Blair", step=1)
@@ -137,13 +137,13 @@ def test_public_goods_checkpoint_restores_game_state() -> None:
     _contribute(app, "Blair", 0)
     _contribute(app, "Casey", 10)
     _contribute(app, "Devon", 10)
-    app.action_logger.episode_idx = 1
+    app.recorder.set_episode(1)
     app.update(step=1, agent_names=["Alex", "Blair", "Casey", "Devon"])
     _contribute(app, "Alex", 5)  # a buffered, unresolved round-1 choice
 
-    restored = PublicGoodsApp(endowment=20, multiplier=1.6)
-    restored.action_logger = _Logger()
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(PublicGoodsApp(endowment=20, multiplier=1.6), action_logger=_Logger())
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
 
     assert restored._cumulative == app._cumulative
     assert restored._results[0]["pool"] == 40.0
@@ -154,13 +154,13 @@ def test_public_goods_checkpoint_round_trips_committed_events_mirror() -> None:
     app = _app(endowment=20, multiplier=1.6)
     _contribute(app, "Alex", 20)
     _contribute(app, "Blair", 5)
-    app.action_logger.episode_idx = 1
+    app.recorder.set_episode(1)
     app.update(step=1, agent_names=["Alex", "Blair", "Casey", "Devon"])
     expected = app.count_committed_events()
     assert expected > 0
 
-    restored = PublicGoodsApp(endowment=20, multiplier=1.6)
-    restored.action_logger = _Logger()
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(PublicGoodsApp(endowment=20, multiplier=1.6), action_logger=_Logger())
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

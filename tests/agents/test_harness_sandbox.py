@@ -36,6 +36,7 @@ from silisocs.agents.harness.sandbox import (
 )
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.runtime.language_models import NoLanguageModel
+from tests._game_master import bridge_over, recorded
 
 _REPO = Path(__file__).resolve().parents[2]
 _FAKE_CLI = _REPO / "tests" / "agents" / "_fake_harness_cli.py"
@@ -51,9 +52,9 @@ class _Log:
 
 @pytest.fixture
 def backend(tmp_path: Path) -> Iterator[TwitterLikeApp]:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
-    app.action_logger = _Log()
+    recorded(app, action_logger=_Log())
     yield app
     app.shutdown()
 
@@ -87,7 +88,7 @@ def _calls(fake_dir: Path) -> list[dict[str, Any]]:
 
 
 def _turn(agent: Any, backend: TwitterLikeApp) -> tuple[Any, ToolSurface]:
-    surface = ToolSurface(backend=backend, agent_name=agent.name)
+    surface = bridge_over(backend, agent.name)
     request = HarnessTurnRequest(agent_name=agent.name, prompt="What now?", surface=surface)
     return agent.adapter.run_turn(request), surface
 
@@ -465,3 +466,33 @@ def test_claude_declares_what_it_needs_in_a_sandbox() -> None:
     assert codex.credential_paths == ("~/.codex/auth.json",) and "CODEX_HOME" in codex.env
     # McpToolServer is imported for the type of the fixture; keep the import used.
     assert McpToolServer is not None
+
+
+def test_bwrap_binds_a_symlinked_path_at_its_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlinked bind (a linked virtualenv) is bound at its target.
+
+    bwrap cannot mount onto a symlink; the link is recreated when the private home
+    hides it.
+    """
+    home = tmp_path / "home"
+    target = tmp_path / "venvs" / "project"
+    target.mkdir(parents=True)
+    link = home / "project" / ".venv"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    monkeypatch.setenv("HOME", str(home))
+
+    argv = BwrapSandbox(ro_binds=[str(link)]).wrap(
+        ["cli"],
+        agent="A",
+        workspace=tmp_path / "ws",
+        profile=SandboxProfile(executable="definitely-not-installed"),
+        mcp_url="",
+    )
+
+    joined = " ".join(argv)
+    assert f"--ro-bind {target} {target}" in joined
+    assert f"--symlink {target} {link}" in joined
+    assert f"--ro-bind {link} {link}" not in joined

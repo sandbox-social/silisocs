@@ -17,6 +17,7 @@ from silisocs.environments.backends.social.app import CustomVerb, SocialBackendA
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.gm.components.resolve import ToolCallingResolveComponent
 from silisocs.simulation_engines.interventions import InterventionSchedule
+from tests._game_master import recorded
 
 
 class _Agent:
@@ -25,11 +26,12 @@ class _Agent:
 
 
 class _GM:
-    """The slice of a game master an injection touches: backend + resolve."""
+    """The slice of a game master an injection touches: backend, recorder, resolve."""
 
     def __init__(self, backend: Any, backend_type: str) -> None:
         self.name = "social"
-        self.backend = backend
+        self.backend = recorded(backend)
+        self.recorder = self.backend.recorder
         self.backend_type = backend_type
         self._resolve = ToolCallingResolveComponent(backend=backend)
 
@@ -58,7 +60,7 @@ def _inject(gm: _GM, author: str, text: str, agents: list[str]) -> None:
 @pytest.fixture(params=["twitter_like", "reddit_like"])
 def social_gm(request: pytest.FixtureRequest, tmp_path: Any) -> Any:
     app_cls = TwitterLikeApp if request.param == "twitter_like" else RedditLikeApp
-    app = app_cls(db_path=str(tmp_path / "social.db"))
+    app = recorded(app_cls(db_path=str(tmp_path / "social.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
     yield _GM(app, request.param)
     app.shutdown()
@@ -172,7 +174,7 @@ def test_a_non_agent_author_is_warned_about_before_the_run(
 
 
 def _reddit_with_default(tmp_path: Any) -> RedditLikeApp:
-    app = RedditLikeApp(db_path=str(tmp_path / "reddit.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "reddit.db")))
     app.setup_social_state(
         agent_names=["Alice"],
         following_graph={},

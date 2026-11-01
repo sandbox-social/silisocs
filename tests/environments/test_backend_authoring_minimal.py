@@ -29,6 +29,7 @@ from silisocs.environments.gm.components.observe import AppObservationComponent
 from silisocs.environments.gm.components.social_media.observe import TimelineMakeObservation
 from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from tests._game_master import recorded
 
 _DOCS = Path(__file__).resolve().parents[2] / "docs" / "backends.md"
 
@@ -74,8 +75,7 @@ class _Logger:
 
 def test_minimal_custom_backend_end_to_end() -> None:
     metrics = SimMetricsCollector.reset()
-    app = Counter()
-    app.action_logger = _Logger()
+    app = recorded(Counter(), action_logger=_Logger())
     app.initialize(["Ada"])
 
     # An omitted optional argument gets the method's own default (1), not None.
@@ -86,7 +86,7 @@ def test_minimal_custom_backend_end_to_end() -> None:
     committed, message = app.invoke_action_detailed("add", {"agent_name": "Ada", "amount": -1})
     assert committed is False and "amount must be positive" in message
     assert metrics.counter("backend_action_errors") == 0
-    assert [row["label"] for row in app.action_logger.rows] == ["add", "add"]
+    assert [row["label"] for row in app.recorder.action_logger.rows] == ["add", "add"]
 
     component = AppObservationComponent(backend=app)
     assert component.make_observation("Ada") == "Ada: 3"
@@ -119,12 +119,11 @@ def test_factory_keeps_backend_default_description() -> None:
 
 
 def test_replaying_updates_the_mirror_without_writing_the_log() -> None:
-    app = Counter()
-    app.action_logger = _Logger()
+    app = recorded(Counter(), action_logger=_Logger())
     app.initialize(["Ada"])
     with app.replaying(3):
         app.invoke_action_detailed("add", {"agent_name": "Ada"})
-    assert app.action_logger.rows == []
+    assert app.recorder.action_logger.rows == []
     [event] = app.iter_committed_events()
     assert event["episode"] == 3
 
@@ -143,7 +142,7 @@ def test_generic_observe_is_serialized_with_actions() -> None:
 
 
 def _race_errors() -> list[BaseException]:
-    app = ResourceMarketApp(initial_inventory={"food": 10**6})
+    app = recorded(ResourceMarketApp(initial_inventory={"food": 10**6}))
     app.initialize(["a", "b"])
     component = AppObservationComponent(backend=app)
     errors: list[BaseException] = []
@@ -177,7 +176,7 @@ def test_the_backend_guide_example_runs_verbatim() -> None:
     assert block is not None
     namespace: dict[str, Any] = {}
     exec(textwrap.dedent(block.group(1)), namespace)
-    app = namespace["YourBackendApp"]()
+    app = recorded(namespace["YourBackendApp"]())
     app.initialize(["Ada"])
     assert app.invoke_action_detailed("act", {"agent_name": "Ada", "value": 2})[0] is True
     assert app.invoke_action_detailed("act", {"agent_name": "Ada", "value": 0})[0] is False
@@ -203,7 +202,7 @@ class _Fragile(BackendApp):
 
 def test_value_error_subclasses_are_bugs_not_rejections() -> None:
     metrics = SimMetricsCollector.reset()
-    committed, _ = _Fragile().invoke_action_detailed("parse", {"agent_name": "Ada"})
+    committed, _ = recorded(_Fragile()).invoke_action_detailed("parse", {"agent_name": "Ada"})
     assert committed is False
     assert metrics.counter("backend_action_errors") == 1  # JSONDecodeError is counted
 
@@ -212,7 +211,7 @@ def test_committed_log_order_matches_state_order() -> None:
     previous = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
-        app = Counter()
+        app = recorded(Counter())
         app.initialize([f"a{i}" for i in range(32)])
         with ThreadPoolExecutor(32) as pool:
             list(
@@ -289,7 +288,7 @@ class _LockCheckingBackend(SocialBackendApp):
 
 
 def test_custom_mode_and_timeline_observe_run_under_the_state_lock() -> None:
-    backend = _LockCheckingBackend()
+    backend = recorded(_LockCheckingBackend())
     backend.held = []
     result = ParsedActionResolveComponent(backend=backend).resolve(
         active_agent="Ada", action="ACTION TYPE: POST\nTARGET ID:\nCONTENT: hi\n"
@@ -311,8 +310,6 @@ def test_backend_app_body_is_the_authoring_contract() -> None:
         "shutdown",
         "get_state",
         "set_state",
-        "checkpoint_state",
-        "restore_checkpoint_state",
         "replay_skipped_labels",
         "finish_action_episode",
         "provides_checkpoint_state",
@@ -321,7 +318,6 @@ def test_backend_app_body_is_the_authoring_contract() -> None:
         "event_semantics",
         "non_replayable_labels",
         "replay_mapper",
-        "default_components",
     }
     own = {name for name in vars(BackendApp) if not name.startswith("__") and name != "_abc_impl"}
     assert own == contract

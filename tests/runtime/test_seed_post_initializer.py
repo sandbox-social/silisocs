@@ -25,6 +25,7 @@ from silisocs.initialization.simulation.seed_posts import (
     build_seed_post_provider,
 )
 from silisocs.runtime.types import ToolCall
+from tests._game_master import recorded
 
 
 class _Agent:
@@ -230,7 +231,7 @@ class _ResolvingGM(_GM):
 
 def test_a_seed_post_the_backend_rejects_fails_loudly() -> None:
     """A seed post has no agent to read the refusal: a rejected post fails the run."""
-    app = _ClosedForPostingApp()
+    app = recorded(_ClosedForPostingApp())
     gm = _ResolvingGM(app)
     with pytest.raises(ValueError, match=r"Seed post for 'A' was rejected: Posting is closed"):
         _seed(SeedPostsSimulationInitializer(seed_post_provider=_Provider()), ["A"], [gm])

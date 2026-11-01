@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
+from tests._game_master import recorded
 
 
 def test_resource_market_listing_and_purchase_updates_state() -> None:
-    app = ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2})
+    app = recorded(ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2}))
     app.initialize(agent_names=["Alice", "Bob"])
 
     listing_result = app.invoke_action_with_kwargs(
@@ -33,16 +34,18 @@ def test_resource_market_listing_and_purchase_updates_state() -> None:
 
 
 def test_resource_market_role_capabilities_and_upkeep_change_state() -> None:
-    app = ResourceMarketApp(
-        initial_cash=10,
-        initial_inventory={"food": 1, "wood": 0},
-        resources=["food", "wood"],
-        production_capabilities={
-            "farmer": {"food": 2},
-            "woodworker": {"wood": 1},
-        },
-        role_needs={"farmer": {"wood": 1}, "woodworker": {"food": 1}},
-        upkeep_interval=1,
+    app = recorded(
+        ResourceMarketApp(
+            initial_cash=10,
+            initial_inventory={"food": 1, "wood": 0},
+            resources=["food", "wood"],
+            production_capabilities={
+                "farmer": {"food": 2},
+                "woodworker": {"wood": 1},
+            },
+            role_needs={"farmer": {"wood": 1}, "woodworker": {"food": 1}},
+            upkeep_interval=1,
+        )
     )
     app.initialize(
         agent_names=["Alice", "Bob"],
@@ -74,7 +77,7 @@ def test_resource_market_role_capabilities_and_upkeep_change_state() -> None:
 
 
 def test_resource_market_can_cancel_open_listing() -> None:
-    app = ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2})
+    app = recorded(ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2}))
     app.initialize(agent_names=["Alice"])
     app.list_resource(agent_name="Alice", resource="food", quantity=1, price=5)
 
@@ -93,7 +96,7 @@ def test_resource_market_can_cancel_open_listing() -> None:
 
 
 def test_resource_market_rejects_invalid_market_actions() -> None:
-    app = ResourceMarketApp(initial_cash=5, initial_inventory={"food": 0})
+    app = recorded(ResourceMarketApp(initial_cash=5, initial_inventory={"food": 0}))
     app.initialize(agent_names=["Alice", "Bob"])
 
     list_result = app.invoke_action_with_kwargs(
@@ -120,7 +123,7 @@ def test_resource_market_rejects_invalid_market_actions() -> None:
 
 
 def test_resource_market_consume_and_finished_actions() -> None:
-    app = ResourceMarketApp(initial_cash=5, initial_inventory={"food": 2})
+    app = recorded(ResourceMarketApp(initial_cash=5, initial_inventory={"food": 2}))
     app.initialize(agent_names=["Alice"])
 
     consume_result = app.invoke_action_with_kwargs(
@@ -138,12 +141,13 @@ def test_resource_market_consume_and_finished_actions() -> None:
 
 
 def test_resource_market_checkpoint_state_restores_world() -> None:
-    app = ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2})
+    app = recorded(ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2}))
     app.initialize(agent_names=["Alice", "Bob"])
     app.list_resource(agent_name="Alice", resource="food", quantity=1, price=7)
 
-    restored = ResourceMarketApp(initial_cash=0, initial_inventory={})
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(ResourceMarketApp(initial_cash=0, initial_inventory={}))
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
 
     assert "Listing 1" in restored.observe("Bob")
     assert "Cash: 20" in restored.observe("Alice")
@@ -153,7 +157,7 @@ def test_resource_market_checkpoint_state_restores_world() -> None:
 def test_resource_market_checkpoint_round_trips_committed_events_mirror() -> None:
     # C13: the snapshot backend must round-trip the committed-events mirror, or after
     # resume count_committed_events returns 0 while action_events.jsonl kept its rows.
-    app = ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2})
+    app = recorded(ResourceMarketApp(initial_cash=20, initial_inventory={"food": 2}))
     app.initialize(agent_names=["Alice", "Bob"])
     app.invoke_action_with_kwargs(
         "LIST_RESOURCE",
@@ -163,7 +167,8 @@ def test_resource_market_checkpoint_round_trips_committed_events_mirror() -> Non
     expected = app.count_committed_events()
     assert expected > 0
 
-    restored = ResourceMarketApp(initial_cash=0, initial_inventory={})
-    restored.restore_checkpoint_state(app.checkpoint_state())
+    restored = recorded(ResourceMarketApp(initial_cash=0, initial_inventory={}))
+    restored.set_state(app.get_state())
+    restored.recorder.restore(app.recorder.state())
     assert restored.count_committed_events() == expected
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())

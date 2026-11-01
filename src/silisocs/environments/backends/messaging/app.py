@@ -42,7 +42,6 @@ _BROADCAST = "*"
 class MessagingApp(BackendApp):
     """Private direct messages plus optional broadcasts between named agents."""
 
-    action_logger: Any = None
     provides_checkpoint_state = True
     supports_checkpoint_branching = True
     app_description: str = "A direct-messaging channel between the participants."

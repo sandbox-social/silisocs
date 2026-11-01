@@ -20,7 +20,11 @@ before, i.e. episodes ``0 .. target-1`` run and the loop then blocks; ``None``
 means "run freely" (bounded only by ``num_steps``).
 
 The control file has one writer (:func:`write_control_file`, used by Studio) beside
-its one reader (:class:`ControlFileController`). When the gate blocks, the loop
+its one reader (:class:`ControlFileController`). A run under the ``control_file``
+controller also takes live intervention requests: :func:`write_intervention_request`
+drops one file per request into ``<output>/interventions.inbox/``, and the run
+applies it at its next episode boundary and records it in
+``<output>/live_interventions.jsonl`` (see ``interventions.schedule``). When the gate blocks, the loop
 emits a ``held`` row (``{"kind": "held", "step": N}``) to ``run_events.jsonl``; the
 next ``step_started`` for that step marks the release.
 """
@@ -28,9 +32,13 @@ next ``step_started`` for that step marks the release.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
+import time
+import uuid
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -38,6 +46,7 @@ import psutil
 
 from silisocs.runtime.class_loading import build_slot, slot_parts
 from silisocs.runtime.io import write_json_atomic
+from silisocs.runtime.io.jsonl_read import iter_jsonl
 
 
 class StepGate:
@@ -187,6 +196,57 @@ def write_control_file(
     control_path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(control_path, command, indent=None)
     return command
+
+
+# A live intervention request is one file in this run-directory folder; the run
+# records each one it applied, in order, in LIVE_INTERVENTIONS_FILE.
+INTERVENTION_INBOX = "interventions.inbox"
+LIVE_INTERVENTIONS_FILE = "live_interventions.jsonl"
+
+
+def write_intervention_request(output_dir: str | Path, action: Mapping[str, Any]) -> dict[str, Any]:
+    """Queue one intervention ``action`` for a running run (the inbox's one writer).
+
+    The request applies at the run's next episode boundary, if its checks pass
+    there; ``run_events.jsonl`` reports ``intervention_applied`` or
+    ``intervention_rejected`` with the returned ``id``. Each request is its own
+    file, written atomically, so requests sent in quick succession all arrive, in
+    order. Structural validation (``interventions.schedule.validate_intervention_action``)
+    is the caller's job. Returns the request.
+    """
+    if not isinstance(action, Mapping) or not str(action.get("kind") or "").strip():
+        raise ValueError("an intervention request is one action: a mapping with a 'kind'.")
+    request = {
+        "id": uuid.uuid4().hex,
+        "action": dict(action),
+        "requested_at": datetime.now(UTC).isoformat(),
+    }
+    inbox = Path(output_dir) / INTERVENTION_INBOX
+    inbox.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(inbox / f"{time.time_ns():020d}-{request['id']}.json", request, indent=None)
+    return request
+
+
+def read_live_interventions(output_dir: str | Path) -> list[dict[str, Any]]:
+    """The live interventions a run applied, in order (its record; ``[]`` when none).
+
+    Each row is ``{"id", "at_step", "action", "applied_at"}``. A torn last line (the
+    run died mid-write, before that action counted as applied) is ignored; a torn
+    line before the end raises.
+    """
+    path = Path(output_dir) / LIVE_INTERVENTIONS_FILE
+    return list(iter_jsonl(path, tolerate_torn_tail=True)) if path.is_file() else []
+
+
+def append_live_intervention(output_dir: str | Path, row: Mapping[str, Any]) -> None:
+    """Append one applied live intervention to the run's record, durably (fsync).
+
+    It is on disk before the step's checkpoint, which may already hold its effect.
+    """
+    with (Path(output_dir) / LIVE_INTERVENTIONS_FILE).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(row)) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 class ControlFileController:

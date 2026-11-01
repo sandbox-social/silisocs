@@ -18,10 +18,10 @@ import pytest
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent
-from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.hermes import HermesAdapter, HermesAgent, _silisocs_action
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.runtime.language_models import OpenAILanguageModel, ScriptedLanguageModel
+from tests._game_master import bridge_over, recorded
 
 
 class _FakeAIAgent:
@@ -55,7 +55,7 @@ class _FakeAIAgent:
 
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice"], following_graph={})
     yield app
     app.shutdown()
@@ -79,7 +79,7 @@ def test_adapter_builds_against_proxy_and_routes_tools(twitter: Any) -> None:
     captured: dict[str, Any] = {}
     adapter = _adapter(captured)
     adapter.bind_model_proxy("http://127.0.0.1:9/v1", "routing-token")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     result = adapter.run_turn(
         HarnessTurnRequest(agent_name="Alice", prompt="Take your turn.", surface=surface)
     )
@@ -98,7 +98,7 @@ def test_adapter_builds_against_proxy_and_routes_tools(twitter: Any) -> None:
 def test_message_lists_available_actions(twitter: Any) -> None:
     adapter = _adapter()
     adapter.bind_model_proxy("http://p/v1", "t")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
     sent = adapter._agent.messages[0]
     assert "silisocs_action" in sent
@@ -108,7 +108,7 @@ def test_message_lists_available_actions(twitter: Any) -> None:
 def test_history_snapshot_and_restore(twitter: Any) -> None:
     adapter = _adapter()
     adapter.bind_model_proxy("http://p/v1", "t")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
     snap = adapter.snapshot()
     assert snap["history"]  # conversation carried forward
@@ -132,7 +132,7 @@ def test_probe_runs_without_tools() -> None:
 def test_probe_sees_history_but_never_keeps_the_exchange(twitter: Any) -> None:
     adapter = _adapter()
     adapter.bind_model_proxy("http://p/v1", "t")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
     history = adapter.snapshot()["history"]
     adapter.run_probe(HarnessProbeRequest(agent_name="Alice", prompt="How do you feel?"))

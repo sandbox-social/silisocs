@@ -15,7 +15,7 @@
     <label><span>Actor</span><input type="search" data-query="actor" value="{{ state.filters.actors|join(', ') }}" placeholder="All actors"></label>
     <label><span>Label</span><input type="search" data-query="label" value="{{ state.filters.labels|join(', ') }}" placeholder="All events"></label>
     <label><span>Tag</span><input type="search" data-query="tag" value="{{ state.filters.tags|join(', ') }}" placeholder="All tags"></label>
-    {% if capabilities.backend_types|length > 1 %}<label><span>Environment</span><select data-query="backend_type"><option value="">All</option>{% for backend in capabilities.backend_types %}<option value="{{ backend }}" {{ 'selected' if backend in state.filters.backend_types }}>{{ backend }}</option>{% endfor %}</select></label>{% endif %}
+    {% if capabilities.environments|length > 1 %}<label><span>Environment</span><select data-query="backend_type"><option value="">All</option>{% for backend in capabilities.environments %}<option value="{{ backend }}" {{ 'selected' if backend in state.filters.backend_types }}>{{ backend }}</option>{% endfor %}</select></label>{% endif %}
     <button class="icon-button" type="button" data-clear-scope title="Clear filters" aria-label="Clear filters"><svg><use href="#icon-undo"/></svg></button>
   </section>
 

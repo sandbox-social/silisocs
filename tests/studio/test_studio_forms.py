@@ -369,6 +369,7 @@ def test_backend_type_change_to_non_social_emits_generic_action() -> None:
     """A non-social backend fills absent slots with generic_action + action_mode generic."""
     files = _files(backend_type="twitter_like")
     files["env.yaml"] = yaml.safe_dump({"gm": {"backend": {"type": "twitter_like"}}})
+    files["sim.yaml"] += "tool_calling:\n  mode: none\n"
 
     composed = compose_files(files, {"env.gm.backend.type": "resource_market"})
 
@@ -377,6 +378,16 @@ def test_backend_type_change_to_non_social_emits_generic_action() -> None:
     assert components["resolve"]["built_in"] == "generic_action"
     assert components["observe"]["built_in"] == "app_observation"
     assert yaml.safe_load(composed["sim.yaml"])["action_mode"] == "generic"
+
+
+def test_a_draft_without_a_tool_calling_mode_gets_the_packaged_default_resolve() -> None:
+    """No mode in sim.yaml runs with the packaged ``single``: the resolve must consume it."""
+    files = _files(backend_type="twitter_like")
+
+    composed = compose_files(files, {"env.gm.backend.type": "resource_market"})
+
+    env = yaml.safe_load(composed["env.yaml"])
+    assert env["gm"]["components"]["resolve"]["built_in"] == "tool_calling"
 
 
 def test_backend_type_change_with_null_components_does_not_raise() -> None:
@@ -389,7 +400,7 @@ def test_backend_type_change_with_null_components_does_not_raise() -> None:
     composed = compose_files(files, {"env.gm.backend.type": "resource_market"})
 
     env = yaml.safe_load(composed["env.yaml"])
-    assert env["gm"]["components"]["resolve"]["built_in"] == "generic_action"
+    assert env["gm"]["components"]["resolve"]["built_in"] == "tool_calling"
 
 
 def test_preflight_resolves_named_world_group_file() -> None:
@@ -493,6 +504,8 @@ def test_preflight_uses_the_real_fixed_count_default() -> None:
 _OPTIONAL_FORM_KEYS = frozenset(
     {
         "env.gm_orchestration",  # multi-GM is opt-in
+        "env.gm.backends",  # several backends are opt-in
+        "world.interventions",
         "eval.probes.enabled",
         "eval.probes.deployment",
         "eval.probes.probes",

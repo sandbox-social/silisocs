@@ -142,12 +142,11 @@ Three bases, in order of how much they give you:
   `reddit_like` take this route.
 
 Checkpoint and episode contract for every backend: `get_state()`/`set_state()`
-cover the backend's OWN state; the runtime calls the non-overridable
-`checkpoint_state()`/`restore_checkpoint_state()`, which add the committed-events
-mirror around them. The engine stamps the episode with
-`backend.set_episode_index(step)` (over the loggers named in `episode_loggers`);
-read it with `current_episode()` / `episode_index`. A commit point outside an
-`@app_action` call logs with `log_event(source_user, label, data)`.
+cover the backend's OWN state. The game master records what happens: its
+`EventRecorder` holds the logs, the episode clock (stamped by the engine) and the
+committed events, which it checkpoints itself. A backend reads the episode with
+`current_episode()` and reports a commit point outside an `@app_action` call with
+`log_event(source_user, label, data)`. A backend no game master owns cannot act.
 
 Custom app config:
 
@@ -181,9 +180,11 @@ the same public methods and routes component slots by agent flow:
 - `resolve_action(agent_name, action)`: dispatches typed `ActionOutput`. A
   harness turn's `harness_turn` payload is recorded here before any resolve
   component is called.
-- `set_component_params(params, *, role=None)`: retunes components mid-run
-  through their declared `runtime_tunable` names; returns the names applied (the
-  `set_component_params` intervention goes through it).
+- `set_component_params(params, *, role=None, backend=None, dry_run=False)`:
+  retunes components mid-run through their declared `runtime_tunable` names;
+  returns the names applied (the `set_component_params` intervention goes through
+  it). Every component checks the values first (`check_params`), so a refused
+  value changes nothing; `dry_run` only checks (scheduled retunes, before step 0).
 - `rebuild_component(role_key, slot_cfg)`: hot-swaps one stateless component.
 - `update(step, agents, context)`: runs pre-turn environment updates.
 - `initialize(agents, context)`: initializes backend/app state through the

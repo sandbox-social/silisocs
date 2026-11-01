@@ -13,7 +13,7 @@
   'jobApi': '/api/jobs/' ~ job.id,
   'stream': '/api/jobs/' ~ job.id ~ '/stream?log_offset=' ~ log_offset,
   'stopUrl': '/api/jobs/' ~ job.id ~ '/stop',
-  'control': {'url': '/api/jobs/' ~ job.id ~ '/control'}
+  'control': {'url': '/api/jobs/' ~ job.id ~ '/control', 'interveneUrl': '/api/jobs/' ~ job.id ~ '/intervene'}
     if (interactive and job.status in ('queued', 'running')) else none,
 }|tojson }}</script>
 <script src="{{ asset('runs.js') }}"></script>

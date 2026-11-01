@@ -29,7 +29,7 @@ class _SetComponentParams(InterventionHandler):
 
     kind = "set_component_params"
     persistent = True
-    allowed_keys = frozenset({"params", "gm"})
+    allowed_keys = frozenset({"params", "gm", "backend"})
 
     def validate(
         self,
@@ -43,14 +43,27 @@ class _SetComponentParams(InterventionHandler):
             raise ValueError("set_component_params requires a non-empty 'params' mapping.")
         validate_gm_target(action, gm_names)
 
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._retune(action, ctx, dry_run=True)
+
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._retune(action, ctx, dry_run=False)
+
+    def _retune(
+        self, action: Mapping[str, Any], ctx: InterventionContext, *, dry_run: bool
+    ) -> None:
         gm = resolve_gm(action, ctx)
         params = dict(action["params"])
-        missing = sorted(set(params) - apply_component_params(gm, params, kind=self.kind))
+        backend = action.get("backend")
+        applied = apply_component_params(
+            gm, params, kind=self.kind, backend=backend, dry_run=dry_run
+        )
+        missing = sorted(set(params) - applied)
         if missing:
+            on = f" running on backend '{backend}'" if backend else ""
             raise ValueError(
                 f"set_component_params: no component of game master "
-                f"'{getattr(gm, 'name', '')}' accepts parameter(s) {missing}; components "
+                f"'{getattr(gm, 'name', '')}'{on} accepts parameter(s) {missing}; components "
                 "declare mid-run tunables via 'runtime_tunable'."
             )
 
@@ -61,7 +74,7 @@ class _SetRecsys(InterventionHandler):
 
     kind = "set_recsys"
     persistent = True
-    allowed_keys = frozenset({"recsys_type", "gm"})
+    allowed_keys = frozenset({"recsys_type", "gm", "backend"})
 
     def validate(
         self,
@@ -74,13 +87,23 @@ class _SetRecsys(InterventionHandler):
             raise ValueError("set_recsys requires a non-empty 'recsys_type'.")
         validate_gm_target(action, gm_names)
 
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._retune(action, ctx, dry_run=True)
+
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._retune(action, ctx, dry_run=False)
+
+    def _retune(
+        self, action: Mapping[str, Any], ctx: InterventionContext, *, dry_run: bool
+    ) -> None:
         gm = resolve_gm(action, ctx)
-        recsys_type = str(action["recsys_type"]).strip()
-        if not apply_component_params(gm, {"recsys_type": recsys_type}, kind=self.kind):
+        backend = action.get("backend")
+        params = {"recsys_type": str(action["recsys_type"]).strip()}
+        if not apply_component_params(gm, params, kind=self.kind, backend=backend, dry_run=dry_run):
+            on = f" running on backend '{backend}'" if backend else ""
             raise ValueError(
                 f"set_recsys: game master '{getattr(gm, 'name', '')}' has no recsys-aware "
-                "components (none accepts a 'recsys_type' runtime parameter)."
+                f"components{on} (none accepts a 'recsys_type' runtime parameter)."
             )
 
 
@@ -99,6 +122,7 @@ class _SwapComponent(InterventionHandler):
 
     kind = "swap_component"
     persistent = True
+    rebuilds_components = True
     allowed_keys = frozenset({"role", "slot", "gm"})
 
     def validate(

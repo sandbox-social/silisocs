@@ -10,11 +10,11 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from types import MappingProxyType
 from typing import Any, ClassVar
 
 from silisocs.environments.backends.base import ActionResult, BackendApp
 from silisocs.environments.backends.social.identity import username_for, username_mapping
+from silisocs.environments.backends.social.network import generate_follow_network
 from silisocs.environments.backends.social.sqlite_engine import SqliteSocialEngineBase
 from silisocs.environments.backends.sqlite_state import (
     SQLITE_SNAPSHOT_KEY,
@@ -79,11 +79,6 @@ class SocialBackendApp(BackendApp):
     :class:`PlatformBackedSocialApp` instead of re-writing it (twitter_like,
     reddit_like).
     """
-
-    # Social timelines and the ACTION TYPE / TARGET ID / CONTENT custom grammar.
-    default_components: ClassVar[Mapping[str, str]] = MappingProxyType(
-        {"observe": "timeline_every_turn", "resolve": "parsed_action"}
-    )
 
     # ``initialize`` is the setup summary (setup redoes it on resume); the recsys
     # rows are diagnostics older runs logged before they left the action log.
@@ -258,6 +253,35 @@ class SocialBackendApp(BackendApp):
         """Set up social users and relationships for this backend."""
         del agent_names, sim_roles, graph_config, following_graph, agent_bios
         raise NotImplementedError(f"{type(self).__name__} does not implement social state setup.")
+
+    def initialize(self, agent_names: list[str], **kwargs: Any) -> None:
+        """Accounts for every agent, in the default follow network (``app_initialize``).
+
+        The ``social_media`` initializer is the configurable one (graph, roles, bios).
+        """
+        names, sim_roles = list(agent_names), dict(kwargs.get("sim_roles") or {})
+        self.setup_social_state(
+            agent_names=names,
+            sim_roles=sim_roles,
+            following_graph=generate_follow_network(names, sim_roles, {}),
+        )
+
+    def observe(
+        self,
+        actor_name: str,
+        *,
+        step: int | None = None,
+        flow_tag: str = "default",
+        limit: int = 10,
+    ) -> str:
+        """The actor's follower-chronological timeline (``app_observation``).
+
+        ``timeline_every_turn`` is the configurable one (timeline modes, recommenders,
+        exposure logging).
+        """
+        del step, flow_tag
+        timeline = self.get_timeline_mode("follower_chronological", actor_name, limit)
+        return self.format_timeline_for_observation(timeline)
 
     def get_timeline(self, user_name: str, limit: int = 10) -> list[dict]:
         """Return raw timeline data for a user."""

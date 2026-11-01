@@ -92,8 +92,42 @@ def _merge_conf_dir(cfg: DictConfig, conf_dir: Path, world_variant: str) -> Dict
         if not file_path.is_file():
             continue
         loaded = _load_group_mapping(file_path)
+        _drop_replaced_slot_params(cfg.get(group), loaded)
         cfg = cast(DictConfig, OmegaConf.merge(cfg, OmegaConf.create({group: loaded})))
     return cfg
+
+
+def _drop_replaced_slot_params(base: Any, override: dict[str, Any]) -> None:
+    """Clear ``params`` of each slot in ``base`` that ``override`` points at another class.
+
+    A slot's ``params`` are its class's constructor arguments, so a scenario file
+    that changes a slot's ``built_in`` / ``class_path`` (e.g. the base env's social
+    initializer to a ``compose``) starts from that class's own params instead of
+    merging over the old class's, which it would refuse.
+    """
+    if not isinstance(base, DictConfig):
+        return
+    for key, value in override.items():
+        node = base.get(key) if key in base else None
+        if not isinstance(value, dict) or not isinstance(node, DictConfig):
+            continue
+        if _selects_another_class(node, value):
+            node["params"] = None
+        _drop_replaced_slot_params(node, value)
+
+
+def _selects_another_class(base: DictConfig, override: dict[str, Any]) -> bool:
+    if "built_in" not in override and "class_path" not in override:
+        return False
+
+    def selected(slot: Any) -> tuple[str, str]:
+        class_path = str(slot.get("class_path") or "")
+        return (class_path, "" if class_path else str(slot.get("built_in") or ""))
+
+    # Only the two selection keys: the old params may hold interpolations that no
+    # longer resolve (they are being dropped).
+    merged = {key: override.get(key, base.get(key)) for key in ("class_path", "built_in")}
+    return selected(base) != selected(merged)
 
 
 def _load_group_mapping(file_path: Path) -> dict[str, Any]:

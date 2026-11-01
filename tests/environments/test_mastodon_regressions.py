@@ -14,10 +14,11 @@ import pytest
 from silisocs.environments.backends.base import ActionResult
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from tests._game_master import recorded
 
 
 def _app(**kwargs: Any) -> SocialNetworkApp:
-    app = SocialNetworkApp(perform_operations=False, **kwargs)
+    app = recorded(SocialNetworkApp(perform_operations=False, **kwargs))
     app.set_user_mapping({"Alice Smith": "user0001", "Alice Jones": "user0002", "Bob": "user0003"})
     return app
 

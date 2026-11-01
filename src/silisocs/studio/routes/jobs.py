@@ -265,3 +265,32 @@ def api_job_control(request: Request, job_id: str, body: JsonObject):
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/api/jobs/{job_id}/intervene")
+def api_job_intervene(request: Request, job_id: str, body: JsonObject):
+    """Queue one intervention for a live interactive run.
+
+    The body carries the action as ``{"action": {...}}``, or as the YAML text the
+    Intervene panel edits (``{"action_yaml": "..."}``).
+    """
+    try:
+        action = body.get("action")
+        if "action_yaml" in body:
+            try:
+                action = yaml.safe_load(str(body["action_yaml"] or ""))
+            except yaml.YAMLError as exc:
+                raise ValueError(f"The action is not valid YAML: {exc}") from exc
+        return studio_state(request).jobs.intervene(job_id, action)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/interventions/templates")
+def api_intervention_templates():
+    """A skeleton action per registered intervention kind, for the Intervene panel."""
+    from silisocs.simulation_engines.interventions import intervention_templates  # noqa: PLC0415
+
+    return intervention_templates()

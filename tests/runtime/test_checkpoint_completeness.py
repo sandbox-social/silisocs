@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 
 from silisocs.agents.base_agent import Agent
 from silisocs.environments.backends.mastodon.apps import SocialNetworkApp
@@ -50,11 +51,16 @@ from silisocs.runtime.checkpointing.state import (
     load_checkpoint_into_runtime,
 )
 from silisocs.runtime.construction.assembly import RuntimeObjects
-from silisocs.runtime.construction.game_masters import _isolate_backend_paths, collapse_flow_chains
+from silisocs.runtime.construction.game_masters import (
+    _gm_output_dir,
+    _reject_shared_databases,
+    collapse_flow_chains,
+)
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
 from silisocs.runtime.language_models.base import NoLanguageModel
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.policies.routers import BranchSpec
+from tests._game_master import recorded
 
 # --------------------------------------------------------------------------- #
 # Stub agents
@@ -345,18 +351,17 @@ def test_mastodon_replay_mapping_and_id_remap():
 
 
 def test_mastodon_checkpoint_embeds_committed_history():
-    """The checkpoint embeds the committed-events mirror and the user mapping (no log re-read)."""
-    app = SocialNetworkApp(action_logger=None)
+    """The checkpoint holds the committed history (the recorder's) and the user mapping."""
+    app = recorded(SocialNetworkApp())
     app.set_user_mapping({"Alice": "user0001", "Bob": "user0002"})
     app.post_toot("Alice", "hi")
-    state = app.checkpoint_state()
-    assert [e["label"] for e in state["committed_events"]] == ["post"]
-    assert state["user_mapping"] == {"Alice": "user0001", "Bob": "user0002"}
+    assert [e["label"] for e in app.recorder.state()] == ["post"]
+    assert app.get_state()["user_mapping"] == {"Alice": "user0001", "Bob": "user0002"}
 
 
 def test_mastodon_restore_replays_as_original_user(monkeypatch):
     """Restore maps each event and re-invokes it as its original user."""
-    app = SocialNetworkApp(action_logger=None)
+    app = recorded(SocialNetworkApp())
     calls: list[tuple[str, dict]] = []
 
     def record(action_name: str, args: dict) -> tuple[bool, str]:
@@ -364,22 +369,22 @@ def test_mastodon_restore_replays_as_original_user(monkeypatch):
         return True, ""
 
     monkeypatch.setattr(app, "invoke_action_detailed", record)
-    app.restore_checkpoint_state(
-        {
-            "committed_events": [
-                {"label": "post", "source_user": "Alice", "data": {"post_text": "hi"}},
-                {"label": "follow", "source_user": "Bob", "data": {"target_user": "Alice"}},
-            ]
-        }
+    # The game master restores the committed history before the backend's own state.
+    app.recorder.restore(
+        [
+            {"label": "post", "source_user": "Alice", "data": {"post_text": "hi"}},
+            {"label": "follow", "source_user": "Bob", "data": {"target_user": "Alice"}},
+        ]
     )
+    app.set_state({})
     assert calls == [
         ("post_toot", {"status": "hi", "agent_name": "Alice"}),
         ("follow_user", {"target_user": "Alice", "agent_name": "Bob"}),
     ]
     # Empty / absent history is a no-op (nothing to rebuild).
     calls.clear()
-    app.restore_checkpoint_state({})
-    app.restore_checkpoint_state({"committed_events": []})
+    app.recorder.restore([])
+    app.set_state({})
     assert calls == []
 
 
@@ -451,7 +456,7 @@ def test_recsys_disabled_when_no_type_configured():
 
 def test_reddit_refuses_recommender_options_it_does_not_take(tmp_path):
     """A configured option the reddit recommender does not implement raises, never drops."""
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         assert app.supported_recsys_types() == frozenset({"reddit", "twhin"})
         with pytest.raises(ValueError, match="include_like_trace"):
@@ -465,9 +470,9 @@ def test_reddit_refuses_recommender_options_it_does_not_take(tmp_path):
 
 def test_single_gm_keeps_flat_layout(tmp_path):
     """A single GM keeps the flat output layout for backward compatibility."""
-    entries = [("solo", {"backend_type": "twitter_like", "output_dir": str(tmp_path)})]
-    _isolate_backend_paths(entries)
-    assert entries[0][1]["output_dir"] == str(tmp_path)
+    cfg = OmegaConf.create({"output_dir": str(tmp_path)})
+    assert _gm_output_dir(cfg, "solo", isolate=False) == str(tmp_path)
+    assert _gm_output_dir(cfg, "solo", isolate=True) == str(tmp_path / "solo")
 
 
 def test_multi_gm_db_path_collision_raises(tmp_path):
@@ -477,7 +482,7 @@ def test_multi_gm_db_path_collision_raises(tmp_path):
         ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     with pytest.raises(ValueError, match="same backend database path"):
-        _isolate_backend_paths(entries)
+        _reject_shared_databases(entries)
 
 
 # --------------------------------------------------------------------------- #
@@ -650,20 +655,17 @@ def test_resolve_action_event_files_flat_and_per_gm(tmp_path):
 def test_per_gm_log_writer_layout_matches_reader(tmp_path):
     """The per-GM output layout the builder produces is exactly what the reader discovers.
 
-    Closes the writer/reader contract: ``_isolate_backend_paths`` nests each
-    backend under ``<run>/<gm_name>/``, the GM writes
-    ``<output_dir>/action_events.jsonl`` there, and
+    Closes the writer/reader contract: ``_gm_output_dir`` places each GM under
+    ``<run>/<gm_name>/``, its recorder writes ``<output_dir>/action_events.jsonl``, and
     ``resolve_action_event_files`` must rediscover those exact files.
     """
-    entries = [
-        ("gm_a", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
-        ("gm_b", {"backend_type": "reddit_like", "output_dir": str(tmp_path)}),
-    ]
-    _isolate_backend_paths(entries)
+    cfg = OmegaConf.create({"output_dir": str(tmp_path)})
+    # A world keeps one log in its own directory, like any game master.
+    output_dirs = [_gm_output_dir(cfg, name, isolate=True) for name in ("gm_a", "town")]
     written = []
-    for _, backend_config in entries:
+    for output_dir in output_dirs:
         # Mirror game_master.py: <output_dir>/action_events.jsonl.
-        log = Path(backend_config["output_dir"]) / "action_events.jsonl"
+        log = Path(output_dir) / "action_events.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("{}", encoding="utf-8")
         written.append(log)
@@ -851,3 +853,51 @@ def test_concordia_adapter_set_state_raises_without_target_set_state():
     # Non-empty state with no way to restore must fail loudly.
     with pytest.raises(TypeError, match="set_state"):
         adapter.set_state({"memory": [1, 2, 3]})
+
+
+class _ReplayedTwitter(TwitterLikeApp):
+    """A backend restored by replay (no authoritative snapshot)."""
+
+    provides_checkpoint_state = False
+
+
+def test_replay_leaves_the_committed_events_as_checkpointed(tmp_path):
+    """Replayed actions re-record themselves; the record must not hold them twice."""
+    from silisocs.environments.gm.components.initialize import InitializationContext
+    from silisocs.environments.gm.game_master import ComponentGameMaster
+    from silisocs.runtime.io import flush_jsonl_writers
+
+    def build(root: Path) -> ComponentGameMaster:
+        agents = [SimpleNamespace(name="Alice"), SimpleNamespace(name="Zed")]
+        gm = ComponentGameMaster(
+            name="gm",
+            backend_config={
+                "backend_type": "custom",
+                "class_path": f"{__name__}._ReplayedTwitter",
+                "output_dir": str(root),
+                "db_path": str(root / "twitter.db"),
+            },
+            components={"resolve": {"built_in": "tool_calling"}},
+            tool_calling_mode="single",
+            agents=agents,
+            output_dir=str(root),
+        )
+        gm.initialize(agents=agents, context=InitializationContext())
+        gm.recorder.set_episode(0)
+        return gm
+
+    gm = build(tmp_path / "a")
+    gm.resolve_action("Alice", ActionOutput.from_tool_calls([("create_tweet", {"status": "hi"})]))
+    flush_jsonl_writers()
+    state = json.loads(json.dumps(gm.get_state()))
+    fresh = build(tmp_path / "b")
+    fresh.set_state(state)
+    SocialActionEventReplayRestore().restore(
+        RestoreContext(
+            game_masters=[fresh],
+            action_events_files=[tmp_path / "a" / "action_events.jsonl"],
+            checkpoint_step=5,
+        )
+    )
+    assert fresh.recorder.state() == gm.recorder.state()
+    assert fresh.backend.count_committed_events(labels=["post"]) == 1

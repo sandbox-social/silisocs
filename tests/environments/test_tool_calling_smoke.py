@@ -8,6 +8,7 @@ from silisocs.environments.gm.components.resolve import ToolCallingResolveCompon
 from silisocs.evaluations.probes.types import StructuredProbe
 from silisocs.runtime import types as entity_lib
 from silisocs.runtime.language_models import LanguageModel
+from tests._game_master import recorded
 
 
 class _FakeModel(LanguageModel):
@@ -154,7 +155,7 @@ def test_structured_probe_builds_marker_prompt_and_parses_payload() -> None:
 
 
 def test_tool_calling_resolve_allows_finished_tool_call() -> None:
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
+    resolve = ToolCallingResolveComponent(backend=recorded(_FakeApp()))
 
     action = entity_lib.ActionOutput.from_tool_calls([entity_lib.ToolCall("FINISHED", {})])
 
@@ -163,7 +164,7 @@ def test_tool_calling_resolve_allows_finished_tool_call() -> None:
 
 
 def test_tool_calling_resolve_executes_multi_tool_calls_in_order() -> None:
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
+    resolve = ToolCallingResolveComponent(backend=recorded(_FakeApp()))
 
     action = entity_lib.ActionOutput.from_tool_calls(
         [
@@ -179,7 +180,7 @@ def test_tool_calling_resolve_executes_multi_tool_calls_in_order() -> None:
 def test_tool_calling_resolve_reports_committed_and_attempted_counts() -> None:
     # A mixed batch: one valid call (commits) + one unknown action (fails). The
     # ResolveReport exposes committed=1, attempted=2 for a committed-counting policy.
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
+    resolve = ToolCallingResolveComponent(backend=recorded(_FakeApp()))
     action = entity_lib.ActionOutput.from_tool_calls(
         [
             entity_lib.ToolCall("toot", {"status": "hi"}),
@@ -197,7 +198,7 @@ def test_tool_calling_resolve_reports_committed_and_attempted_counts() -> None:
 
 
 def test_tool_calling_resolve_all_valid_calls_all_committed() -> None:
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
+    resolve = ToolCallingResolveComponent(backend=recorded(_FakeApp()))
     action = entity_lib.ActionOutput.from_tool_calls(
         [
             entity_lib.ToolCall("toot", {"status": "a"}),
@@ -249,7 +250,7 @@ def test_tool_calling_resolve_falls_back_when_backend_lacks_detailed_seam() -> N
 
 
 def test_tool_calling_resolve_rejects_agent_authored_actor_identity() -> None:
-    resolve = ToolCallingResolveComponent(backend=_FakeApp())
+    resolve = ToolCallingResolveComponent(backend=recorded(_FakeApp()))
 
     action = entity_lib.ActionOutput.from_tool_calls(
         [entity_lib.ToolCall("toot", {"agent_name": "Mallory", "status": "Nope"})]

@@ -48,3 +48,25 @@ class BaseGameMaster(ABC):
     def set_state(self, state: dict[str, Any]) -> None:
         """Restore game-master state from a checkpoint payload."""
         del state
+
+
+def named_backends(game_master: Any) -> list[tuple[str, str, Any]]:
+    """Each backend a game master acts on, as ``(record name, backend type, backend)``.
+
+    Every game master has at least one entry (its backend may be ``None`` in a test
+    double).
+
+    The record name is the game master's own name for its single backend, and
+    ``<game master>.<backend>`` for each of several backends: one run-record entry per
+    backend (its database, event semantics and viewer). Such a game master's rows carry
+    the game master's name plus the ``backend`` name, which compose the same key.
+    """
+    backend = getattr(game_master, "backend", None)
+    name = str(getattr(game_master, "name", ""))
+    backends = getattr(backend, "backends", None)
+    if backends:
+        types = getattr(backend, "backend_types", {})
+        return [
+            (f"{name}.{key}", str(types.get(key, "")), value) for key, value in backends.items()
+        ]
+    return [(name, str(getattr(game_master, "backend_type", "") or ""), backend)]

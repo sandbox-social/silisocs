@@ -1,6 +1,6 @@
 """Regression tests for single-source-of-truth backend db path resolution.
 
-The multi-GM collision guard (``_isolate_backend_paths``) and the actual app
+The multi-GM collision guard (``_reject_shared_databases``) and the actual app
 instantiation (``create_backend_app``) must derive the backend db path from the
 same helper (``resolve_backend_db_path``) so the guard always checks the exact
 path that will be opened — including any configured ``params.db_path`` override —
@@ -13,6 +13,7 @@ import os
 from typing import Any
 
 import pytest
+from omegaconf import OmegaConf
 
 from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp
@@ -21,7 +22,7 @@ from silisocs.environments.backends.factory import (
     default_backend_db_filename,
     resolve_backend_db_path,
 )
-from silisocs.runtime.construction.game_masters import _isolate_backend_paths
+from silisocs.runtime.construction.game_masters import _gm_output_dir, _reject_shared_databases
 
 
 class _RecordingApp(BackendApp):
@@ -63,15 +64,17 @@ def register_recording_backend(monkeypatch):
 
 
 def test_distinct_db_paths_do_not_raise_false_collision(tmp_path):
-    """Same backend_type GMs that resolve to different db paths must not collide."""
+    """Same backend_type GMs placed in their own directories must not collide."""
+    cfg = OmegaConf.create({"output_dir": str(tmp_path)})
     entries = [
-        ("alpha", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
-        ("beta", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
+        (
+            name,
+            {"backend_type": "twitter_like", "output_dir": _gm_output_dir(cfg, name, isolate=True)},
+        )
+        for name in ("alpha", "beta")
     ]
-    # More than one GM => per-GM isolation nests output_dir; no collision.
-    _isolate_backend_paths(entries)
-    roots = [cfg["output_dir"] for _, cfg in entries]
-    assert roots[0] != roots[1]
+    _reject_shared_databases(entries)  # must not raise
+    assert entries[0][1]["output_dir"] != entries[1][1]["output_dir"]
 
 
 def test_same_db_path_raises_collision(tmp_path):
@@ -81,7 +84,7 @@ def test_same_db_path_raises_collision(tmp_path):
         ("dup", {"backend_type": "twitter_like", "output_dir": str(tmp_path)}),
     ]
     with pytest.raises(ValueError, match="same backend database path"):
-        _isolate_backend_paths(entries)
+        _reject_shared_databases(entries)
 
 
 def test_custom_db_path_override_distinct_does_not_collide(tmp_path):
@@ -109,7 +112,7 @@ def test_custom_db_path_override_distinct_does_not_collide(tmp_path):
             },
         ),
     ]
-    _isolate_backend_paths(entries)  # must not raise
+    _reject_shared_databases(entries)  # must not raise
 
 
 def test_custom_db_path_override_same_raises_collision(tmp_path):
@@ -134,7 +137,7 @@ def test_custom_db_path_override_same_raises_collision(tmp_path):
         ),
     ]
     with pytest.raises(ValueError, match="same backend database path"):
-        _isolate_backend_paths(entries)
+        _reject_shared_databases(entries)
 
 
 # --------------------------------------------------------------------------- #

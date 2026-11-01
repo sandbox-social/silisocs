@@ -3,10 +3,11 @@
 A backend subclasses :class:`BackendApp`, implements ``name()`` and
 ``description()``, and exposes ``@app_action`` methods; everything else is optional
 (``initialize``/``update``/``observe`` hooks, ``get_state``/``set_state`` for
-checkpoints, and the capability ClassVars below). The machinery it inherits lives
+checkpoints, and the capability ClassVars below). A backend holds state and
+describes what happens; its game master records it. The machinery it inherits lives
 beside this module: :mod:`.actions` (declaring actions), :mod:`.action_surface`
-(catalog, filters, invocation, tool schemas) and :mod:`.event_log` (loggers,
-episode stamping, the committed-events mirror).
+(catalog, filters, invocation, tool schemas) and :mod:`.event_log` (reporting into
+the game master's :class:`EventRecorder`).
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import abc
 import dataclasses
 import typing
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
 from typing import Any
 
 from silisocs.environments.backends.action_surface import COLOR_TYPE, ActionSurface
@@ -25,7 +25,11 @@ from silisocs.environments.backends.actions import (
     Parameter,
     app_action,
 )
-from silisocs.environments.backends.event_log import COMMITTED_EVENTS_KEY, EventLog
+from silisocs.environments.backends.event_log import (
+    COMMITTED_EVENTS_KEY,
+    EventLog,
+    EventRecorder,
+)
 from silisocs.environments.backends.event_semantics import EventSemantics
 from silisocs.runtime.types import ActionOutput
 
@@ -35,6 +39,7 @@ __all__ = [
     "ActionDescriptor",
     "ActionResult",
     "BackendApp",
+    "EventRecorder",
     "Parameter",
     "VisualizerSpec",
     "app_action",
@@ -117,12 +122,6 @@ class BackendApp(ActionSurface, EventLog, metaclass=abc.ABCMeta):
         staticmethod[[str, Mapping[str, Any]], ActionOutput | None] | None
     ] = None
 
-    # The component built-ins a game master uses for a slot its config leaves
-    # empty, by role. A tier with its own observation/action grammar overrides it.
-    default_components: typing.ClassVar[Mapping[str, str]] = MappingProxyType(
-        {"observe": "app_observation", "resolve": "generic_action"}
-    )
-
     @classmethod
     def replay_skipped_labels(cls) -> frozenset[str]:
         """Return every ``non_replayable_labels`` declared by this class and its bases."""
@@ -155,50 +154,14 @@ class BackendApp(ActionSurface, EventLog, metaclass=abc.ABCMeta):
     def get_state(self) -> dict[str, Any]:
         """Return serializable backend state for checkpoints.
 
-        Only the backend's OWN state: the committed-events mirror is saved beside
-        it by :meth:`checkpoint_state`, so no backend writes it.
+        Only the backend's OWN state: the committed-events record belongs to the
+        game master's recorder, which checkpoints it.
         """
         return {}
 
     def set_state(self, state: dict[str, Any]) -> None:
         """Restore backend state from a checkpoint payload (what ``get_state`` returned)."""
         del state
-
-    @typing.final
-    def checkpoint_state(self) -> dict[str, Any]:
-        """Return the checkpoint payload: :meth:`get_state` plus the committed-events mirror.
-
-        The one entry point a checkpoint uses (never ``get_state`` directly), so
-        every snapshot backend round-trips its mirror (labels AND episodes) without
-        writing a line for it. The mirror sits under the reserved
-        :data:`COMMITTED_EVENTS_KEY`, which ``get_state`` must not use.
-        """
-        state = dict(self.get_state())
-        if COMMITTED_EVENTS_KEY in state:
-            raise ValueError(
-                f"{type(self).__name__}.get_state() returned the reserved key "
-                f"{COMMITTED_EVENTS_KEY!r}: the committed-events mirror is checkpointed "
-                "for you by checkpoint_state(); drop it from get_state()."
-            )
-        state[COMMITTED_EVENTS_KEY] = self._committed_events_state()
-        return state
-
-    @typing.final
-    def restore_checkpoint_state(self, state: Mapping[str, Any]) -> None:
-        """Restore a :meth:`checkpoint_state` payload: :meth:`set_state`, then the mirror.
-
-        The mirror is restored before ``set_state`` (so a replaying backend can
-        read the history it re-executes through :meth:`iter_committed_events`) and
-        again after it (so actions re-fired during that replay leave the mirror
-        exactly as checkpointed).
-        """
-        if not isinstance(state, Mapping):
-            raise TypeError(f"{type(self).__name__} checkpoint state must be a mapping.")
-        own_state = dict(state)
-        events = own_state.pop(COMMITTED_EVENTS_KEY, None)
-        self._restore_committed_events(events)
-        self.set_state(own_state)
-        self._restore_committed_events(events)
 
     def observe(
         self, actor_name: str, *, step: int | None = None, flow_tag: str = "default"

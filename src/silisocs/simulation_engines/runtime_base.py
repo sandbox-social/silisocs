@@ -20,14 +20,14 @@ from silisocs.runtime.types import ActionOutput, ActionSpec
 
 
 def set_gm_episode_index(game_master: Any, step_index: int) -> None:
-    """Stamp ``step_index`` on a GM's backend (``BackendApp.set_episode_index``).
+    """Stamp ``step_index`` on a GM's recorder (``EventRecorder.set_episode``).
 
-    The backend stamps every logger it owns, so every event row it writes
-    carries the right episode index. Used by the engine at each step boundary
-    and by intervention handlers (which fire BEFORE the step stamps it) via
-    ``InterventionContext``. A GM without a backend has nothing to stamp.
+    The recorder is the game master's clock: every row it writes, and every
+    backend's ``current_episode()``, read it. Used by the engine at each step
+    boundary and by intervention handlers (which fire BEFORE the step stamps it) via
+    ``InterventionContext``. A GM without a recorder has nothing to stamp.
     """
-    stamp = getattr(getattr(game_master, "backend", None), "set_episode_index", None)
+    stamp = getattr(getattr(game_master, "recorder", None), "set_episode", None)
     if callable(stamp):
         stamp(int(step_index))
 

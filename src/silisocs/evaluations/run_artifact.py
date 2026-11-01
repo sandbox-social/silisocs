@@ -258,9 +258,16 @@ class RunArtifact:
         return semantics
 
     def semantics_for_event(self, row: Mapping[str, Any]) -> EventSemantics:
-        """The event semantics for one event row (by its ``gm_name``/``backend_type``)."""
+        """The event semantics for one event row (by its ``gm_name``/``backend_type``).
+
+        Rows of a game master with several backends also name their ``backend``; its record is
+        ``<gm_name>.<backend>`` (see ``environments.gm.base_game_master.named_backends``).
+        """
+        gm_name = str(row.get("gm_name") or "")
+        backend = str(row.get("backend") or "")
         return self.semantics_for(
-            str(row.get("gm_name") or ""), backend_type=str(row.get("backend_type") or "")
+            f"{gm_name}.{backend}" if gm_name and backend else gm_name,
+            backend_type=str(row.get("backend_type") or ""),
         )
 
     @property
@@ -363,6 +370,15 @@ class RunArtifact:
 
     def iter_harness_events(self) -> Iterator[dict[str, Any]]:
         return self.iter_events("harness_events")
+
+    def live_interventions(self) -> list[dict[str, Any]]:
+        """The live interventions the run applied, in order (``[]`` when none).
+
+        Rows are ``{"id", "at_step", "action", "applied_at"}``; each ``at_step`` is
+        exact, so they export as a configured ``interventions:`` schedule.
+        """
+        path = self.artifact_path("live_interventions")
+        return list(_iter_jsonl(path, tolerate_torn_tail=True)) if path else []
 
     # Materialized views of the streams above, parsed once per artifact.
     #

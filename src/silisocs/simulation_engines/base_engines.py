@@ -13,7 +13,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from silisocs.runtime.class_loading import drop_undeclared_optional
 from silisocs.runtime.language_models.base import model_turn_context
@@ -39,8 +39,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _gm_episode_index(game_master: Any) -> int:
-    """The GM backend's stamped episode index (``BackendApp.episode_index``), -1 if none."""
-    episode = getattr(getattr(game_master, "backend", None), "episode_index", None)
+    """The GM recorder's stamped episode (``EventRecorder.episode``), -1 if none."""
+    episode = getattr(getattr(game_master, "recorder", None), "episode", None)
     return -1 if episode is None else int(episode)
 
 
@@ -105,6 +105,11 @@ class RuntimeEngine(SchedulingMixin):
         self._executor = build_turn_executor(executor)
 
     def _gm_lock(self, game_master: Any) -> threading.Lock:
+        # A game master that owns its turn lock (ComponentGameMaster) shares it with
+        # its harness agents' Tool Bridges, which execute calls mid-turn.
+        owned = getattr(game_master, "turn_lock", None)
+        if owned is not None:
+            return cast(threading.Lock, owned)
         key = id(game_master)
         # Lock-free hot path: dict reads are GIL-atomic, and this is called twice
         # per agent turn, so taking the guard here would convoy every worker
@@ -147,20 +152,26 @@ class RuntimeEngine(SchedulingMixin):
                 context=initialization_context,
             )
 
+    def observation(self, game_master: Any, agent_name: str) -> str:
+        """The GM's current observation for ``agent_name``, read under the right lock.
+
+        Observation components that declare themselves read-only (see
+        ObservationComponent.read_only) run WITHOUT the per-GM lock: backend reads
+        use thread-local WAL connections and event logging is thread-safe, so the
+        step's timeline reads proceed concurrently instead of serializing every
+        turn on one lock. A turn policy binds this onto a harness agent's Tool
+        Bridge for ``observe_before_act: always``.
+        """
+        observe_fn = _ensure_gm_method(game_master, "make_observation")
+        lock_free_fn = getattr(game_master, "observation_is_lock_free", None)
+        if callable(lock_free_fn) and lock_free_fn(agent_name):
+            return str(observe_fn(agent_name))
+        with self._gm_lock(game_master):
+            return str(observe_fn(agent_name))
+
     def _observe_phase(self, game_master: Any, agent: Any) -> None:
         """Deliver the GM's pre-action observation to the agent (turn phase 1)."""
-        observe_fn = _ensure_gm_method(game_master, "make_observation")
-        # Observation components that declare themselves read-only (see
-        # ObservationComponent.read_only) run WITHOUT the per-GM lock:
-        # backend reads use thread-local WAL connections and event logging
-        # is thread-safe, so the step's timeline reads proceed concurrently
-        # instead of serializing every turn on one lock.
-        lock_free_fn = getattr(game_master, "observation_is_lock_free", None)
-        if callable(lock_free_fn) and lock_free_fn(agent.name):
-            observation = str(observe_fn(agent.name))
-        else:
-            with self._gm_lock(game_master):
-                observation = str(observe_fn(agent.name))
+        observation = self.observation(game_master, agent.name)
         if observation.strip():
             agent.observe(observation)
 

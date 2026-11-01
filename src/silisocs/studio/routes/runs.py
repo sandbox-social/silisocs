@@ -19,10 +19,12 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 
+from silisocs.analysis import backend_choices
 from silisocs.analysis.views import build_view
 from silisocs.studio.catalog import arrange_runs, discover_runs
+from silisocs.studio.interventions import applied_live_interventions, exported_schedule_yaml
 from silisocs.studio.jobs.tail import episode_label, growth_label, tail_text
 from silisocs.studio.routes.lookups import (
     discover_all_runs,
@@ -143,9 +145,9 @@ def _run_facets(artifact: Any) -> dict[str, Any]:
         "action_count": action_count,
         "agents": sorted(agents),
         "probes": sorted(probes),
-        # Manifest-declared backend types; backend_select controls render only
-        # when a run actually has more than one.
-        "backends": artifact.backend_types,
+        # The run's backends (types, or record names when two share a type);
+        # backend_select controls render only when a run actually has more than one.
+        "backends": backend_choices(artifact),
     }
 
 
@@ -399,12 +401,22 @@ def run_page(
             "baseline_available": bool(baseline_config),
             "config_diff": _config_diff_lines(baseline_config, effective_config),
             "reproduce_command": _reproduce_command(state, record),
+            "live_interventions": (
+                applied_live_interventions(record.artifact) if active_tab == "overview" else []
+            ),
             "manifest_text": manifest_text,
             "log_lines": log_lines,
             "log_offset": log_offset,
             "active": "runs",
         },
     )
+
+
+@router.get("/api/interventions/export", response_class=PlainTextResponse)
+def api_interventions_export(request: Request, run: str):
+    """The run's configured and live interventions as one ``interventions:`` YAML schedule."""
+    record = record_or_404(studio_state(request), run)
+    return PlainTextResponse(exported_schedule_yaml(record.artifact), media_type="text/yaml")
 
 
 @router.get("/api/runs")

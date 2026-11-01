@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, ClassVar
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, ClassVar, cast
 
 from silisocs.agents.base_agent import Agent
+from silisocs.environments.gm.backend_set import posting_backend
 from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.simulation.seed_posts import (
     SeedPostProvider,
@@ -13,7 +14,7 @@ from silisocs.initialization.simulation.seed_posts import (
 )
 from silisocs.runtime.class_loading import build_slot, call_capability
 from silisocs.runtime.language_models import LanguageModel
-from silisocs.runtime.types import ActionOutput, require_committed
+from silisocs.runtime.types import ActionOutput, ToolCall, require_committed
 
 
 class SimulationInitializer:
@@ -45,7 +46,8 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
 
     ``provider`` is the slot choosing where the text comes from; the post itself is
     the owning backend's declared post action (``post_action``), with ``post_args``
-    overriding that action's defaults.
+    overriding that action's defaults. On a game master with several backends, the
+    post goes to the one named ``backend`` (needed when more than one takes posts).
     """
 
     retired_params: ClassVar[Mapping[str, str]] = {
@@ -66,9 +68,11 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
         seed_post_provider: SeedPostProvider | None = None,
         provider: Mapping[str, Any] | None = None,
         post_args: Mapping[str, Any] | None = None,
+        backend: str | None = None,
     ) -> None:
         self.seed_post_provider = seed_post_provider or build_seed_post_provider(provider)
         self.post_args = dict(post_args or {})
+        self.backend = backend
 
     def initialize(
         self,
@@ -81,23 +85,49 @@ class SeedPostsSimulationInitializer(SimulationInitializer):
         del model
         if not game_masters:
             raise ValueError("Seed-post simulation initialization requires at least one GM.")
-        seed_posts = self.seed_post_provider.get_seed_posts(agents=agents, context=context)
+        posts = {}
         for agent in agents:
+            # An agent whose flow may not post (a moderator, say) has no seed post.
+            if (poster := self._poster(agent.name, game_masters, context)) is not None:
+                posts[agent.name] = poster
+        posters = [agent for agent in agents if agent.name in posts]
+        seed_posts = self.seed_post_provider.get_seed_posts(agents=posters, context=context)
+        for agent in posters:
             post_text = str(seed_posts.get(agent.name, "") or "").strip()
             if not post_text:
                 continue
-            game_master = _owning_game_master(agent.name, game_masters, context)
+            game_master, post = posts[agent.name]
+            report = game_master.resolve_action(
+                agent.name, ActionOutput.from_tool_calls([post(post_text)])
+            )
+            require_committed(report, what=f"Seed post for {agent.name!r}")
+
+    def _poster(
+        self, agent_name: str, game_masters: Sequence[Any], context: InitializationContext
+    ) -> tuple[Any, Callable[[str], ToolCall]] | None:
+        """The game master posting ``agent_name``'s seed post, and how text becomes the call.
+
+        ``None`` when the resolve component serving the agent's flow forbids posting.
+        """
+        game_master = _owning_game_master(agent_name, game_masters, context)
+        backend, qualify = posting_backend(game_master, self.backend)
+
+        def post(text: str) -> ToolCall:
             call = call_capability(
-                game_master.backend,
+                backend,
                 "post_action",
-                agent.name,
-                post_text,
+                agent_name,
+                text,
                 kwargs=self.post_args,
                 requester="seed posts",
                 hint="Seed posts need a backend that can take a post.",
             )
-            report = game_master.resolve_action(agent.name, ActionOutput.from_tool_calls([call]))
-            require_committed(report, what=f"Seed post for {agent.name!r}")
+            return cast(ToolCall, qualify(call))
+
+        allowed = getattr(game_master, "action_allowed", None)
+        if callable(allowed) and not allowed(agent_name, post("").name):
+            return None
+        return game_master, post
 
 
 def build_simulation_initializer(

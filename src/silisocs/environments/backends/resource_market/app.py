@@ -45,7 +45,6 @@ class Listing:
 class ResourceMarketApp(BackendApp):
     """Small in-memory market where agents produce, list, buy, and consume resources."""
 
-    action_logger: Any = None
     # Authoritative checkpoint state: full in-memory market state round-trips.
     provides_checkpoint_state = True
     supports_checkpoint_branching = True

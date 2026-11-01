@@ -17,7 +17,6 @@ import pytest
 
 from silisocs.agents.harness.adapter import HarnessProbeRequest, HarnessTurnRequest
 from silisocs.agents.harness.base import HarnessAgent
-from silisocs.agents.harness.bridge import ToolSurface
 from silisocs.agents.harness.gateway import build_gateway_config, seed_workspace
 from silisocs.agents.harness.mcp_server import (
     MCP_PROTOCOL_VERSION,
@@ -26,11 +25,12 @@ from silisocs.agents.harness.mcp_server import (
 )
 from silisocs.agents.harness.openclaw import OpenClawAdapter, OpenClawAgent
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+from tests._game_master import bridge_over, recorded
 
 
 @pytest.fixture
 def twitter(tmp_path: Any) -> Any:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice"], following_graph={})
     yield app
     app.shutdown()
@@ -44,7 +44,7 @@ def twitter(tmp_path: Any) -> Any:
 def test_mcp_lists_and_calls_tools(twitter: Any) -> None:
     registry = SurfaceRegistry()
     mcp = McpTools(registry)
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     registry.bind("Alice", surface)
 
     tools = mcp.list_tools("Alice")
@@ -68,7 +68,7 @@ def test_mcp_call_without_bound_surface_is_error() -> None:
 def test_mcp_handle_rpc(twitter: Any) -> None:
     registry = SurfaceRegistry()
     mcp = McpTools(registry)
-    registry.bind("Alice", ToolSurface(backend=twitter, agent_name="Alice"))
+    registry.bind("Alice", bridge_over(twitter, "Alice"))
 
     init = mcp.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, agent_name="Alice")
     assert init["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
@@ -97,7 +97,7 @@ def test_mcp_rpc_with_non_object_params_is_an_invalid_params_error(
 ) -> None:
     registry = SurfaceRegistry()
     mcp = McpTools(registry)
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     registry.bind("Alice", surface)
     reply = mcp.handle_rpc(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, agent_name="Alice"
@@ -160,7 +160,7 @@ def test_adapter_run_turn_async_routes_via_registry(twitter: Any) -> None:
     mcp = McpTools(registry)
     adapter = OpenClawAdapter(name="Alice", registry=registry)
     adapter.bind_gateway(registry, _fake_transport(mcp, "Alice"))
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
 
     result = asyncio.run(
         adapter.run_turn_async(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
@@ -177,7 +177,7 @@ def test_adapter_run_turn_sync_floor(twitter: Any) -> None:
     mcp = McpTools(registry)
     adapter = OpenClawAdapter(name="Alice", registry=registry)
     adapter.bind_gateway(registry, _fake_transport(mcp, "Alice"))
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     result = adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="go", surface=surface))
     assert result.final_text == "turn complete"
     assert surface.executed[0].ok
@@ -185,7 +185,7 @@ def test_adapter_run_turn_sync_floor(twitter: Any) -> None:
 
 def test_adapter_without_transport_raises(twitter: Any) -> None:
     adapter = OpenClawAdapter(name="Alice")
-    surface = ToolSurface(backend=twitter, agent_name="Alice")
+    surface = bridge_over(twitter, "Alice")
     with pytest.raises(RuntimeError, match="no transport"):
         asyncio.run(
             adapter.run_turn_async(

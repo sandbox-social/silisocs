@@ -32,7 +32,7 @@ class BaseComponent:
     """Small native component base with optional checkpoint + runtime-tuning hooks."""
 
     # Parameter names that may be retuned mid-run (the ``set_component_params``
-    # intervention, Studio controls, custom orchestration). For each declared name,
+    # intervention, custom orchestration). For each declared name,
     # ``set_params`` calls ``set_<name>(value)`` when the component defines it,
     # otherwise assigns the same-named attribute. Undeclared names are ignored
     # (not applied), so one params mapping can address several components.
@@ -67,23 +67,31 @@ class BaseComponent:
         slot's strict check refuses any key at build instead of swallowing it.
         """
 
-    def set_params(self, params: Mapping[str, Any]) -> set[str]:
-        """Apply runtime-tunable parameters; return the names actually applied."""
-        applied: set[str] = set()
-        for name, value in params.items():
-            if name not in self.runtime_tunable:
-                continue
-            setter = getattr(self, f"set_{name}", None)
-            if callable(setter):
-                setter(value)
-            elif hasattr(self, name):
-                setattr(self, name, value)
-            else:
+    def check_params(self, params: Mapping[str, Any]) -> set[str]:
+        """Return the names in ``params`` this component would apply, changing nothing.
+
+        Raises on a value the component refuses: ``set_params`` checks first, and a
+        scheduled retune is checked before the run's first step. Override to
+        validate a value, returning ``super().check_params(params)``.
+        """
+        names = {name for name in params if name in self.runtime_tunable}
+        for name in names:
+            if not callable(getattr(self, f"set_{name}", None)) and not hasattr(self, name):
                 raise ValueError(
                     f"{type(self).__name__} declares runtime-tunable '{name}' but has "
                     f"neither a set_{name}() setter nor a '{name}' attribute."
                 )
-            applied.add(name)
+        return names
+
+    def set_params(self, params: Mapping[str, Any]) -> set[str]:
+        """Apply runtime-tunable parameters; return the names actually applied."""
+        applied = self.check_params(params)  # A compose's include its parts' names.
+        for name in (name for name in params if name in self.runtime_tunable):
+            setter = getattr(self, f"set_{name}", None)
+            if callable(setter):
+                setter(params[name])
+            else:
+                setattr(self, name, params[name])
         return applied
 
     def get_state(self) -> ComponentState:

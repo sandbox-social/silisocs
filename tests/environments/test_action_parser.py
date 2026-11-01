@@ -10,6 +10,7 @@ from silisocs.environments.gm.components.social_media.resolve import (
     find_and_parse_action_data,
 )
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
+from tests._game_master import recorded
 
 
 def _needs_target(verb: str) -> bool:
@@ -88,7 +89,7 @@ def test_finished_signal_is_not_counted_as_parse_failure(caplog: pytest.LogCaptu
 
 def test_target_required_action_with_non_numeric_target_is_rejected(tmp_path: Any) -> None:
     """The backend's declared verb rejects the bad target: counted, nothing committed."""
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     try:
         app.setup_social_state(agent_names=["Bob"], following_graph={})
         SimMetricsCollector.reset()

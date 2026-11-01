@@ -92,7 +92,13 @@ def _forum_run(tmp_path: Path) -> Any:
     ]
     rows = [{**row, "backend_type": "forum", "gm_name": "gm"} for row in rows]
     exposures = [
-        {"backend_type": "forum", "agent": "dan", "episode": 0, "posts": [{"id": 1}, {"id": 3}]}
+        {
+            "backend_type": "forum",
+            "gm_name": "gm",
+            "agent": "dan",
+            "episode": 0,
+            "posts": [{"id": 1}, {"id": 3}],
+        }
     ]
     (tmp_path / "action_events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (tmp_path / "exposure_events.jsonl").write_text(
@@ -114,10 +120,78 @@ def _forum_run(tmp_path: Path) -> Any:
 
 def test_content_index_threads_replies_under_the_right_parent(tmp_path: Path) -> None:
     index = content_index(event_frame(_forum_run(tmp_path)))
-    assert index.owner[("forum", "root", "3")] == "cat"
-    assert index.owner[("forum", "reply", "3")] == "bob"
-    assert [e.actor for e in index.replies[("forum", "reply", "3")]] == ["dan"]
-    assert ("forum", "root", "3") not in index.replies
+    assert index.owner[("gm", "root", "3")] == "cat"
+    assert index.owner[("gm", "reply", "3")] == "bob"
+    assert [e.actor for e in index.replies[("gm", "reply", "3")]] == ["dan"]
+    assert ("gm", "root", "3") not in index.replies
+
+
+def _twin_run(tmp_path: Path) -> Any:
+    """One game master, two backends of one type: each numbers its own posts from 1."""
+    rows = [
+        {
+            "label": "post",
+            "source_user": "ann",
+            "episode": 0,
+            "data": {"post_id": "1"},
+            "backend": "north",
+        },
+        {
+            "label": "post",
+            "source_user": "cat",
+            "episode": 0,
+            "data": {"post_id": "1"},
+            "backend": "south",
+        },
+        {
+            "label": "comment",
+            "source_user": "dan",
+            "episode": 1,
+            "data": {"comment_id": "1", "post_id": "1", "content": "dan on cat"},
+            "backend": "south",
+        },
+    ]
+    rows = [{**row, "backend_type": "forum", "gm_name": "town"} for row in rows]
+    exposures = [
+        {
+            "backend_type": "forum",
+            "gm_name": "town",
+            "backend": "north",
+            "agent": "dan",
+            "episode": 0,
+            "posts": [{"id": 1}],
+        }
+    ]
+    (tmp_path / "action_events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (tmp_path / "exposure_events.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in exposures)
+    )
+    records = [
+        {"name": f"town.{name}", "backend_type": "forum", "event_semantics": _portable(FORUM)}
+        for name in ("north", "south")
+    ]
+    manifest = {
+        "status": "success",
+        "game_masters": records,
+        "artifacts": {
+            "action_events": ["action_events.jsonl"],
+            "exposure_events": ["exposure_events.jsonl"],
+        },
+    }
+    (tmp_path / "run_manifest.json").write_text(json.dumps(manifest))
+    return load_run(tmp_path)
+
+
+def test_two_backends_of_one_type_keep_their_own_ids(tmp_path: Path) -> None:
+    artifact = _twin_run(tmp_path)
+    index = content_index(event_frame(artifact))
+    assert index.owner[("town.north", "root", "1")] == "ann"
+    assert index.owner[("town.south", "root", "1")] == "cat"
+    assert [e.actor for e in index.replies[("town.south", "root", "1")]] == ["dan"]
+    assert ("town.north", "root", "1") not in index.replies
+    # dan was shown north's post 1 and answered south's post 1: not engagement.
+    summary = exposure_action_join(artifact)["dan"]
+    assert summary["engagement_rate"] == 0
 
 
 def test_feed_and_network_agree_on_colliding_ids(tmp_path: Path) -> None:

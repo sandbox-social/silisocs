@@ -84,15 +84,19 @@ class ScriptedLanguageModel(LanguageModel):
         del seed, kwargs
         if not responses:
             raise InvalidResponseError("No responses provided.")
-        response = str(self.choice_response if self.choice_response in responses else responses[0])
+        scripted = self._behavior_call("sample_choice", prompt, list(responses))
+        default = self.choice_response if self.choice_response in responses else responses[0]
+        response = str(scripted if scripted in responses else default)
         idx = list(responses).index(response)
         self._log(prompt, response)
         return idx, response, {}
 
     def sample_float(self, prompt: str, **kwargs: Any) -> float:
         del kwargs
-        self._log(prompt, str(self.float_response))
-        return self.float_response
+        scripted = self._behavior_call("sample_float", prompt)
+        value = float(scripted) if scripted is not None else self.float_response
+        self._log(prompt, str(value))
+        return value
 
     def sample_tool_calls(
         self,

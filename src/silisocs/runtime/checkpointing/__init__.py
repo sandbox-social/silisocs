@@ -17,6 +17,7 @@ from silisocs.runtime.checkpointing.restore import (
     build_checkpoint_restore,
     build_per_gm_checkpoint_restores,
     run_checkpoint_restores,
+    warn_unresumable,
 )
 from silisocs.runtime.checkpointing.save import (
     CheckpointSaveStrategy,
@@ -74,4 +75,5 @@ __all__ = [
     "save_checkpoint",
     "select_resume_source",
     "should_save_checkpoint",
+    "warn_unresumable",
 ]

@@ -34,6 +34,10 @@ RUN_ARTIFACT_FILES: dict[str, str] = {
     "run_stats": "run_stats.log",
     "prompts_and_responses": "prompts_and_responses.jsonl",
     "checkpoints": "checkpoints",
+    # The live interventions the run applied (Studio's Intervene panel), in order.
+    # The record the run writes (simulation_engines.control.LIVE_INTERVENTIONS_FILE),
+    # spelled here so run readers never import the engine package.
+    "live_interventions": "live_interventions.jsonl",
 }
 
 

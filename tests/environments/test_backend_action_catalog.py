@@ -7,6 +7,7 @@ import pytest
 
 from silisocs.environments.backends.base import app_action
 from silisocs.environments.backends.social.app import SocialBackendApp
+from tests._game_master import recorded
 
 
 @dataclass
@@ -33,7 +34,7 @@ class _FakeApp(SocialBackendApp):
 
 
 def test_action_catalog_exposes_selectable_names() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
     catalog = app.action_catalog()
 
     names = {item["name"] for item in catalog}
@@ -46,7 +47,7 @@ def test_action_catalog_exposes_selectable_names() -> None:
 
 
 def test_enabled_action_filtering_accepts_aliases() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
     app.set_action_filters(enabled_actions=["post_message"])
 
     actions = app.actions()
@@ -55,7 +56,7 @@ def test_enabled_action_filtering_accepts_aliases() -> None:
 
 
 def test_excluded_action_filtering_accepts_aliases() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
     app.set_action_filters(enabled_actions=None, excluded_actions=["post_message"])
 
     selectable = {action.selectable_name for action in app.actions()}
@@ -65,14 +66,14 @@ def test_excluded_action_filtering_accepts_aliases() -> None:
 
 
 def test_action_filters_reject_unknown_names() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
 
     with pytest.raises(ValueError, match="Unknown excluded action"):
         app.set_action_filters(enabled_actions=None, excluded_actions=["not_an_action"])
 
 
 def test_action_filters_reject_allow_deny_conflicts() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
 
     with pytest.raises(ValueError, match="both enabled and excluded"):
         app.set_action_filters(
@@ -82,7 +83,7 @@ def test_action_filters_reject_allow_deny_conflicts() -> None:
 
 
 def test_agent_facing_prompts_and_tools_omit_runtime_actor_arg() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
 
     prompt = app.generate_generic_action_prompt()
     tools = app.generate_tool_schemas()
@@ -95,7 +96,7 @@ def test_agent_facing_prompts_and_tools_omit_runtime_actor_arg() -> None:
 
 
 def test_finished_action_is_available_and_invokable() -> None:
-    app = _FakeApp()
+    app = recorded(_FakeApp())
     selectable = {item["selectable_name"] for item in app.action_catalog()}
 
     assert "FINISHED" in selectable
@@ -134,7 +135,7 @@ def test_action_name_collision_raises_backend_error() -> None:
             """
             return "ok"
 
-    app = CollidingApp()
+    app = recorded(CollidingApp())
     try:
         app.invoke_action_by_name("post", "content: hi")
     except BackendError as exc:
@@ -165,7 +166,7 @@ def test_unexpected_backend_exception_is_counted_and_logged(caplog) -> None:
             raise KeyError("programming bug")
 
     SimMetricsCollector.reset()
-    app = BuggyApp()
+    app = recorded(BuggyApp())
     with caplog.at_level(logging.ERROR):
         result = app.invoke_action_with_kwargs("boom", {})
     assert "Error invoking action" in result
@@ -194,7 +195,7 @@ def test_action_error_is_returned_without_error_counter() -> None:
             raise ActionError("that post does not exist")
 
     SimMetricsCollector.reset()
-    app = PoliteApp()
+    app = recorded(PoliteApp())
     result = app.invoke_action_with_kwargs("nope", {})
     assert "that post does not exist" in result
     assert SimMetricsCollector.get().counter("backend_action_errors") == 0
@@ -226,7 +227,7 @@ def test_invoke_action_detailed_reports_commit_flag() -> None:
             raise ActionError("nope")
 
     SimMetricsCollector.reset()
-    app = MixedApp()
+    app = recorded(MixedApp())
     # A validated + executed call commits; the string view is unchanged.
     ok, msg = app.invoke_action_detailed("ok", {"value": "x"})
     assert ok is True

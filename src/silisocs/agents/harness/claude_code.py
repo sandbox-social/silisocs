@@ -186,7 +186,12 @@ def _block_text(content: Any) -> str:
 
 
 def _transcript_steps(event: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The text, tool uses and tool results in one assistant/user message."""
+    """The text, tool uses and tool results in one assistant/user message.
+
+    A tool use is marked ``side`` unless it is one of the run's own tools (served
+    as ``mcp__<server>__<action>``): side tools are recorded as the agent's own
+    actions, apart from its backend actions.
+    """
     message = event.get("message") or {}
     content = message.get("content") if isinstance(message, Mapping) else None
     steps: list[dict[str, Any]] = []
@@ -197,8 +202,14 @@ def _transcript_steps(event: Mapping[str, Any]) -> list[dict[str, Any]]:
         if kind == "text" and str(block.get("text") or "").strip():
             steps.append({"type": "text", "text": preview(block["text"])})
         elif kind == "tool_use":
+            name = str(block.get("name") or "")
             steps.append(
-                {"type": "tool_use", "name": block.get("name"), "input": block.get("input")}
+                {
+                    "type": "tool_use",
+                    "name": name,
+                    "input": block.get("input"),
+                    "side": not name.startswith(f"mcp__{MCP_SERVER_NAME}__"),
+                }
             )
         elif kind == "tool_result":
             steps.append(

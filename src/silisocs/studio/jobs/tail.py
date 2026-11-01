@@ -31,6 +31,9 @@ _EVENT_DISCOVERY_INTERVAL_SECONDS = 3.0
 # from the start of a huge log) catches up over several polls, never at once.
 _LOG_CHUNK_BYTES = 256 * 1024
 
+# The run events reporting a live intervention request (simulation_engines.control).
+_INTERVENTION_EVENTS = frozenset({"intervention_applied", "intervention_rejected"})
+
 
 def episode_label(step: int, total: int | None, *, finished: bool) -> str:
     """Watch wording for a 0-based episode index (shown 1-based)."""
@@ -267,6 +270,11 @@ class JobEventTail:
         )
         events = []
         for row in rows:
+            if row.get("kind") in _INTERVENTION_EVENTS:
+                # A live intervention the run took (or refused): forwarded as-is.
+                fields = ("id", "step", "action_kind", "reason")
+                events.append({"event": row["kind"], "data": {key: row.get(key) for key in fields}})
+                continue
             step = row.get("step")
             if not isinstance(step, int):
                 continue

@@ -62,7 +62,69 @@ function logView(rootId, followId) {
  * Episode-boundary control. The SSE stream already reports step boundaries;
  * the client tracks them to translate Step/Play/Pause into an absolute target
  * (first episode to hold before) the server writes to the run's control file. */
-function initRunControl({url, initialEpisode = -1}, events) {
+/* ---- live interventions (the Intervene panel under the control bar) -------
+ * One action per request; the run applies it at its next step boundary and
+ * reports intervention_applied / intervention_rejected on the same stream. */
+function initIntervene(url, events) {
+  const kind = document.getElementById("intervene-kind");
+  const editor = document.getElementById("intervene-action");
+  const log = document.getElementById("intervene-log");
+  if (!kind || !editor || !log) return;
+  // Flat YAML for a skeleton: each value as JSON, which YAML reads as-is.
+  const asYaml = action => Object.entries(action)
+    .map(([key, value]) => `${key}: ${value === null || value === undefined ? "" : JSON.stringify(value)}`)
+    .join("\n");
+  let templates = {};
+  const fill = () => {
+    const entry = templates[kind.value] || {};
+    editor.value = asYaml(entry.action || {kind: kind.value});
+    kind.title = entry.summary || "";
+  };
+  fetch("/api/interventions/templates").then(response => response.ok ? response.json() : {}).then(found => {
+    templates = found || {};
+    for (const name of Object.keys(templates).sort()) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = templates[name].persistent ? `${name} (persistent)` : name;
+      kind.append(option);
+    }
+    fill();
+  });
+  kind.addEventListener("change", fill);
+  const entries = new Map();
+  const note = (id, text, status) => {
+    let item = entries.get(id);
+    if (!item) {
+      item = document.createElement("li");
+      entries.set(id, item);
+      log.prepend(item);
+    }
+    item.className = `intervene-${status}`;
+    item.textContent = text;
+  };
+  window.ctlIntervene = button => withBusy(button, async () => {
+    const response = await apiFetch(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action_yaml: editor.value}),
+    });
+    if (!response) return;
+    const result = await response.json();
+    const when = typeof result.applies_at === "number" ? `episode ${result.applies_at + 1}` : result.applies_at;
+    note(result.request.id, `${kind.value}: queued for ${when}`, "pending");
+  });
+  events.addEventListener("intervention_applied", event => {
+    const row = JSON.parse(event.data);
+    note(row.id, `${row.action_kind}: applied at episode ${row.step + 1}`, "applied");
+  });
+  events.addEventListener("intervention_rejected", event => {
+    const row = JSON.parse(event.data);
+    note(row.id, `${row.action_kind || "intervention"}: rejected — ${row.reason}`, "rejected");
+  });
+}
+
+function initRunControl({url, interveneUrl = null, initialEpisode = -1}, events) {
+  if (interveneUrl) initIntervene(interveneUrl, events);
   let started = initialEpisode;
   let finished = initialEpisode;
   const state = document.getElementById("control-state");
@@ -89,7 +151,10 @@ function initRunControl({url, initialEpisode = -1}, events) {
   });
   // A finished job's control file is dead — remove the bar rather than leave
   // clickable controls that silently do nothing.
-  events.addEventListener("done", () => document.querySelector(".control-bar")?.remove());
+  events.addEventListener("done", () => {
+    document.querySelector(".control-bar")?.remove();
+    document.querySelector(".intervene-panel")?.remove();
+  });
   render();
 }
 

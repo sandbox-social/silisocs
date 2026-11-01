@@ -30,6 +30,7 @@ from silisocs.runtime.language_models import NoLanguageModel, ScriptedLanguageMo
 from silisocs.runtime.telemetry.collector import SimMetricsCollector
 from silisocs.runtime.text import typed_output_from_text
 from silisocs.runtime.types import ActionOutput, ActionSpec, OutputType
+from tests._game_master import bridge_over
 
 
 @pytest.fixture(autouse=True)
@@ -44,7 +45,7 @@ def _failures() -> int:
 
 
 class _Backend:
-    """The slice of a backend a ToolSurface uses: one ``post(text)`` action."""
+    """The slice of a backend a ToolSurface reads: the catalog of one ``post(text)`` action."""
 
     def generate_tool_schemas(self) -> list[dict[str, Any]]:
         return [
@@ -60,8 +61,15 @@ class _Backend:
     def action_accepts_param(self, name: str, param: str) -> bool:
         return False
 
-    def invoke_action_detailed(self, name: str, payload: dict[str, Any]) -> tuple[bool, str]:
-        return True, f"posted {payload['text']}"
+
+def _surface(**kwargs: Any) -> ToolSurface:
+    """A Tool Bridge over ``_Backend`` whose dispatch (the game master's seam) commits."""
+    return ToolSurface(
+        backend=_Backend(),
+        agent_name="A",
+        dispatch=lambda name, arguments: (True, f"posted {arguments['text']}"),
+        **kwargs,
+    )
 
 
 class _Log:
@@ -188,7 +196,7 @@ def test_probe_mode_harness_requires_an_adapter_probe() -> None:
 
 
 def test_request_helpers_compose_turn_message_and_probe_instruction() -> None:
-    surface = ToolSurface(backend=_Backend(), agent_name="A")
+    surface = _surface()
     turn = HarnessTurnRequest(agent_name="A", prompt=" Act. ", surface=surface, observations="Feed")
     assert turn.message == "Feed\n\nAct."
     assert HarnessProbeRequest(agent_name="A", prompt="Q").instruction == "Q"
@@ -203,7 +211,7 @@ def test_request_helpers_compose_turn_message_and_probe_instruction() -> None:
 
 def test_registry_bound_clears_even_when_the_turn_raises() -> None:
     registry = SurfaceRegistry()
-    surface = ToolSurface(backend=_Backend(), agent_name="A")
+    surface = _surface()
     seen: list[Any] = []
 
     def _turn() -> None:
@@ -220,7 +228,7 @@ def test_registry_bound_clears_even_when_the_turn_raises() -> None:
 def test_registry_execute_parses_json_and_counts_and_logs_each_refusal_once() -> None:
     registry = SurfaceRegistry()
     log = _Log()
-    surface = ToolSurface(backend=_Backend(), agent_name="A", harness_logger=log)
+    surface = _surface(harness_logger=log)
     with registry.bound("A", surface):
         assert registry.execute("A", "post", '{"text": "hi"}').ok
         bad = registry.execute("A", "post", "{not json")
@@ -320,7 +328,7 @@ def test_the_fake_harness_follows_declared_reads_not_action_names() -> None:
             """
             return f"recorded {note}"
 
-    surface = ToolSurface(backend=Ledger(), agent_name="A")
+    surface = bridge_over(Ledger(), "A")
     assert surface.read_actions() == ["inspect_ledger"]
     calls = FakeHarnessAdapter(post_content="hi")._planned_calls(surface)
     assert calls == [("inspect_ledger", {}), ("record_entry", {"note": "hi"})]

@@ -15,11 +15,12 @@ from silisocs.environments.backends.resource_market.app import ResourceMarketApp
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
+from tests._game_master import recorded
 
 
 @pytest.fixture
 def twitter(tmp_path: Any):
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"])
     yield app
     app.shutdown()
@@ -36,7 +37,7 @@ def _call(app: Any, action: str, **kwargs: Any) -> tuple[bool, str]:
 
 def test_agents_never_share_an_account(tmp_path: Any) -> None:
     for cls in (TwitterLikeApp, RedditLikeApp):
-        app = cls(db_path=str(tmp_path / f"{cls.__name__}.db"))
+        app = recorded(cls(db_path=str(tmp_path / f"{cls.__name__}.db")))
         try:
             app.setup_social_state(agent_names=["Mary Ann Smith", "Mary Ann Jones"])
             assert len(set(app._user_mapping.values())) == 2
@@ -158,13 +159,8 @@ def test_reddit_hot_score_favours_newer_posts() -> None:
 
 
 def test_reddit_posts_record_their_episode(tmp_path: Any) -> None:
-    class _Logger:
-        episode_idx = 4
-
-        def log(self, row: dict) -> None:
-            del row
-
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"), action_logger=_Logger())
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
+    app.recorder.set_episode(4)
     try:
         app.setup_social_state(agent_names=["Alice"])
         _call(app, "create_reddit_post", agent_name="Alice", subreddit="general", title="t",
@@ -176,7 +172,7 @@ def test_reddit_posts_record_their_episode(tmp_path: Any) -> None:
 
 
 def test_reddit_duplicate_membership_changes_are_not_commits(tmp_path: Any) -> None:
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         app.setup_social_state(agent_names=["Alice", "Bob"])
         assert (
@@ -193,7 +189,7 @@ def test_reddit_duplicate_membership_changes_are_not_commits(tmp_path: Any) -> N
 
 
 def test_reddit_custom_mode_posts_to_the_default_subreddit(tmp_path: Any) -> None:
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         app.setup_social_state(
             agent_names=["Alice"],
@@ -208,7 +204,7 @@ def test_reddit_custom_mode_posts_to_the_default_subreddit(tmp_path: Any) -> Non
 
 
 def test_reddit_single_role_string_is_not_a_substring_match(tmp_path: Any) -> None:
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         app.setup_social_state(
             agent_names=["Alice", "Bob"],
@@ -271,7 +267,7 @@ def test_reddit_popular_feed_pages_by_score(tmp_path: Any) -> None:
 
 
 def test_market_rejects_invented_resources_and_fractions() -> None:
-    app = ResourceMarketApp()
+    app = recorded(ResourceMarketApp())
     app.initialize(["A", "B"])
     assert _call(app, "produce_resource", agent_name="A", resource="gold", quantity=1)[0] is False
     assert _call(app, "produce_resource", agent_name="A", resource="food", quantity=5)[0] is False
@@ -284,7 +280,7 @@ def test_market_rejects_invented_resources_and_fractions() -> None:
 
 
 def test_virtual_space_conversations_stay_in_the_room() -> None:
-    app = VirtualSpaceApp()
+    app = recorded(VirtualSpaceApp())
     app.initialize(["A", "B", "C"])
     _call(app, "move", agent_name="C", destination="garden")
     _call(app, "talk", agent_name="A", target_user="B", message="secret")
@@ -293,7 +289,7 @@ def test_virtual_space_conversations_stay_in_the_room() -> None:
 
 
 def test_messages_arrive_at_the_next_round() -> None:
-    app = MessagingApp()
+    app = recorded(MessagingApp())
     app.initialize(["A", "B"])
     _call(app, "send_message", agent_name="A", recipient="B", text="hello")
     assert "hello" in app.observe("A", step=0)  # the sender sees it at once
@@ -302,16 +298,10 @@ def test_messages_arrive_at_the_next_round() -> None:
 
 
 def test_public_goods_rejects_fractions_and_play_after_the_last_round() -> None:
-    app = PublicGoodsApp(num_rounds=1)
+    app = recorded(PublicGoodsApp(num_rounds=1))
     app.initialize(["A", "B"])
     assert _call(app, "contribute", agent_name="A", amount=2.5)[0] is False
     assert _call(app, "contribute", agent_name="A", amount=2)[0] is True
 
-    class _Logger:
-        episode_idx = 1
-
-        def log(self, row: dict) -> None:
-            del row
-
-    app.action_logger = _Logger()
+    app.recorder.set_episode(1)
     assert _call(app, "contribute", agent_name="B", amount=2)[0] is False

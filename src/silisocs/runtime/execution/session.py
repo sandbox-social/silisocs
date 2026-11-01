@@ -31,6 +31,7 @@ from silisocs.agents.harness.runtime import (
     setup_harness_tool_server,
 )
 from silisocs.agents.memory import build_memory_policy
+from silisocs.environments.gm.base_game_master import named_backends
 from silisocs.evaluations.probes.deployment import DefaultProbeRunner
 from silisocs.evaluations.vocabulary import RunStatus
 from silisocs.initialization.agents import build_agent_initializer
@@ -46,6 +47,7 @@ from silisocs.runtime.checkpointing import (
     run_checkpoint_restores,
     save_checkpoint,
     should_save_checkpoint,
+    warn_unresumable,
 )
 from silisocs.runtime.configuration.external import (
     merge_external_group_overrides,
@@ -264,6 +266,9 @@ def _build_and_run(
             if branch_seed is not None:
                 random.seed(branch_seed)
     run.log_startup_phase("engine_initialize", time.time() - t0)
+    # After restore (a branch child has inherited its parent's record by now) and
+    # before the loop's prepare, so a resume replays the live interventions too.
+    _attach_live_interventions(cfg, sim_engine, output_dir, run.run_events)
 
     # Provisional manifest: the run becomes loadable (Studio run page, live
     # Watch panels) while it executes. Status "running" tells consumers the
@@ -366,6 +371,7 @@ def _construct_runtime(
         memory_factory=memory_factory,
     )
     teardown.callback(_shutdown_backends, runtime_objects.game_masters)
+    warn_unresumable(cfg, runtime_objects.game_masters)
     run.game_masters = runtime_objects.game_masters_by_sequence()
     _share_agent_names(run.models, [agent.name for agent in runtime_objects.agents])
     run.log_startup_phase("runtime_construction", time.time() - t0)
@@ -445,6 +451,25 @@ def _attach_run_control(
     if run_controller is not None:
         run_controller.start()
         teardown.callback(run_controller.close)
+
+
+def _attach_live_interventions(
+    cfg: DictConfig, sim_engine: Any, output_dir: str, run_events: Any
+) -> None:
+    """Load the live interventions this run applied; take new ones under ``control_file``.
+
+    Every run loads its record (a resume replays it); only a run Studio drives
+    through the ``control_file`` controller reads ``interventions.inbox``.
+    """
+    schedule = getattr(sim_engine, "interventions", None)
+    if schedule is None:
+        return
+    schedule.load_live_record(output_dir)
+    controller = OmegaConf.select(cfg, "sim.engine.control.built_in", default=None)
+    if controller == "control_file" and not OmegaConf.select(
+        cfg, "sim.engine.control.class_path", default=None
+    ):
+        schedule.take_requests(output_dir, emit=run_events.emit)
 
 
 def _initialize_engine(
@@ -555,9 +580,10 @@ def _restore_checkpoint(
 def _shutdown_backends(game_masters: Sequence[Any]) -> None:
     """Stop each backend's platform engine (SQLite writer threads, connections)."""
     for gm in game_masters:
-        shutdown = getattr(getattr(gm, "backend", None), "shutdown", None)
-        if callable(shutdown):
-            shutdown()
+        for _, _, backend in named_backends(gm):
+            shutdown = getattr(backend, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
 
 
 def compose_config(

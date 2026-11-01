@@ -5,24 +5,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from silisocs.environments.backends.resource_market.app import ResourceMarketApp
-from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.gm.components.factory import generic_component_defaults
 
 
-def test_generic_component_defaults_follow_backend_capability() -> None:
-    generic = generic_component_defaults(ResourceMarketApp)
-    assert generic == {
+def test_generic_component_defaults_are_the_backend_neutral_ones() -> None:
+    assert generic_component_defaults() == {
         "initialize": "app_initialize",
-        "observe": "app_observation",
-        "update": "none",
+        "next_acting": "all_agents",
         "action_prompt": "default",
+        "observe": "app_observation",
         "resolve": "generic_action",
+        "update": "app_update",
     }
-    assert generic_component_defaults(ResourceMarketApp, tool_calling_mode="multi")["resolve"] == (
-        "tool_calling"
-    )
-    assert generic_component_defaults(TwitterLikeApp)["observe"] == "timeline_every_turn"
+    assert generic_component_defaults(tool_calling_mode="multi")["resolve"] == "tool_calling"
 
 
 def test_warmup_loads_installed_plugins(monkeypatch, tmp_path: Path) -> None:

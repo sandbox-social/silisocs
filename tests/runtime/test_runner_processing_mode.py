@@ -225,7 +225,7 @@ def test_build_game_masters_supports_per_gm_prompt_overrides() -> None:
     assert "Beta output style" in prompts_by_name["gm_beta"]
 
 
-def test_multi_gm_specs_require_own_backend_and_components() -> None:
+def test_multi_gm_specs_require_their_own_backend() -> None:
     cfg = _base_cfg("raw")
     cfg.env.gm_orchestration = {
         "gms": [
@@ -239,21 +239,7 @@ def test_multi_gm_specs_require_own_backend_and_components() -> None:
         ]
     }
 
-    with pytest.raises(ValueError, match="backend is required"):
-        _validated_build(cfg)
-
-    cfg = _base_cfg("raw")
-    cfg.env.gm_orchestration = {
-        "gms": [
-            {
-                "gm_name": "gm_alpha",
-                "sequence": 0,
-                "backend": OmegaConf.to_container(cfg.env.gm.backend, resolve=True),
-            }
-        ]
-    }
-
-    with pytest.raises(ValueError, match="components is required"):
+    with pytest.raises(ValueError, match=r"backend \(or backends, for several\) is required"):
         _validated_build(cfg)
 
 
@@ -269,7 +255,7 @@ def test_multi_gm_specs_can_use_distinct_backends() -> None:
         "observe": {"built_in": "app_observation", "params": {}},
         "resolve": {"built_in": "parsed_action", "params": {}},
         "update": {"built_in": "disabled", "params": {}},
-        "action_prompt": {"built_in": "default", "params": {}},
+        "action_prompt": {"built_in": "default", "params": {"action_prompt": "Trade."}},
     }
     cfg.env.gm_orchestration = {
         "gms": [
@@ -305,6 +291,26 @@ def test_multi_gm_specs_can_use_distinct_backends() -> None:
     assert by_name["social_gm"].params["backend_config"]["backend_type"] == "twitter_like"
     assert by_name["market_gm"].params["backend_config"]["backend_type"] == "resource_market"
     assert by_name["market_gm"].params["backend_config"]["params"] == {"initial_cash": 5}
+
+
+def test_a_text_game_master_needs_a_prompt_naming_its_actions() -> None:
+    cfg = _base_cfg("raw")
+    cfg.env.gm.components.action_prompt.params = {}
+    with pytest.raises(ValueError, match=r"components\.action_prompt: .* has no action prompt"):
+        build_game_masters(cfg)
+    # The backend's catalog, the prompt a custom component writes, or tool schemas.
+    cfg.sim.action_mode = "generic"
+    build_game_masters(cfg)
+    cfg.sim.action_mode = "custom"
+    cfg.env.gm.components.action_prompt = {
+        "class_path": "silisocs.environments.gm.components.action_prompt."
+        "DefaultActionPromptComponent"
+    }
+    build_game_masters(cfg)
+    cfg.env.gm.components.action_prompt = {"built_in": "default"}
+    cfg.sim.tool_calling.mode = "single"
+    cfg.env.gm.components.resolve = {"built_in": "tool_calling"}
+    build_game_masters(cfg)
 
 
 def test_multi_gm_nested_backend_and_component_keys_are_strict() -> None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -53,9 +52,7 @@ class _OtherApp(BackendApp):
 
 
 def test_manifest_records_declared_and_decorator_derived_roles(tmp_path: Path) -> None:
-    gm = SimpleNamespace(name="gm", backend=_LedgerApp(), backend_type="custom")
-
-    roles = _game_master_record(gm, tmp_path)["event_semantics"]["roles"]
+    roles = _game_master_record("gm", "custom", _LedgerApp(), tmp_path)["event_semantics"]["roles"]
 
     assert roles["ledger.trade"] == ["trade"]
     assert roles["ledger.gift"] == ["gift"]

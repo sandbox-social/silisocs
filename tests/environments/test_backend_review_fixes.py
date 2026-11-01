@@ -14,6 +14,7 @@ import pytest
 from silisocs.environments.backends.reddit_like.app import RedditLikeApp, _subreddit_name
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
+from tests._game_master import recorded
 
 
 def _post_counts(platform, post_id: int) -> dict:
@@ -241,7 +242,7 @@ def test_reddit_setup_accepts_r_slash_prefixed_subreddit_names(tmp_path) -> None
     ``join_subreddit``/``get_subreddit_id`` do not, so setup created ``politics``
     and then aborted the run looking for ``r/politics``.
     """
-    app = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "rd.db")))
     try:
         app.setup_social_state(
             agent_names=["Alice", "Bob"],

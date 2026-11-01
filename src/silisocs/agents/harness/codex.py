@@ -287,7 +287,11 @@ def _toml_value(value: Any) -> str:
 
 
 def _transcript_step(item: Mapping[str, Any]) -> dict[str, Any] | None:
-    """One completed Codex item as a transcript step (``None`` for reasoning)."""
+    """One completed Codex item as a transcript step (``None`` for reasoning).
+
+    A tool use is marked ``side`` unless it is one of the run's own MCP tools: side
+    tools are recorded as the agent's own actions, apart from its backend actions.
+    """
     kind = item.get("type")
     if kind == "agent_message":
         return {"type": "text", "text": preview(item.get("text") or "")}
@@ -298,6 +302,7 @@ def _transcript_step(item: Mapping[str, Any]) -> dict[str, Any] | None:
             "input": item.get("arguments"),
             "status": item.get("status"),
             "is_error": bool(item.get("error")),
+            "side": item.get("server") != MCP_SERVER_NAME,
         }
     if kind == "command_execution":
         return {
@@ -306,12 +311,14 @@ def _transcript_step(item: Mapping[str, Any]) -> dict[str, Any] | None:
             "input": preview(item.get("command") or ""),
             "status": item.get("status"),
             "exit_code": item.get("exit_code"),
+            "side": True,
         }
     if kind in ("web_search", "file_change"):
         return {
             "type": "tool_use",
             "name": kind,
             "input": preview(item.get("query") or item.get("changes")),
+            "side": True,
         }
     if kind == "error":
         return {"type": "error", "message": preview(item.get("message") or "")}

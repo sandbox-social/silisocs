@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import functools
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from silisocs.environments.backends.factory import resolve_backend_class
-from silisocs.environments.gm.components.factory import (
-    default_resolve_built_in,
-    resolve_component_class,
-)
+from silisocs.environments.gm.components.factory import ROLE_SPECS, resolve_component_class
 from silisocs.runtime.class_loading import slot_parts
 
 _ACTION_MODES = {"custom", "generic"}
@@ -75,32 +70,16 @@ def validate_resolve_tool_calling(
     )
 
 
-def selected_resolve_class(
-    slot: Any, *, backend: Callable[[], type[Any] | None], action_mode: str
-) -> tuple[str, type[Any]]:
+def selected_resolve_class(slot: Any) -> tuple[str, type[Any]]:
     """Return ``(built_in name, class)`` a resolve slot selects, without building it.
 
-    ``class_path`` wins (the name is then ''); a slot naming neither gets the
-    components factory's default for the GM's backend class — ``backend`` is only
-    called in that case, so a configured slot never imports its backend.
+    ``class_path`` wins (the name is then ''); a slot naming neither gets the role's
+    default.
     """
     built_in, class_path, _ = slot_parts(slot or {})
-    backend_cls = None if (built_in or class_path) else backend()
-    if not (built_in or class_path):
-        built_in = default_resolve_built_in(backend_cls, action_mode=action_mode)
-    resolve_class = resolve_component_class(
-        {"built_in": built_in, "class_path": class_path}, backend=backend_cls
-    )
+    built_in = built_in or ("" if class_path else ROLE_SPECS["resolve"].default)
+    resolve_class = resolve_component_class({"built_in": built_in, "class_path": class_path})
     return ("" if class_path else built_in), resolve_class
-
-
-def _backend_class(cfg: DictConfig, prefix: str) -> type[Any] | None:
-    """The backend class configured at ``{prefix}.backend`` (None when no type is set)."""
-    backend_type = str(OmegaConf.select(cfg, f"{prefix}.backend.type") or "").strip()
-    class_path = str(OmegaConf.select(cfg, f"{prefix}.backend.class_path") or "").strip()
-    if not backend_type and not class_path:
-        return None
-    return resolve_backend_class(backend_type, class_path=class_path or None)
 
 
 @dataclass(frozen=True)
@@ -123,12 +102,7 @@ class RuntimeProjection:
         resolve_built_in = ""
         for index, prefix in enumerate(_globally_governed_gm_prefixes(cfg)):
             built_in, resolve_class = selected_resolve_class(
-                OmegaConf.select(cfg, f"{prefix}.components.resolve"),
-                backend=functools.partial(_backend_class, cfg, prefix),
-                action_mode=(
-                    normalize_action_mode(OmegaConf.select(cfg, f"{prefix}.action_mode"))
-                    or action_mode
-                ),
+                OmegaConf.select(cfg, f"{prefix}.components.resolve")
             )
             validate_resolve_tool_calling(
                 tool_calling_mode=tool_calling_mode,

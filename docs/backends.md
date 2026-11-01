@@ -37,6 +37,13 @@ defaults:
     - env: reddit_like
 ```
 
+One game master can also hold several backends (`env.gm.backends`), agents acting
+across all of them with `<backend>__<action>` names — see
+[Several backends](configuration.md#several-backends). A backend needs nothing extra
+to take part: its own `initialize` / `observe` / `update` hooks serve the default
+components there as they do alone, a component written for it alone still runs on
+it, and it never holds a handle to another backend.
+
 The Mastodon backend requires the optional dependency extra:
 
 ```sh
@@ -358,7 +365,8 @@ implements (`name`, `description`, `@app_action` methods, optional hooks and
 capability ClassVars). The machinery it inherits lives in three sibling modules
 you never edit: `actions` (`@app_action`, `ActionResult`, descriptors and argument
 parsing), `action_surface` (catalog, aliases, filters, invocation, tool schemas)
-and `event_log` (loggers, episode stamping, the committed-events mirror). The
+and `event_log` (how a backend reports into its game master's `EventRecorder`,
+which owns the logs, the episode clock and the committed events). The
 social tier (`SocialBackendApp`, `PlatformBackedSocialApp`, `CustomVerb`) lives in
 `silisocs.environments.backends.social.app`:
 
@@ -529,14 +537,12 @@ where the mistake is, rather than showing up as missing output later).
    under the backend's state lock, so you never need a lock of your own. Branch routers read backends without that lock,
    so a router must only read, never mutate, backend state.
 5. **Accept the runtime's constructor kwargs, or `**kwargs`.** The factory passes
-   `action_logger`, `app_description`, and `db_path` to constructors that name
-   them (a dataclass field is the shipped pattern). You do
-   not have to accept any of them — `action_logger` is wired after construction
-   either way — but a constructor that *does* name `action_logger` receives it in
-   time for `__post_init__`.
+   `app_description` and `db_path` to constructors that name them (a dataclass
+   field is the shipped pattern); you do not have to accept either. A backend
+   owns no logger: its game master records what it does.
 6. **For checkpointing**, pick one: override both `get_state()` and `set_state()`
-   and set `provides_checkpoint_state = True` (your own state only — the
-   committed-events mirror is checkpointed beside it for you); or register a
+   and set `provides_checkpoint_state = True` (your own state only — the game
+   master checkpoints the committed events); or register a
    replay mapper; or
    configure a custom `sim.checkpoint.restore` strategy. Setting the flag while
    inheriting either base no-op is rejected at build time — it would restore
@@ -558,11 +564,10 @@ it (viewer discovery reads it from there).
 #### GM components for a non-social backend
 
 Four built-in components call `SocialBackendApp`-only methods, so a generic
-backend must pick the generic ones. Omitting the `observe` or `resolve` slot is
-safe — the default follows the backend (`app_observation` / `generic_action` for
-a generic one, `timeline_every_turn` / `parsed_action` for a social one; under
-`sim.action_mode: generic` the resolve default is `generic_action` everywhere) —
-but naming a social component explicitly raises a `TypeError` at GM build:
+backend must pick the generic ones. Omitting a slot is safe — every default is
+backend-neutral (`app_initialize`, `app_observation`, `generic_action`,
+`app_update`, which call the backend's own hooks) — but naming a social component
+explicitly raises a `TypeError` at GM build:
 
 | Slot | Social built-in | Generic built-in |
 |---|---|---|
@@ -571,8 +576,8 @@ but naming a social component explicitly raises a `TypeError` at GM build:
 | `resolve` | `parsed_action` | `generic_action` or `tool_calling` |
 | `update` | `social_recommendation` | `app_update` (or `none`) |
 
-A custom component that needs a social backend declares
-`required_backend = SocialBackendApp` and is checked the same way.
+A custom component is checked the same way, by reading what its code uses on its
+backend ([Component compatibility](configuration.md#component-compatibility)).
 
 Because a scenario's flat `env.yaml` is *merged* over the default (social) env
 group, clearing an inherited params block needs `params: null` — `params: {}`
@@ -655,12 +660,10 @@ A backend supports checkpoint restore in either (or both) of two ways.
    `provides_checkpoint_state = True` and make `get_state()` / `set_state()`
    round-trip the full backend state. Restore applies the saved block directly.
    Every shipped backend does this — it is the simplest and most robust path.
-   Return only your own state: checkpoints go through the base's
-   `checkpoint_state()` / `restore_checkpoint_state(state)`, which add the
-   committed-events mirror under the reserved `committed_events` key and restore
-   it around your `set_state` (before it, so a replaying `set_state` can read the
-   history via `iter_committed_events()`, and again after it, so the mirror is
-   exact).
+   Return only your own state: the game master checkpoints the committed events
+   itself and restores them around your `set_state` (before it, so a replaying
+   `set_state` can read the history via `iter_committed_events()`, and again
+   after it, so the record is exact).
 
     ```python
     class YourBackendApp(BackendApp):
@@ -714,6 +717,13 @@ A bespoke restore that a stateless mapper cannot express is a custom
 is no `event_to_replay_action` method to override and no `supports_action_replay`
 flag — restore support is expressed through the two paths above.)
 
+**A backend acts only through a game master.** The game master records what
+happens: it owns an `EventRecorder` (`gm.recorder`) holding the action, exposure and
+harness logs, the episode clock and the committed events, and attaches every
+backend it owns to it. A backend reports into that recorder; it writes no file and
+keeps no clock. Invoking an action on a backend no game master owns raises (in a
+test, attach one: `EventRecorder().attach(backend)`).
+
 **Committed-only action log.** `action_events.jsonl` is the canonical log of
 actions that committed a state change or performed a deliberate logged read.
 The invocation layer records a plain return or
@@ -726,7 +736,7 @@ an injected intervention that is rejected fails the run instead (no agent would
 see the refusal); any other raised exception is also counted in
 `backend_action_errors`.
 Checkpoint replay runs actions inside `backend.replaying(episode)`, which updates
-the committed-events mirror without writing the already-logged rows again. Use
+the committed-events record without writing the already-logged rows again. Use
 `invoke_action_detailed(name, kwargs) -> (committed, result)` when a caller needs
 the outcome; `invoke_action_with_kwargs` is the string-only view.
 
@@ -739,18 +749,15 @@ suppression is scoped to the innermost action of the same backend: an action tha
 invokes another action of its backend logs both rows, and logging on a *different*
 backend from inside an action leaves the action's own row intact.
 
-**Episode stamping.** Every row carries the engine's episode: at each step
-boundary (and before an intervention fires) the runtime calls
-`backend.set_episode_index(step)`, which stamps every logger named in the
-class-level `episode_loggers` tuple (`action_logger`, `exposure_logger`,
-`harness_logger`). A backend that owns another logger extends that tuple. Read
-the episode with `current_episode()` (0 before the first step) or
-`episode_index` (`None` when unstamped) — never through a logger attribute.
+**Episode clock.** Every row carries the engine's episode: at each step boundary
+(and before an intervention fires) the runtime stamps the game master's recorder
+(`gm.recorder.set_episode(step)`). A backend reads the episode with
+`current_episode()` (0 before the first step) — it keeps no clock of its own.
 
-**Committed-events mirror (runtime read path).** Every committed row
-also appends one record — `{label, source_user, episode, data}` — to an in-memory
-mirror on `BackendApp` (every backend, social or not — `count_committed_events`,
-`iter_committed_events`, and its checkpoint round-trip all live there), so scenario code
+**Committed events (runtime read path).** Every committed row also appends one
+record — `{label, source_user, episode, data, backend}` — to the recorder's
+in-memory record, which every backend reads through `count_committed_events` and
+`iter_committed_events` (its own events), so scenario code
 (branch routers, intervention conditions, state-dependent policies) can query
 committed history at runtime
 instead of scraping `action_events.jsonl` and reaching into logger internals:
@@ -773,16 +780,13 @@ the payload paths of every `*.text` semantic field the backend class declares �
 `communication.text` for messaging — so
 it works across backends, e.g. Reddit's `content`/`title`; a backend declaring no
 text field never matches). Yielded records are copies:
-mutating a result (including its `data`) never touches the mirror. The mirror
-reflects the log exactly, so system/bookkeeping labels (`init_*`, recsys) appear
-too — pass `labels` to scope to agent actions — and it is per-backend (per game
-master in multi-GM runs), matching the per-GM log isolation. Iteration is in commit
-order, which is scheduling-dependent under concurrent turns, so don't rely on it for
-ordering (use the filters/counts, which are order-independent).
-Memory/checkpoint cost is O(committed events). A backend that sets
-`provides_checkpoint_state = True` round-trips the mirror for free (the
-checkpoint wrapper saves it beside `get_state()`); replay-restored backends
-rebuild it as restore re-fires the log path.
+mutating a result (including its `data`) never touches the record. It reflects the
+log exactly, so system/bookkeeping labels (`init_*`, recsys) appear too — pass
+`labels` to scope to agent actions. Iteration is in commit order, which is
+scheduling-dependent under concurrent turns, so don't rely on it for ordering (use
+the filters/counts, which are order-independent). Memory/checkpoint cost is
+O(committed events). The game master checkpoints the record; replay-restored
+backends rebuild it as restore re-fires the log path.
 
 ---
 

@@ -10,6 +10,7 @@ import logging
 from collections.abc import Collection, Mapping
 from typing import Any, ClassVar
 
+from silisocs.environments.gm.backend_set import posting_backend
 from silisocs.runtime.class_loading import call_capability
 from silisocs.runtime.types import ActionOutput, ToolCall
 from silisocs.simulation_engines.interventions.base import (
@@ -74,7 +75,8 @@ class _InjectPost(InterventionHandler):
 
     kind = "inject_post"
     persistent = False
-    allowed_keys = frozenset({"text", "args", "gm"})
+    # ``backend`` names which of a GM's several backends takes the post.
+    allowed_keys = frozenset({"text", "args", "gm", "backend"})
     account_keys = ("author",)
     retired_keys: ClassVar[Mapping[str, str]] = {
         "subreddit": "backend-specific post arguments go in args: {<argument>: <value>} "
@@ -102,9 +104,10 @@ class _InjectPost(InterventionHandler):
 
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
         gm = resolve_gm(action, ctx)
+        backend, qualify = posting_backend(gm, action.get("backend"))
         author = str(action["author"]).strip()
         call = call_capability(
-            gm.backend,
+            backend,
             "post_action",
             author,
             str(action["text"]).strip(),
@@ -113,20 +116,20 @@ class _InjectPost(InterventionHandler):
             hint=_POST_HINT,
         )
         if author not in {agent.name for agent in ctx.agents}:
-            _ensure_account(gm, author)
-        ctx.resolve_action(gm, author, ActionOutput.from_tool_calls([call]))
+            _ensure_account(backend, author)
+        ctx.resolve_action(gm, author, ActionOutput.from_tool_calls([qualify(call)]))
 
 
 _POST_HINT = "Post through one of its catalog actions instead (inject_action)."
 
 
-def _ensure_account(gm: Any, author: str) -> None:
-    """Give a non-agent ``inject_post`` author an account on the GM's backend."""
-    ensure_account = getattr(gm.backend, "ensure_account", None)
+def _ensure_account(backend: Any, author: str) -> None:
+    """Give a non-agent ``inject_post`` author an account on the posting backend."""
+    ensure_account = getattr(backend, "ensure_account", None)
     if not callable(ensure_account):
         raise ValueError(
             f"inject_post: {author!r} is not a simulated agent and backend "
-            f"{type(gm.backend).__name__} has no accounts to post from (ensure_account)."
+            f"{type(backend).__name__} has no accounts to post from (ensure_account)."
         )
     try:
         ensure_account(author)

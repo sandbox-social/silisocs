@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from omegaconf import OmegaConf
 
-from silisocs.environments.backends.base import BackendApp
+from silisocs.environments.backends.event_log import EventRecorder
 from silisocs.environments.gm.components.base import BaseComponent
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.types import ActionOutput, ToolCall
@@ -51,15 +51,6 @@ class _Logger:
 
 
 class _Backend:
-    # The BackendApp stamping seam, borrowed: this fake is not a full backend.
-    episode_loggers = BackendApp.episode_loggers
-    set_episode_index = BackendApp.set_episode_index
-
-    def __init__(self) -> None:
-        self.action_logger = _Logger()
-        self.exposure_logger = _Logger()
-        self.harness_logger = _Logger()
-
     def post_action(self, author: str, text: str, **arguments: Any) -> ToolCall:
         # The SocialBackendApp capability: the backend owns its post verb + defaults.
         return ToolCall("make_post", {"body": text, "channel": "main", **arguments})
@@ -70,6 +61,10 @@ class _GM:
         self.name = name
         self.backend_type = backend_type
         self.backend = _Backend()
+        # The GM owns the recorder: its loggers and the episode clock.
+        self.recorder = EventRecorder(
+            action_logger=_Logger(), exposure_logger=_Logger(), harness_logger=_Logger()
+        )
         self.observe_c: Any = _RecsysComponent()
         self.update_c: Any = _RecsysComponent()
         self.resolved: list[tuple[str, Any, int]] = []
@@ -83,7 +78,7 @@ class _GM:
 
     def resolve_action(self, agent_name: str, action: Any) -> str:
         # Capture the episode the injected action would be logged under.
-        self.resolved.append((agent_name, action, self.backend.action_logger.episode_idx))
+        self.resolved.append((agent_name, action, self.recorder.action_logger.episode_idx))
         return "ok"
 
 
@@ -740,7 +735,7 @@ def test_inject_post_resolves_action_on_gm() -> None:
     # The injected action is stamped with THIS step's episode (interventions fire
     # before run_step sets the episode index).
     assert episode == 7
-    assert gm.backend.exposure_logger.episode_idx == 7
+    assert gm.recorder.exposure_logger.episode_idx == 7
 
 
 def test_inject_action_resolves_arbitrary_tool_call() -> None:
@@ -782,9 +777,9 @@ def test_ctx_stamp_episode_covers_all_loggers() -> None:
     gm = _GM()
     ctx = _ctx(_Engine(), [gm], [], step=9)
     ctx.stamp_episode(gm)
-    assert gm.backend.action_logger.episode_idx == 9
-    assert gm.backend.exposure_logger.episode_idx == 9
-    assert gm.backend.harness_logger.episode_idx == 9
+    assert gm.recorder.action_logger.episode_idx == 9
+    assert gm.recorder.exposure_logger.episode_idx == 9
+    assert gm.recorder.harness_logger.episode_idx == 9
 
 
 def test_ctx_resolve_action_stamps_then_resolves() -> None:

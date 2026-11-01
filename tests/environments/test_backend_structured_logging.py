@@ -18,6 +18,7 @@ from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.resolve import GenericActionResolveComponent
 from silisocs.runtime.checkpointing.restore import _replay_event_fields
 from silisocs.runtime.types import ActionOutput
+from tests._game_master import game_master_over, recorded
 
 
 class _RecordingLogger:
@@ -33,7 +34,7 @@ class _RecordingLogger:
 
 def test_structured_logging_is_available_to_every_backend():
     assert BackendApp._log_action_event is SocialBackendApp._log_action_event
-    for name in ("iter_committed_events", "count_committed_events", "_committed_event_log"):
+    for name in ("iter_committed_events", "count_committed_events", "log_event", "recorder"):
         assert hasattr(BackendApp, name)
 
 
@@ -45,17 +46,23 @@ def test_committed_mirror_tracks_the_log_on_a_plain_backend():
         def description(self) -> str:
             return "test backend"
 
-    app = Counter()
-    app.action_logger = _RecordingLogger(episode_idx=2)
+    app = recorded(Counter(), action_logger=_RecordingLogger())
+    app.recorder.set_episode(2)
     app._log_action_event("Alex", "tick", {"value": 1})
 
-    assert app.action_logger.rows == [
+    assert app.recorder.action_logger.rows == [
         {"source_user": "Alex", "label": "tick", "data": {"value": 1}}
     ]
     assert app.count_committed_events(labels=["tick"]) == 1
     assert app.count_committed_events(agent="Blair") == 0
     (event,) = app.iter_committed_events()
-    assert event == {"label": "tick", "source_user": "Alex", "episode": 2, "data": {"value": 1}}
+    assert event == {
+        "label": "tick",
+        "source_user": "Alex",
+        "episode": 2,
+        "data": {"value": 1},
+        "backend": "",
+    }
 
 
 @pytest.fixture
@@ -64,7 +71,7 @@ def market():
         production_capabilities={"farmer": {"food": 3}},
         role_needs={},
     )
-    app.action_logger = _RecordingLogger()
+    recorded(app, action_logger=_RecordingLogger())
     app.initialize(agent_names=["Alex", "Blair"], sim_roles={"Alex": "farmer"})
     return app
 
@@ -79,7 +86,7 @@ def test_market_actions_log_actor_label_and_payload(market):
     )
     market.invoke_action_detailed("buy_listing", {"agent_name": "Blair", "listing_id": 1})
 
-    rows = [row for row in market.action_logger.rows if "label" in row]
+    rows = [row for row in market.recorder.action_logger.rows if "label" in row]
     assert [(row["source_user"], row["label"]) for row in rows] == [
         ("Alex", "produce_resource"),
         ("Alex", "list_resource"),
@@ -104,19 +111,20 @@ def test_market_failed_actions_leave_no_committed_row(market):
         "consume_resource", {"agent_name": "Alex", "resource": "food", "quantity": 99}
     )[0]
 
-    assert [row for row in market.action_logger.rows if "label" in row] == []
+    assert [row for row in market.recorder.action_logger.rows if "label" in row] == []
     assert market.count_committed_events() == 0
 
 
 def test_virtual_space_actions_log_structured_events():
-    app = VirtualSpaceApp(rooms=["atrium"], starting_room="atrium")
-    app.action_logger = _RecordingLogger()
+    app = recorded(
+        VirtualSpaceApp(rooms=["atrium"], starting_room="atrium"), action_logger=_RecordingLogger()
+    )
     app.initialize(agent_names=["Alex", "Blair"])
     app.invoke_action_detailed(
         "talk", {"agent_name": "Alex", "target_user": "Blair", "message": "hello"}
     )
 
-    (row,) = [row for row in app.action_logger.rows if "label" in row]
+    (row,) = [row for row in app.recorder.action_logger.rows if "label" in row]
     assert row["source_user"] == "Alex"
     assert row["label"] == "talk"
     assert row["data"]["target_user"] == "Blair"
@@ -127,12 +135,12 @@ def test_market_state_round_trips_through_a_checkpoint(market):
     market.invoke_action_detailed(
         "produce_resource", {"agent_name": "Alex", "resource": "food", "quantity": 2}
     )
-    state = market.checkpoint_state()
+    state = game_master_over(market, backend_type="resource_market").get_state()
 
     restored = ResourceMarketApp(production_capabilities={"farmer": {"food": 3}}, role_needs={})
-    restored.action_logger = _RecordingLogger()
+    recorded(restored, action_logger=_RecordingLogger())
     restored.initialize(agent_names=["Alex", "Blair"], sim_roles={"Alex": "farmer"})
-    restored.restore_checkpoint_state(state)
+    game_master_over(restored, backend_type="resource_market").set_state(state)
     assert "Alex produced 2 food." in restored.observe("Alex")
     assert list(restored.iter_committed_events()) == list(market.iter_committed_events())
 
@@ -163,8 +171,7 @@ class _AutoLoggingBackend(BackendApp):
 
 
 def test_auto_logging_contract() -> None:
-    app = _AutoLoggingBackend()
-    app.action_logger = _RecordingLogger()
+    app = recorded(_AutoLoggingBackend(), action_logger=_RecordingLogger())
 
     assert app.invoke_action_detailed(
         "change", {"agent_name": "Alex", "value": 3, "optional": None}
@@ -173,7 +180,7 @@ def test_auto_logging_contract() -> None:
     assert app.invoke_action_detailed("inspect", {"agent_name": "Alex"}) == (True, "state")
     assert app.invoke_action_detailed("manual", {"agent_name": "Alex"}) == (True, "manual")
 
-    assert app.action_logger.rows == [
+    assert app.recorder.action_logger.rows == [
         {
             "source_user": "Alex",
             "label": "changed",
@@ -188,15 +195,13 @@ def test_auto_logging_contract() -> None:
 
 
 def test_text_invocation_unwraps_action_result() -> None:
-    app = _AutoLoggingBackend()
-    app.action_logger = _RecordingLogger()
+    app = recorded(_AutoLoggingBackend(), action_logger=_RecordingLogger())
     assert app.invoke_action_by_name("change", "agent_name: Alex\nvalue: 4") == "done"
-    assert app.action_logger.rows[0]["data"]["derived"] == 8
+    assert app.recorder.action_logger.rows[0]["data"]["derived"] == 8
 
 
 def test_finished_is_an_attributed_control_event() -> None:
-    app = _AutoLoggingBackend()
-    app.action_logger = _RecordingLogger()
+    app = recorded(_AutoLoggingBackend(), action_logger=_RecordingLogger())
     resolve = GenericActionResolveComponent(backend=app)
 
     result = resolve.resolve(
@@ -205,7 +210,7 @@ def test_finished_is_an_attributed_control_event() -> None:
     )
 
     assert result == "Finished action episode"
-    assert app.action_logger.rows == [
+    assert app.recorder.action_logger.rows == [
         {
             "source_user": "Alex",
             "label": "finish_action_episode",

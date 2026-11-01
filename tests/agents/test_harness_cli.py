@@ -36,6 +36,7 @@ from silisocs.agents.harness.runtime import setup_harness_tool_server
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.runtime.io.redaction import is_secret_key
 from silisocs.runtime.language_models import NoLanguageModel
+from tests._game_master import bridge_over, recorded
 
 _FAKE_CLI = str(Path(__file__).with_name("_fake_harness_cli.py"))
 
@@ -50,9 +51,9 @@ class _Log:
 
 @pytest.fixture
 def backend(tmp_path: Path) -> Iterator[TwitterLikeApp]:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app.setup_social_state(agent_names=["Alice", "Bob"], following_graph={})
-    app.action_logger = _Log()
+    recorded(app, action_logger=_Log())
     yield app
     app.shutdown()
 
@@ -93,7 +94,7 @@ def _bound(agents: list[Any], proxy: HarnessModelProxy, tmp_path: Path) -> McpTo
 
 
 def _turn(agent: Any, backend: TwitterLikeApp) -> Any:
-    surface = ToolSurface(backend=backend, agent_name=agent.name)
+    surface = bridge_over(backend, agent.name)
     request = HarnessTurnRequest(agent_name=agent.name, prompt="What now?", surface=surface)
     return agent.adapter.run_turn(request), surface
 
@@ -490,7 +491,9 @@ def test_the_cli_environment_drops_every_secret_but_its_own(
 
 def test_a_missing_cli_or_binding_fails_loudly(tmp_path: Path) -> None:
     adapter = ClaudeCodeAdapter(name="Alice")
-    surface = ToolSurface(backend=None, agent_name="Alice")
+    surface = ToolSurface(
+        backend=None, agent_name="Alice", dispatch=lambda name, arguments: (False, "")
+    )
     with pytest.raises(HarnessProcessError, match="no process binding"):
         adapter.run_turn(HarnessTurnRequest(agent_name="Alice", prompt="x", surface=surface))
     parsed = ClaudeCodeAdapter(name="Alice")._parse(
@@ -564,7 +567,7 @@ def test_mcp_server_authenticates_routes_and_follows_the_transport(backend: Twit
         listed = _post(server, token, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]
         assert listed["result"]["tools"] == []
 
-        surface = ToolSurface(backend=backend, agent_name="Alice")
+        surface = bridge_over(backend, "Alice")
         with server.registry.bound("Alice", surface):
             names = [
                 tool["name"]

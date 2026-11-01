@@ -9,6 +9,7 @@ from silisocs.environments.backends.reddit_like.app import RedditLikeApp
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
+from tests._game_master import recorded
 
 
 def test_twitter_timeline_oracle_follower_chronological_matches_expected_posts(tmp_path) -> None:
@@ -30,11 +31,11 @@ def test_twitter_timeline_oracle_follower_chronological_matches_expected_posts(t
 
 
 def test_twitter_like_app_checkpoint_state_restores_sqlite_backend(tmp_path) -> None:
-    app = TwitterLikeApp(db_path=str(tmp_path / "twitter_source.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "twitter_source.db")))
     app.setup_social_state(agent_names=["Alice Smith", "Bob Stone"], following_graph={})
     app.create_tweet(agent_name="Alice Smith", status="checkpoint tweet")
 
-    restored = TwitterLikeApp(db_path=str(tmp_path / "twitter_restored.db"))
+    restored = recorded(TwitterLikeApp(db_path=str(tmp_path / "twitter_restored.db")))
     restored.set_state(app.get_state())
 
     timeline = restored._platform.get_feed("firehose", limit=10)["posts"]
@@ -102,7 +103,7 @@ def test_reddit_timeline_oracle_follower_chronological_matches_expected_posts(tm
 
 
 def test_reddit_like_app_checkpoint_state_restores_sqlite_backend(tmp_path) -> None:
-    app = RedditLikeApp(db_path=str(tmp_path / "reddit_source.db"))
+    app = recorded(RedditLikeApp(db_path=str(tmp_path / "reddit_source.db")))
     app.setup_social_state(
         agent_names=["Alice Smith", "Bob Stone"],
         graph_config={"subreddits": [{"name": "general", "roles": "all"}]},
@@ -114,7 +115,7 @@ def test_reddit_like_app_checkpoint_state_restores_sqlite_backend(tmp_path) -> N
         content="checkpoint post",
     )
 
-    restored = RedditLikeApp(db_path=str(tmp_path / "reddit_restored.db"))
+    restored = recorded(RedditLikeApp(db_path=str(tmp_path / "reddit_restored.db")))
     restored.set_state(app.get_state())
 
     timeline = restored._platform.get_feed("home", username="bobstone", limit=10)["posts"]

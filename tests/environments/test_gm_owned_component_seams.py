@@ -26,7 +26,9 @@ from silisocs.environments.gm.components.factory import (
     build_component,
     build_role_components,
 )
+from silisocs.environments.gm.components.initialize import InitializationContext
 from silisocs.environments.gm.components.observe import EpisodeObservation
+from silisocs.environments.gm.components.resolve import execute_tool_calls
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.environments.gm.game_master import ComponentGameMaster, MultiFlowGameMaster
 from silisocs.exceptions import ConfigurationError
@@ -42,6 +44,7 @@ from silisocs.runtime.types import (
 )
 from silisocs.simulation_engines.policies.routers import BranchSpec
 from silisocs.simulation_engines.policies.steps import FlowStepStrategy, MultiGMStepStrategy
+from tests._game_master import recorded
 
 
 class BarePrompt(ActionPromptComponent):
@@ -175,7 +178,7 @@ def _context(backend: Any, names: tuple[str, ...] = ("Alice",)) -> GameMasterCon
 
 @pytest.fixture
 def market() -> Any:
-    app = ResourceMarketApp(resources=["grain"])
+    app = recorded(ResourceMarketApp(resources=["grain"]))
     app.initialize(["Alice"])
     return app
 
@@ -296,7 +299,7 @@ def test_agents_declaring_episode_observation_get_it_from_any_observe(tmp_path: 
         },
         agent_flow_tags={"F": "default", "N": "default"},
     )
-    gm.backend.set_episode_index(3)
+    gm.recorder.set_episode(3)
     assert gm.make_observation("F") == "EPISODE: 3"
     assert gm.make_observation("N") == "custom view for N"
     assert _CountingObserve.calls == ["N"]
@@ -403,7 +406,10 @@ def test_set_component_params_honours_runtime_tunable_and_role(tmp_path: Any) ->
     gm = ComponentGameMaster(
         name="g",
         backend_config={"backend_type": "twitter_like", "output_dir": str(tmp_path)},
-        components={"initialize": {"built_in": "none"}},
+        components={
+            "initialize": {"built_in": "none"},
+            "observe": {"built_in": "timeline_every_turn"},
+        },
     )
     assert gm.set_component_params({"timeline_mode": "pure_recsys"}, role="update") == set()
     assert gm.set_component_params({"timeline_mode": "pure_recsys"}, role="observe") == {
@@ -448,3 +454,51 @@ def test_a_component_without_its_own_init_refuses_any_param(tmp_path: Any) -> No
         )
     with pytest.raises(TypeError):
         BareResolve(backend=None)  # type: ignore[call-arg]
+
+
+# ------------------------------------------------------------ harness calls go through resolve
+
+
+class OneBroadcastEach(ResolveComponent):
+    """A stateful rule: each agent may broadcast once. Records whether it ran locked."""
+
+    consumes_tool_calls = True
+    gm: Any = None
+    ran_locked: list[bool] = []
+
+    def __init__(self, *, backend: Any = None) -> None:
+        super().__init__()
+        self._backend = backend
+        self._spoken: set[str] = set()
+
+    def resolve_action(self, agent_name: str, action: ActionOutput) -> str:
+        type(self).ran_locked.append(type(self).gm.turn_lock.locked())
+        if agent_name in self._spoken:
+            return ResolveReport("You already spoke this episode.", committed=0, attempted=1)
+        self._spoken.add(agent_name)
+        return execute_tool_calls(self, self._backend, agent_name, action)
+
+
+def test_a_resolver_rule_binds_a_harness_agent_mid_turn(tmp_path: Any) -> None:
+    harness = FakeHarnessAgent(ScriptedLanguageModel(), name="H")
+    gm = _messaging_gm(
+        tmp_path,
+        [harness],
+        components={
+            "initialize": {"built_in": "app_initialize"},
+            "resolve": {"class_path": f"{__name__}.OneBroadcastEach"},
+        },
+        tool_calling_mode="single",
+    )
+    gm.initialize(agents=[harness], context=InitializationContext())
+    OneBroadcastEach.gm, OneBroadcastEach.ran_locked = gm, []
+
+    surface = gm.action_prompt("H").extra_args["tool_surface"]
+    first = surface.execute("BROADCAST", {"text": "one"})
+    second = surface.execute("BROADCAST", {"text": "two"})
+
+    assert (first.ok, second.ok) == (True, False)
+    assert second.result == "You already spoke this episode."
+    assert OneBroadcastEach.ran_locked == [True, True]
+    assert gm.backend.count_committed_events() == 1
+    assert not gm.turn_lock.locked()

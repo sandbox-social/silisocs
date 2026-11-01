@@ -97,17 +97,13 @@ def test_custom_resolve_class_path_is_checked_by_declared_capability() -> None:
         RuntimeProjection.from_cfg(_custom(_cfg(tool_mode="none"), f"{here}.ToolResolve"))
 
 
-def test_unset_resolve_slot_uses_factory_default_for_backend() -> None:
-    """An unset slot is validated as the factory default for its backend class."""
+def test_unset_resolve_slot_uses_the_neutral_default() -> None:
+    """An unset slot is validated as ``generic_action``, whatever the backend."""
     cfg = _cfg(tool_mode="single")
     cfg.env.gm.components.resolve = {}
-    cfg.env.gm.backend = {"type": "resource_market"}
-    with pytest.raises(ValueError, match="GenericActionResolveComponent"):
-        RuntimeProjection.from_cfg(cfg)
-    cfg.env.gm.backend = {"type": "twitter_like"}
-    with pytest.raises(ValueError, match="ParsedActionResolveComponent"):
-        RuntimeProjection.from_cfg(cfg)
+    for backend_type in ("resource_market", "twitter_like"):
+        cfg.env.gm.backend = {"type": backend_type}
+        with pytest.raises(ValueError, match="GenericActionResolveComponent"):
+            RuntimeProjection.from_cfg(cfg)
     cfg.sim.tool_calling.mode = "none"
-    assert RuntimeProjection.from_cfg(cfg).resolve_built_in == "parsed_action"
-    cfg.sim.action_mode = "generic"
     assert RuntimeProjection.from_cfg(cfg).resolve_built_in == "generic_action"

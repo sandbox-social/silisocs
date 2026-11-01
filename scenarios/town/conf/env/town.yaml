@@ -1,0 +1,38 @@
+# One game master over two backends: a social feed and a market. Agents see both and
+# act across both; the town's rule (resolve) and market news (update) couple them.
+# See docs/configuration.md#several-backends.
+gm:
+  name: town
+  backend: null
+  backends:
+    feed:
+      type: twitter_like
+    market:
+      type: resource_market
+      params:
+        initial_cash: 20
+        initial_inventory: {food: 1, wood: 0, ore: 0}
+        production_capabilities:
+          farmer: {food: 2}
+          woodworker: {wood: 2}
+          miner: {ore: 2}
+          merchant: {food: 1, wood: 1, ore: 1}
+        resources: [food, wood, ore]
+  components:
+    resolve:
+      class_path: scenarios.town.rules.AdvertiseBeforeListing
+    # The feed's full timeline (recommenders, exposure logging) and the market's own
+    # state, each under its name. initialize is left to its default: each backend's own.
+    observe:
+      built_in: compose
+      params:
+        parts:
+          - {backend: feed, built_in: timeline_every_turn}
+          - {backend: market}
+    # Every backend's own update (the market's upkeep), then the town's news.
+    update:
+      built_in: compose
+      params:
+        parts:
+          - {built_in: app_update}
+          - {class_path: scenarios.town.rules.MarketNews}

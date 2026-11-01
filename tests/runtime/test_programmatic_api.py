@@ -58,3 +58,59 @@ def test_compose_config_overrides_beat_scenario_flat_files():
     assert os.environ.get("SILISOCS_EXTERNAL_CONFIG_DIRS", "") == ""
     # ...and a later compose without a scenario is untouched by the earlier one.
     assert compose_config(overrides=["num_steps=1"]).scenario_name == "default"
+
+
+def test_a_scenario_slot_naming_another_class_drops_the_inherited_params(tmp_path, monkeypatch):
+    """The base env's social initializer has ``graph`` params; a compose takes ``parts``."""
+    from omegaconf import OmegaConf
+
+    from silisocs.runtime.configuration.external import merge_external_group_overrides
+
+    (tmp_path / "env.yaml").write_text(
+        "gm:\n"
+        "  components:\n"
+        "    initialize: {built_in: compose, params: {parts: [{built_in: social_media}]}}\n"
+        "    observe: {built_in: timeline_every_turn, params: {timeline_posts: 3}}\n",
+        encoding="utf-8",
+    )
+    base = compose_config(overrides=["num_steps=1"])
+    monkeypatch.setenv("SILISOCS_EXTERNAL_CONFIG_DIRS", str(tmp_path))
+    assert "graph" in base.env.gm.components.initialize.params
+    inherited_observe = OmegaConf.to_container(base.env.gm.components.observe.params)
+
+    merged = merge_external_group_overrides(base, value_overrides=[])
+    components = merged.env.gm.components
+    assert OmegaConf.to_container(components.initialize.params) == {
+        "parts": [{"built_in": "social_media"}]
+    }
+    # The same class keeps merging over the inherited params.
+    assert components.observe.params.timeline_posts == 3
+    assert isinstance(inherited_observe, dict)
+    assert set(inherited_observe) <= set(components.observe.params)
+
+
+def test_a_dropped_params_block_is_never_resolved(tmp_path, monkeypatch):
+    from omegaconf import OmegaConf
+
+    from silisocs.runtime.configuration.external import merge_external_group_overrides
+
+    (tmp_path / "env.yaml").write_text(
+        "gm: {components: {observe: {built_in: app_observation}}}\n", encoding="utf-8"
+    )
+    base = OmegaConf.create(
+        {
+            "env": {
+                "gm": {
+                    "components": {
+                        "observe": {
+                            "built_in": "timeline_every_turn",
+                            "params": {"token": "${oc.env:SILISOCS_NOPE}"},
+                        }
+                    }
+                }
+            }
+        }
+    )
+    monkeypatch.setenv("SILISOCS_EXTERNAL_CONFIG_DIRS", str(tmp_path))
+    merged = merge_external_group_overrides(base, value_overrides=[])
+    assert merged.env.gm.components.observe.params is None

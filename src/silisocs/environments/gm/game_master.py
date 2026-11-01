@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, cast
 
-from silisocs.agents.harness.bridge import EVENT_TURN_COMPLETED, ToolSurface
-from silisocs.environments.backends.factory import (
-    backend_config_type,
-    build_game_master_backend,
+from silisocs.agents.harness.bridge import (
+    EVENT_SIDE_TOOL_USED,
+    EVENT_TURN_COMPLETED,
+    ToolSurface,
 )
+from silisocs.environments.backends.event_log import EventRecorder, attached_recorder
+from silisocs.environments.backends.factory import backend_config_type, build_game_master_backend
+from silisocs.environments.gm.backend_set import BACKEND_SET_TYPE, BackendSet
 from silisocs.environments.gm.base_game_master import BaseGameMaster
 from silisocs.environments.gm.checkpoint import game_master_state, restore_game_master_state
+from silisocs.environments.gm.components.backend_use import context_for
 from silisocs.environments.gm.components.base import (
     HARNESS_TURNS_COUNTER,
     ActionPromptComponent,
@@ -24,15 +30,18 @@ from silisocs.environments.gm.components.base import (
     UpdateComponent,
     is_finish_token,
 )
+from silisocs.environments.gm.components.compose import leaf_components, on_backend
 from silisocs.environments.gm.components.factory import (
     ComponentWiring,
     build_component,
     build_role_components,
-    validate_backend_compatibility,
 )
 from silisocs.environments.gm.components.observe import episode_observation
 from silisocs.environments.gm.components.resolve import execute_tool_calls
-from silisocs.environments.gm.components.roles import COMPONENT_ROLES, HOT_SWAPPABLE_ROLES
+from silisocs.environments.gm.components.roles import (
+    COMPONENT_ROLES,
+    HOT_SWAPPABLE_ROLES,
+)
 from silisocs.environments.gm.context import GameMasterContext
 from silisocs.environments.gm.routing import build_flow_to_component_map, component_key
 from silisocs.runtime.prompts.action_prompts import PromptAdditions, compile_action_prompt
@@ -69,15 +78,18 @@ def _component_state(component: Any) -> Mapping[str, Any]:
 
 
 def _record_harness_turn(
-    backend: Any, agent_name: str, payload: Mapping[str, Any]
+    recorder: EventRecorder, agent_name: str, payload: Mapping[str, Any]
 ) -> ResolveReport:
-    """Record a completed harness turn (metric + ``turn_completed`` event).
+    """Record a completed harness turn (metric, side-tool uses, ``turn_completed``).
 
-    The harness already executed its tool calls through the Tool Bridge inside one
-    ``act()``, so there is nothing to resolve: report its committed (successful
+    The harness already executed its backend actions through the Tool Bridge inside
+    one ``act()``, so there is nothing to resolve: report its committed (successful
     calls) and attempted counts — a FINISHED control call is the turn ending, not
     an action, so it counts as neither — and ``finished`` so a multi-action turn
-    policy stops after one harness run. The closing text line is for the agent only.
+    policy stops after one harness run. The tools the harness used that are not
+    backend actions (its own shell, web or file tools, marked by the adapter in the
+    transcript) are recorded as the agent's side actions, one ``side_tool_used`` row
+    each, apart from the action log. The closing text line is for the agent.
     """
     SimMetricsCollector.get().increment_counter(HARNESS_TURNS_COUNTER)
     executed = [call for call in payload.get("executed") or [] if isinstance(call, Mapping)]
@@ -90,8 +102,18 @@ def _record_harness_turn(
     else:
         attempted = tool_calls
         committed = max(0, tool_calls - failures)
-    log = getattr(getattr(backend, "harness_logger", None), "log", None)
+    log = getattr(recorder.harness_logger, "log", None)
     if callable(log):
+        for step in payload.get("transcript") or ():
+            if isinstance(step, Mapping) and step.get("type") == "tool_use" and step.get("side"):
+                log(
+                    {
+                        "kind": EVENT_SIDE_TOOL_USED,
+                        "agent_name": agent_name,
+                        "tool": step.get("name"),
+                        "input": step.get("input"),
+                    }
+                )
         row = {
             "kind": EVENT_TURN_COMPLETED,
             "agent_name": agent_name,
@@ -137,6 +159,13 @@ def build_generic_action_prompt(
 class ComponentGameMaster(BaseGameMaster):
     """Default native game master backed by slottable components.
 
+    A game master is a backend, or several (``backends``), plus the components that
+    make it playable, plus the record of what happens in it (its
+    :class:`EventRecorder`, which every backend reports into). With several backends,
+    its components act on a :class:`BackendSet` over them: one catalog with actions
+    named ``<backend>__<action>``, executed on that backend. A ``compose`` component
+    (``components.compose``) runs existing components on one backend each.
+
     Owns what every component shares, so concrete and custom components stay thin:
     the per-role build (``components/factory.py``), the resolve format stamp and a
     harness agent's Tool Bridge on every action spec, the harness-turn short-circuit
@@ -146,6 +175,10 @@ class ComponentGameMaster(BaseGameMaster):
     # Whether components are routed per agent flow (``instances`` + ``flow_map``);
     # the plain GM builds one component per role and ignores both.
     routes_flows: ClassVar[bool] = False
+    # The backend this GM's components act on: a BackendApp, or a BackendSet of several.
+    backend: Any
+    # The record of everything that happens here (logs, clock, committed events).
+    recorder: EventRecorder
 
     # Each role's default-flow component (set from the registry via _SLOT_ATTRS).
     initialize_component: InitializeComponent
@@ -163,6 +196,9 @@ class ComponentGameMaster(BaseGameMaster):
         components: Mapping[str, Any] | None = None,
         backend: Any | None = None,
         backend_type: str | None = None,
+        backends: Mapping[str, Mapping[str, Any]] | None = None,
+        output_dir: str = "",
+        recorder: EventRecorder | None = None,
         model: Any | None = None,
         agents: Sequence[Any] = (),
         action_prompt_template: str = "",
@@ -186,18 +222,35 @@ class ComponentGameMaster(BaseGameMaster):
         self.owned_flows = tuple(str(flow) for flow in owned_flows)
         self.sequence = int(sequence)
         self.mode = str(mode)
-        if backend is None:
-            if backend_config is None:
-                raise ValueError("ComponentGameMaster requires backend_config or backend.")
-            self.backend_type = backend_config_type(backend_config)
-            self.backend = build_game_master_backend(backend_config, gm_name=self._name)
-        else:
-            self.backend = backend
-            self.backend_type = str(backend_type or getattr(backend, "backend_type", "") or "")
-            if not self.backend_type:
+        if backends:
+            if backend is not None or backend_config is not None:
                 raise ValueError(
-                    "ComponentGameMaster requires backend_type when backend is provided."
+                    "ComponentGameMaster takes backend_config/backend or backends, not both."
                 )
+            self.backend_type = BACKEND_SET_TYPE
+            self.recorder = recorder or EventRecorder.in_directory(
+                output_dir, {"gm_name": self._name}
+            )
+            self.backend = self._build_backends(backends)
+        else:
+            if backend is None:
+                if backend_config is None:
+                    raise ValueError("ComponentGameMaster requires backend_config or backend.")
+                self.backend_type = backend_config_type(backend_config)
+                backend = build_game_master_backend(backend_config, gm_name=self._name)
+                self.recorder = recorder or EventRecorder.in_directory(
+                    str(backend_config.get("output_dir") or ""),
+                    {"gm_name": self._name, "backend_type": self.backend_type},
+                )
+            else:
+                self.backend_type = str(backend_type or getattr(backend, "backend_type", "") or "")
+                if not self.backend_type:
+                    raise ValueError(
+                        "ComponentGameMaster requires backend_type when backend is provided."
+                    )
+                # A backend handed in keeps the recorder it already reports to.
+                self.recorder = recorder or attached_recorder(backend) or EventRecorder()
+            self.backend = self.recorder.attach(backend, backend_type=self.backend_type)
         self.action_prompt_template = _resolve_action_prompt_template(
             backend=self.backend,
             action_mode=action_mode,
@@ -217,7 +270,7 @@ class ComponentGameMaster(BaseGameMaster):
             agent_names=tuple(agent.name for agent in self.agents),
             agent_flow_tags=self.agent_flow_tags,
             model=self.model,
-            event_logger=getattr(self.backend, "action_logger", None),
+            recorder=self.recorder,
         )
         registry, flow_map = self._build_components(dict(components or {}))
         self._component_registry = registry
@@ -232,10 +285,30 @@ class ComponentGameMaster(BaseGameMaster):
         # The step next_acting selects for; set by update(), which the engine runs
         # at every step boundary before any turn selection (None until then).
         self._step: int | None = None
+        # Serializes everything that mutates this GM's backends: the engine holds it around
+        # observe (unless read-only), resolve and update, and a harness agent's Tool
+        # Bridge holds it around each tool call it executes mid-turn.
+        self.turn_lock = threading.Lock()
 
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def _backends_path(self) -> str:
+        """Where this game master's ``backends`` sit in the run config (for errors)."""
+        return f"{self.components_path.rsplit('.', 1)[0]}.backends"
+
+    def _build_backends(self, backends: Mapping[str, Mapping[str, Any]]) -> BackendSet:
+        """Build each named backend config, reporting to this game master's recorder."""
+        built: dict[str, Any] = {}
+        types: dict[str, str] = {}
+        for raw_name, config in backends.items():
+            name = str(raw_name)
+            types[name] = backend_config_type(config)
+            backend = build_game_master_backend(config, gm_name=f"{self._name}.{name}")
+            built[name] = self.recorder.attach(backend, name, backend_type=types[name])
+        return BackendSet(built, backend_types=types, path=self._backends_path)
 
     @property
     def components(self) -> Mapping[str, Any]:
@@ -259,27 +332,50 @@ class ComponentGameMaster(BaseGameMaster):
         )
 
     def set_component_params(
-        self, params: Mapping[str, Any], *, role: str | None = None
+        self,
+        params: Mapping[str, Any],
+        *,
+        role: str | None = None,
+        backend: str | None = None,
+        dry_run: bool = False,
     ) -> set[str]:
         """Retune components mid-run; return the parameter names some component applied.
 
         Each routed component (of ``role`` only, when given) applies the names it
-        declares in ``runtime_tunable`` (``BaseComponent.set_params``); undeclared names
-        are left for the caller to report. The ``set_component_params`` intervention
-        and Studio controls go through here.
+        declares in ``runtime_tunable`` (``BaseComponent.set_params``); undeclared
+        names are left for the caller to report. With ``backend``, only the
+        components running on that one of the game master's backends are retuned —
+        a compose's parts naming it, or a component written for it alone. With
+        ``dry_run``, nothing changes: each component only checks the values
+        (``check_params``, raising on one it refuses), so a scheduled retune fails
+        before the run's first step. A retune always checks first, so one a
+        component refuses changes no component. The ``set_component_params``
+        intervention goes through here.
         """
+        if not dry_run:
+            self.set_component_params(params, role=role, backend=backend, dry_run=True)
+        member = self._backend_named(backend) if backend else None
         applied: set[str] = set()
         seen: set[int] = set()
         for key, component in self._component_registry.items():
             if role is not None and key.split("__", 1)[0] != role:
                 continue
-            if id(component) in seen:
-                continue
-            seen.add(id(component))
-            set_params = getattr(component, "set_params", None)
-            if callable(set_params):
-                applied.update(set_params(dict(params)))
+            targets = [component] if member is None else on_backend(component, self.backend, member)
+            for target in targets:
+                if id(target) in seen:
+                    continue
+                seen.add(id(target))
+                set_params = getattr(target, "check_params" if dry_run else "set_params", None)
+                if callable(set_params):
+                    applied.update(set_params(dict(params)))
         return applied
+
+    def _backend_named(self, name: str) -> Any:
+        members = getattr(self.backend, "backends", None) or {}
+        if name not in members:
+            held = f"it has {sorted(members)}" if members else "it has one backend"
+            raise ValueError(f"game master {self.name!r} has no backend {name!r} ({held}).")
+        return members[name]
 
     def rebuild_component(self, role_key: str, slot_cfg: Mapping[str, Any]) -> Any:
         """Hot-swap one STATELESS component (``observe`` | ``next_acting`` | ``update``).
@@ -323,13 +419,6 @@ class ComponentGameMaster(BaseGameMaster):
                 f"Refusing to hot-swap in a stateful '{role}' component "
                 f"{type(replacement).__name__} (non-empty get_state() at construction)."
             )
-        # The backend-compatibility guard runs only in _build_components; re-run it
-        # here so a mid-run swap of a component whose required_backend this backend
-        # is not fails at swap time with the actionable TypeError,
-        # not with a deep AttributeError on the next scheduled turn/update.
-        validate_backend_compatibility(
-            {target_key: replacement}, backend=self.backend, backend_type=self.backend_type
-        )
         self._component_registry[target_key] = replacement
         setattr(self, _SLOT_ATTRS[role], replacement)
         return replacement
@@ -337,7 +426,9 @@ class ComponentGameMaster(BaseGameMaster):
     def initialize(self, *, agents: Sequence[Any], context: Any) -> None:
         self._refresh_context(agents)
         for component in self._components_for_role(role="initialize"):
-            component.initialize(agents=agents, gm_context=self.context, context=context)
+            component.initialize(
+                agents=agents, gm_context=context_for(component, self.context), context=context
+            )
         self._initialized = True
 
     def update(self, *, step: int, agents: Sequence[Any], context: Any | None = None) -> None:
@@ -351,11 +442,13 @@ class ComponentGameMaster(BaseGameMaster):
         ``self.agents`` instead.
         """
         self._step = int(step)
+        # A compose's parts run one by one, so each gets the roster it declares.
         for component in self._components_for_role(role="update"):
-            component_agents = (
-                self.agents if getattr(component, "requires_full_roster", False) else agents
-            )
-            component.update(step=step, agents=component_agents, context=context)
+            for part in leaf_components(component):
+                part_agents = (
+                    self.agents if getattr(part, "requires_full_roster", False) else agents
+                )
+                part.update(step=step, agents=part_agents, context=context)
 
     def acting_agents(self, candidate_agents: Sequence[Any]) -> list[str]:
         """Names among ``candidate_agents`` that act this step, in selection order.
@@ -428,8 +521,9 @@ class ComponentGameMaster(BaseGameMaster):
         surface = ToolSurface(
             backend=self.backend,
             agent_name=agent_name,
-            harness_logger=getattr(self.backend, "harness_logger", None),
+            harness_logger=self.recorder.harness_logger,
             action_allowed=resolve.action_allowed,
+            dispatch=functools.partial(self.execute_tool_call, agent_name),
         )
         extra_args = {
             key: value
@@ -439,6 +533,27 @@ class ComponentGameMaster(BaseGameMaster):
         return dataclasses.replace(
             spec, output_type=OutputType.TEXT, extra_args={**extra_args, TOOL_SURFACE_KEY: surface}
         )
+
+    def action_allowed(self, agent_name: str, action_name: str) -> bool:
+        """Whether the resolve component serving ``agent_name``'s flow permits ``action_name``."""
+        resolve = self._component_for_agent_role(agent_name=agent_name, role="resolve")
+        return bool(resolve.action_allowed(agent_name, action_name))
+
+    def execute_tool_call(
+        self, agent_name: str, name: str, arguments: Mapping[str, Any]
+    ) -> tuple[bool, str]:
+        """Run one tool call a harness agent makes mid-turn; return ``(committed, result)``.
+
+        The call is resolved exactly like a native agent's typed tool call — through
+        the agent's resolve component, under the turn lock — so a resolver's rules bind
+        every kind of agent. A resolver that reports no commit count (a plain-string
+        custom resolve) is taken to have committed what it was asked to do.
+        """
+        action = ActionOutput.from_tool_calls([(name, dict(arguments))])
+        with self.turn_lock:
+            report = self.resolve_action(agent_name, action)
+        committed = getattr(report, "committed", None)
+        return (committed is None or committed > 0), str(report)
 
     def _wants_episode_observation(self, agent_name: str) -> bool:
         agent = self._agents_by_name.get(agent_name)
@@ -479,7 +594,7 @@ class ComponentGameMaster(BaseGameMaster):
         if payload is not None and getattr(
             self._agents_by_name.get(agent_name), "wants_tool_surface", False
         ):
-            return _record_harness_turn(self.backend, agent_name, dict(payload))
+            return _record_harness_turn(self.recorder, agent_name, dict(payload))
         component = cast(
             ResolveComponent,
             self._component_for_agent_role(agent_name=agent_name, role="resolve"),
@@ -514,7 +629,6 @@ class ComponentGameMaster(BaseGameMaster):
         only the components some flow routes to (an unrouted instance would otherwise
         be checkpointed and could absorb set_component_params).
         """
-        _require_component_slot(components, "initialize")
         wiring = self._wiring()
         built = {
             role: build_role_components(
@@ -537,9 +651,6 @@ class ComponentGameMaster(BaseGameMaster):
             for key, component in role_components.items()
             if key in routed
         }
-        validate_backend_compatibility(
-            registry, backend=self.backend, backend_type=self.backend_type
-        )
         return registry, flow_map
 
     def _refresh_context(self, agents: Sequence[Any]) -> None:
@@ -564,7 +675,7 @@ class ComponentGameMaster(BaseGameMaster):
             agent_names=names,
             agent_flow_tags=self.agent_flow_tags,
             model=self.model,
-            event_logger=getattr(self.backend, "action_logger", None),
+            recorder=self.recorder,
         )
 
     def _flow_for_agent(self, agent_name: str) -> str:
@@ -618,8 +729,3 @@ def _resolve_action_prompt_template(
         prompt_config=prompt_cfg,
         add_action_count_guidance=bool(prompt_cfg.get("add_action_count_guidance", True)),
     )
-
-
-def _require_component_slot(components: Mapping[str, Any], slot: str) -> None:
-    if not dict(components or {}).get(slot):
-        raise ValueError(f"Native game masters require env.gm.components.{slot}.")

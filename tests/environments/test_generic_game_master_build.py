@@ -10,7 +10,7 @@ from silisocs.environments.backends import factory as backend_factory
 from silisocs.environments.backends.base import BackendApp, app_action
 from silisocs.environments.backends.resource_market.app import ResourceMarketApp
 from silisocs.environments.backends.social.app import SocialBackendApp
-from silisocs.environments.gm.components.factory import required_backend as _required_backend
+from silisocs.environments.gm.components.backend_use import required_backend as _required_backend
 from silisocs.environments.gm.components.observe import AppObservationComponent
 from silisocs.environments.gm.game_master import ComponentGameMaster
 from silisocs.runtime.io import flush_jsonl_writers
@@ -102,7 +102,8 @@ def test_base_environment_gm_builds_without_social_config(tmp_path, monkeypatch)
     )
 
     assert built.name == "generic_gm"
-    created["action_logger"].log({"source_user": "Alice", "label": "ACT", "data": {}})
+    assert "action_logger" not in created  # the game master owns the log, not the backend
+    built.recorder.action_logger.log({"source_user": "Alice", "label": "ACT", "data": {}})
     flush_jsonl_writers()
     action_row = json.loads((tmp_path / "action_events.jsonl").read_text().splitlines()[0])
     assert action_row["gm_name"] == "generic_gm"
@@ -265,14 +266,14 @@ def test_social_components_are_refused_at_build_on_a_generic_backend(
             tool_calling_mode="none",
         )
     message = str(excinfo.value)
-    assert "requires a SocialBackendApp" in message
+    assert "is not a SocialBackendApp" in message
     assert slot in message  # names the slot to change...
     assert "_GenericApp" in message  # ...and the backend that cannot serve it
 
 
 def test_a_custom_component_can_declare_the_same_requirement(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
-    with pytest.raises(TypeError, match="requires a SocialBackendApp"):
+    with pytest.raises(TypeError, match="is not a SocialBackendApp"):
         ComponentGameMaster(
             model=object(),
             agents=[_Entity("Alice")],
@@ -352,7 +353,7 @@ def test_hot_swap_refuses_social_only_component_on_generic_backend(tmp_path, mon
             },
         )
     message = str(excinfo.value)
-    assert "requires a SocialBackendApp" in message
+    assert "is not a SocialBackendApp" in message
     assert "_GenericApp" in message
     # The registry/slot must be UNCHANGED after the refused swap.
     assert isinstance(gm.observe_component, AppObservationComponent)
@@ -369,7 +370,7 @@ def test_required_backend_guard_names_any_declared_interface(tmp_path, monkeypat
     """The guard asks the declared class, not a hard-coded social check."""
     monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
     gm = _build_generic_gm(tmp_path)
-    with pytest.raises(TypeError, match="requires a ResourceMarketApp backend"):
+    with pytest.raises(TypeError, match="is not a ResourceMarketApp"):
         _swap_observe(gm, _NeedsMarketObserve)
 
 

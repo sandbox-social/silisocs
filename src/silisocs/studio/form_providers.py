@@ -36,6 +36,10 @@ if TYPE_CHECKING:  # Type-only: the backend layer stays a lazy import at runtime
     from silisocs.environments.backends.base import BackendApp
 
 
+# The roles whose ``compose`` built-in runs one part per backend.
+_COMPOSABLE_ROLES = frozenset({"initialize", "observe", "update"})
+
+
 def materialize_form_schema(
     files: Mapping[str, str],
     name: str = "scenario",
@@ -135,6 +139,15 @@ register_form_schema(
                 ),
             ),
             Field(
+                "env.gm.backends",
+                "mapping",
+                "Several backends",
+                "Platform",
+                help="Leave empty for one backend. Each key names a backend of this game "
+                "master; each value is its slot {type, class_path, params, enabled_actions}. "
+                "Agents then act on all of them (actions named <backend>__<action>).",
+            ),
+            Field(
                 "sim.llm.provider",
                 "select",
                 "Provider",
@@ -143,6 +156,30 @@ register_form_schema(
             ),
             Field("sim.llm.name", "text", "Model", "Model"),
             Field("sim.llm.temperature", "number", "Temperature", "Model"),
+            Field(
+                "sim.action_mode",
+                "select",
+                "Action prompt",
+                "Model",
+                choices=("custom", "generic"),
+                help="custom: the scenario's own action prompt; generic: the backends' "
+                "action catalog",
+            ),
+            Field(
+                "sim.tool_calling.mode",
+                "select",
+                "Tool calling",
+                "Model",
+                choices=("none", "single", "multi"),
+                help="none: agents answer in text (the action prompt must name the actions)",
+            ),
+            Field(
+                "env.gm.components.action_prompt.params.action_prompt",
+                "textarea",
+                "Action prompt text",
+                "Model",
+                help="Shown to agents each turn in custom action mode; {name} is the agent",
+            ),
             Field(
                 "sim.engine.executor",
                 "select",
@@ -245,12 +282,44 @@ register_form_schema(
                 )
                 for role in COMPONENT_ROLES
             ),
+            *(
+                Field(
+                    f"env.gm.components.{role}.params",
+                    "yaml",
+                    f"{role.replace('_', ' ').title()} component params",
+                    "Advanced",
+                    advanced=True,
+                    help=(
+                        "A compose's parts, one per backend, go here: "
+                        "{parts: [{backend: <name>, built_in: ...}, ...]}"
+                        if role in _COMPOSABLE_ROLES
+                        else ""
+                    ),
+                )
+                for role in COMPONENT_ROLES
+            ),
+            Field(
+                "sim.initialization.simulation",
+                "yaml",
+                "Simulation initializer",
+                "Advanced",
+                advanced=True,
+                help="e.g. seed posts: {built_in: seed_posts, params: {backend: <name>, ...}}",
+            ),
             Field(
                 "env.gm_orchestration",
                 "yaml",
                 "Game-master orchestration",
                 "Advanced",
                 advanced=True,
+            ),
+            Field(
+                "world.interventions",
+                "yaml",
+                "Mid-run interventions",
+                "Interventions",
+                help="A list of {at_step, actions: [{kind, ...}]}; retunes and injections "
+                "take backend: <name> on a game master with several backends",
             ),
             Field("eval.probes.enabled", "toggle", "Enable probes", "Evaluation"),
             Field(
@@ -350,6 +419,35 @@ def configured_backend(files: Mapping[str, str]) -> tuple[str, type[BackendApp] 
     return backend_type, cls
 
 
+def configured_backends(
+    files: Mapping[str, str],
+) -> list[tuple[str, str, type[BackendApp] | None]]:
+    """Each backend a draft scenario selects: its name, type, and class if importable.
+
+    A game master with several backends lists them under ``env.gm.backends``; one
+    with a single backend yields it under the name ``""``.
+    """
+    from silisocs.environments.backends.factory import resolve_backend_class  # noqa: PLC0415
+
+    env = yaml.safe_load(files.get("env.yaml", "{}")) or {}
+    gm = (env.get("gm") or {}) if isinstance(env, dict) else {}
+    members = gm.get("backends") if isinstance(gm, dict) else None
+    if not isinstance(members, dict) or not members:
+        return [("", *configured_backend(files))]
+    found: list[tuple[str, str, type[BackendApp] | None]] = []
+    for name, entry in members.items():
+        slot = entry if isinstance(entry, dict) else {}
+        backend_type = str(slot.get("type") or "")
+        try:
+            cls = resolve_backend_class(
+                backend_type, class_path=str(slot.get("class_path") or "") or None
+            )
+        except (ImportError, AttributeError, TypeError, ValueError):
+            cls = None
+        found.append((str(name), backend_type, cls))
+    return found
+
+
 def _backend_actions(files: Mapping[str, str]) -> Sequence[str]:
     _, cls = configured_backend(files)
     if cls is None:
@@ -367,14 +465,20 @@ def _panel_catalog(files: Mapping[str, str]) -> Sequence[str]:
     from silisocs.analysis.panel import list_panels  # noqa: PLC0415
     from silisocs.studio.capabilities import backend_panel_names  # noqa: PLC0415
 
-    backend_type, cls = configured_backend(files)
+    backends = configured_backends(files)
     panels = [panel for panel in list_panels() if panel.scope == "run"]
-    if cls is None:
+    if any(cls is None for _, _, cls in backends):
         # No backend chosen yet, or one this Studio cannot import: we know
         # nothing about its capabilities, so offer everything rather than hide
         # panels it may well support. The run's own gate has the last word.
         return tuple(panel.name for panel in panels)
-    return backend_panel_names(backend_type, cls, panels)
+    # Several backends: a panel any of them can feed.
+    fed = {
+        name
+        for _, backend_type, cls in backends
+        for name in backend_panel_names(backend_type, cls, panels)
+    }
+    return tuple(panel.name for panel in panels if panel.name in fed)
 
 
 def _persona_records(files: Mapping[str, str], item_key: str, context: PreviewContext) -> Any:

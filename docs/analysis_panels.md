@@ -108,9 +108,12 @@ class AgentTimeline(Panel):
 ```
 
 Built-in `kind`s are `episode_slider`, `agent_select`, `probe_select`,
-`backend_select` (the run's manifest-declared backend types; the shell renders
-it only when a run has more than one, so single-backend runs see no extra
-control), `select` (static `choices`), and `text` (a free-text input). A `kind`
+`backend_select` (the run's manifest-declared backend types, or, when two
+backends share a type — two feeds of one game master, two arms' game masters —
+their names such as `town.north`; the shell renders it only when a run has more
+than one, so single-backend runs see no extra control; filter with
+`event.in_backend(choice)`, which matches a type or a name, never by comparing
+`event.backend_type`), `select` (static `choices`), and `text` (a free-text input). A `kind`
 the shell does not know degrades to the same text input bound to the same param
 — a custom kind is never silently inert, it just isn't pretty until the shell
 grows a widget for it. Params travel as `p.<panel>.<param>` query args, so a
@@ -252,10 +255,13 @@ author = index.owner.get(index.engaged(event))  # whom a reply/reaction addresse
 thread = index.replies.get(event.created_ref(), ())  # the replies answering a post
 ```
 
-The index keys are namespaced `(backend_type, namespace, id)` refs, built only
+The index keys are namespaced `(space, namespace, id)` refs, built only
 from the declared `content.id`, `content.response_id`, `content.parent_id` and
 `interaction.target_id`/`target_type` fields
-(`silisocs.evaluations.content_refs`). A backend whose root and reply ids come
+(`silisocs.evaluations.content_refs`). The `space` is the backend whose ids they
+are — its run record, `<gm>` or `<gm>.<backend>` (`content_refs.id_space`) — since
+every backend numbers its own content: post 1 of one backend is never post 1 of
+another, even of the same type. A backend whose root and reply ids come
 from the same field shares one namespace. Otherwise roots and replies are
 separate namespaces, so post 3 and comment 3 never collide. The content feed,
 the interaction network and `exposure_action_join` all resolve ids this way.

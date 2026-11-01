@@ -22,6 +22,7 @@ from silisocs.environments.gm.components.resolve import (
 from silisocs.environments.gm.components.social_media.resolve import ParsedActionResolveComponent
 from silisocs.runtime.construction.prompts import build_action_prompt
 from silisocs.runtime.types import ActionOutput, ToolCall
+from tests._game_master import recorded
 
 # from silisocs.runtime.runner import _validate_action_tool_calling_contract
 
@@ -313,7 +314,7 @@ class TestResolveComponentFormatMatching:
 
     def test_tool_calling_expects_typed_tool_calls(self):
         """ToolCallingResolveComponent expects typed tool calls."""
-        app = _GenericPromptApp()
+        app = recorded(_GenericPromptApp())
 
         component = ToolCallingResolveComponent(
             backend=app,
@@ -340,7 +341,7 @@ class TestResolveComponentFormatMatching:
 
 
 def test_finished_routes_through_backend_across_all_resolve_modes() -> None:
-    app = _FinishedIntegrationApp()
+    app = recorded(_FinishedIntegrationApp())
 
     parsed = ParsedActionResolveComponent(backend=app, model=MagicMock())
     generic = GenericActionResolveComponent(backend=app, model=MagicMock())

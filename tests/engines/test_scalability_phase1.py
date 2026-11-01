@@ -14,6 +14,7 @@ import base64
 import json
 from typing import Any, cast
 
+from silisocs.environments.backends.event_log import EventRecorder
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.gm.components.social_media.update import (
@@ -33,6 +34,7 @@ from silisocs.runtime.telemetry import SimMetricsCollector
 from silisocs.simulation_engines.base_engines import RuntimeEngine
 from silisocs.simulation_engines.recorders import DefaultEngineRecorder
 from silisocs.simulation_engines.runtime_base import StepResult
+from tests._game_master import recorded
 
 
 class _Agent:
@@ -181,6 +183,7 @@ def test_refresh_context_rebuilds_only_on_roster_change() -> None:
     gm = object.__new__(ComponentGameMaster)
     gm._name = "gm"
     gm.backend = None
+    gm.recorder = EventRecorder()
     gm.model = None
     gm.agent_flow_tags = {}
     roster = (_Agent("Alice"), _Agent("Bob"))
@@ -284,7 +287,7 @@ def _stub_scoring(platform: TwitterLikePlatform) -> None:
 
 
 def _twitter_app(tmp_path) -> TwitterLikeApp:
-    app = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    app = recorded(TwitterLikeApp(db_path=str(tmp_path / "tw.db")))
     app._platform = TwitterLikePlatform(str(tmp_path / "tw.db"), use_queue=False)
     return app
 
@@ -350,8 +353,6 @@ def test_update_component_passes_active_agents_and_skips_empty_steps() -> None:
     calls: list[dict[str, Any]] = []
 
     class _Backend:
-        action_logger = None
-
         def recsys_active_types(self) -> set[str]:
             return {"twitter"}
 
@@ -392,8 +393,6 @@ def test_update_component_accumulates_active_agents_across_skipped_steps() -> No
     calls: list[dict[str, Any]] = []
 
     class _Backend:
-        action_logger = None
-
         def recsys_active_types(self) -> set[str]:
             return {"twitter"}
 

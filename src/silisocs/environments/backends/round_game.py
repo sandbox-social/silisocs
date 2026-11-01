@@ -68,7 +68,6 @@ class RoundResult:
 class SimultaneousRoundGame(BackendApp):
     """Base referee for repeated games with simultaneous hidden choices."""
 
-    action_logger: Any = None
     # Round-game state is small and self-contained: subclasses snapshot it.
     provides_checkpoint_state = True
     supports_checkpoint_branching = True

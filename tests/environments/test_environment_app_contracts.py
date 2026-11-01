@@ -14,6 +14,7 @@ from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.virtual_space.app import VirtualSpaceApp
 from silisocs.environments.gm.components.app_update import AppUpdateComponent
 from silisocs.environments.gm.components.observe import AppObservationComponent
+from tests._game_master import recorded
 
 
 class _GenericTestApp(BackendApp):
@@ -47,7 +48,7 @@ class _GenericTestApp(BackendApp):
 
 
 def test_environment_app_keeps_action_catalog_generic() -> None:
-    app = _GenericTestApp()
+    app = recorded(_GenericTestApp())
 
     catalog = app.action_catalog()
     selectable = {item["selectable_name"] for item in catalog}
@@ -99,7 +100,7 @@ def test_builtin_backend_classes_use_correct_base() -> None:
 
 
 def test_app_observation_component_delegates_to_environment_observe() -> None:
-    app = _GenericTestApp()
+    app = recorded(_GenericTestApp())
     component = AppObservationComponent(
         backend=app,
         agent_flow_tags={"Alice": "market"},
@@ -124,7 +125,7 @@ def test_app_update_component_delegates_to_backend_update() -> None:
         def __init__(self, name: str) -> None:
             self.name = name
 
-    app = _GenericTestApp()
+    app = recorded(_GenericTestApp())
     component = AppUpdateComponent(backend=app)
     context = object()
 

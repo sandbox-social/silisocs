@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from silisocs.environments.backends.messaging.app import MessagingApp
+from tests._game_master import recorded
 
 
 class _Logger:
@@ -17,9 +18,8 @@ class _Logger:
 
 
 def _app(**kwargs) -> MessagingApp:
-    app = MessagingApp(**kwargs)
+    app = recorded(MessagingApp(**kwargs), action_logger=_Logger())
     app.initialize(agent_names=["Alex", "Blair", "Casey"])
-    app.action_logger = _Logger()
     return app
 
 
@@ -62,10 +62,10 @@ def test_invalid_sends_are_rejected_uncommitted() -> None:
 
 def test_committed_rows_carry_round_and_target_fields() -> None:
     app = _app()
-    app.action_logger.episode_idx = 3
+    app.recorder.set_episode(3)
     _send(app, "Alex", "Blair", "round three ping")
     assert app.count_committed_events(labels=["send_message"]) == 1
-    (row,) = [r for r in app.action_logger.rows if r["label"] == "send_message"]
+    (row,) = [r for r in app.recorder.action_logger.rows if r["label"] == "send_message"]
     assert row["source_user"] == "Alex"
     assert row["data"]["recipient"] == "Blair"
     assert row["data"]["round"] == 3
@@ -92,10 +92,11 @@ def test_checkpoint_round_trips_messages_and_committed_mirror() -> None:
     _send(app, "Alex", "Blair", "before checkpoint")
     app.invoke_action_with_kwargs("BROADCAST", {"agent_name": "Blair", "text": "for everyone"})
 
-    payload = json.loads(json.dumps(app.checkpoint_state()))  # a real checkpoint is JSON
-    restored = MessagingApp()
-    restored.action_logger = _Logger()
-    restored.restore_checkpoint_state(payload)
+    # A real checkpoint is JSON: the backend's state beside the GM's committed record.
+    payload = json.loads(json.dumps({"state": app.get_state(), "events": app.recorder.state()}))
+    restored = recorded(MessagingApp(), action_logger=_Logger())
+    restored.set_state(payload["state"])
+    restored.recorder.restore(payload["events"])
 
     assert restored._participants == ["Alex", "Blair", "Casey"]
     assert "Alex -> You: before checkpoint" in restored.observe("Blair")

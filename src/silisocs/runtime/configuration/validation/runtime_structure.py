@@ -74,6 +74,7 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
         "env.gm",
         {
             "backend",
+            "backends",
             "components",
             "name",
             "class_path",

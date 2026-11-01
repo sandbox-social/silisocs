@@ -13,6 +13,7 @@ from typing import Any
 
 from silisocs.agents.base_agent import Agent
 from silisocs.environments.gm.base_game_master import BaseGameMaster
+from silisocs.environments.gm.checkpoint import holds_backend_snapshot
 from silisocs.exceptions import CheckpointError
 from silisocs.runtime.checkpointing.policy import (
     CHECKPOINT_SCHEMA_VERSION,
@@ -353,7 +354,9 @@ def checkpoint_has_backend_state(checkpoint: Mapping[str, Any]) -> bool:
         state = raw.get("state")
         if isinstance(state, Mapping):
             game_master_states.append(state)
-    return bool(game_master_states) and all("backend" in state for state in game_master_states)
+    return bool(game_master_states) and all(
+        holds_backend_snapshot(state) for state in game_master_states
+    )
 
 
 def checkpoint_authoritative_gm_names(checkpoint: Mapping[str, Any]) -> frozenset[str]:
@@ -375,7 +378,7 @@ def checkpoint_authoritative_gm_names(checkpoint: Mapping[str, Any]) -> frozense
         if raw.get("role") != RuntimeRole.GAME_MASTER.value:
             continue
         state = raw.get("state")
-        if isinstance(state, Mapping) and "backend" in state:
+        if isinstance(state, Mapping) and holds_backend_snapshot(state):
             authoritative.add(str(name))
     return frozenset(authoritative)
 
@@ -558,7 +561,7 @@ def _runtime_metadata(runtime: RuntimeObjects) -> dict[str, Any]:
     game_master_artifacts: list[dict[str, Any]] = []
     for game_master in runtime.game_masters_by_sequence():
         backend = getattr(game_master, "backend", None)
-        action_logger = getattr(backend, "action_logger", None)
+        action_logger = getattr(getattr(game_master, "recorder", None), "action_logger", None)
         action_events_file = str(getattr(action_logger, "output_filename", "") or "")
         output_dir = str(os.path.dirname(action_events_file)) if action_events_file else ""
         spec = runtime.object_specs.get(str(getattr(game_master, "name", "")))

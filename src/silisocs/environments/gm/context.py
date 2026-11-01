@@ -17,4 +17,5 @@ class GameMasterContext:
     agent_names: tuple[str, ...]
     agent_flow_tags: Mapping[str, str]
     model: Any | None = None
-    event_logger: Any | None = None
+    # The game master's record of what happens (EventRecorder): its logs and clock.
+    recorder: Any | None = None

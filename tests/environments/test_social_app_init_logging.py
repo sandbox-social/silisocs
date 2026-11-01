@@ -18,6 +18,7 @@ from silisocs.initialization.context import InitializationContext
 from silisocs.initialization.game_masters import SocialMediaGameMasterInitializer
 from silisocs.initialization.simulation import SeedPostsSimulationInitializer
 from silisocs.initialization.simulation.seed_posts import SeedPostProvider
+from tests._game_master import recorded
 
 
 class _SeedProvider(SeedPostProvider):
@@ -46,6 +47,7 @@ def _initialize_social_app(app, *, graph_config: dict, seed_posts: dict[str, str
     resolver = ToolCallingResolveComponent(backend=app)
     game_master = SimpleNamespace(
         backend=app,
+        recorder=app.recorder,
         backend_type=backend_type,
         owned_flows=("default",),
         resolve_action=resolver.resolve_action,
@@ -73,9 +75,8 @@ def _initialize_social_app(app, *, graph_config: dict, seed_posts: dict[str, str
 
 def test_twitter_like_initializer_emits_action_events(tmp_path) -> None:
     logger = _DummyActionLogger()
-    app = TwitterLikeApp(
-        action_logger=logger,
-        db_path=str(tmp_path / "twitter_like_test.db"),
+    app = recorded(
+        TwitterLikeApp(db_path=str(tmp_path / "twitter_like_test.db")), action_logger=logger
     )
     try:
         _initialize_social_app(
@@ -94,9 +95,8 @@ def test_twitter_like_initializer_emits_action_events(tmp_path) -> None:
 
 def test_reddit_like_initializer_emits_action_events(tmp_path) -> None:
     logger = _DummyActionLogger()
-    app = RedditLikeApp(
-        action_logger=logger,
-        db_path=str(tmp_path / "reddit_like_test.db"),
+    app = recorded(
+        RedditLikeApp(db_path=str(tmp_path / "reddit_like_test.db")), action_logger=logger
     )
     try:
         _initialize_social_app(
@@ -122,7 +122,6 @@ def test_echo_loose_social_setup_seeds_initial_opinion_posts(tmp_path) -> None:
     logger = _DummyActionLogger()
     root = Path("replications/echo_chambers/input")
     app = EchoChamberSocialApp(
-        action_logger=logger,
         db_path=str(tmp_path / "echo_loose_social.db"),
         agent_records_path=str(root / "agent_records.json"),
         belief_keywords_path=str(root / "belief_keywords.json"),
@@ -130,6 +129,7 @@ def test_echo_loose_social_setup_seeds_initial_opinion_posts(tmp_path) -> None:
         network_path=str(root / "networks/scale_free_network_num_agents_50_seed_50.json"),
         seed_initial_opinion_posts=True,
     )
+    recorded(app, action_logger=logger)
     try:
         state = app._build_world()
         agents = [SimpleNamespace(name=name) for name in state.agent_names]

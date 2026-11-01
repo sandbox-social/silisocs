@@ -58,9 +58,46 @@ Core runtime layers:
   (errors name the slot path, e.g. `env.gm.components.observe`, or the GM's
   `components_path` in multi-GM). The plain `ComponentGameMaster` is the flow-routing
   GM with `routes_flows = False`; `MultiFlowGameMaster` only flips it.
+- **A GM owns its backend, or several (`backends:`), and records what happens.**
+  The GM owns an `EventRecorder` (`backends/event_log.py`, `gm.recorder`): the
+  action/exposure/harness logs, the episode clock the engine stamps
+  (`recorder.set_episode`), and the committed events, which it checkpoints. Every
+  backend it owns is attached to it and reports into it; a backend no GM owns cannot
+  act (invoking raises), and the Tool Bridge has no path around the GM. With several
+  backends, every component gets them all as a `gm/backend_set.py::BackendSet` in
+  its `backend` slot — one catalog of `<backend>__<action>` names, execution routed
+  to that backend, and the neutral hooks (`initialize` / `observe` / `update`) run on
+  each. Backends own no components. **Which backend a component runs on is read
+  from its code** (`components/backend_use.py::component_backend`, at build and
+  hot-swap): the set when it has every name the class uses on its backend, else the
+  one backend that has them all (so a single-backend component is reused
+  unchanged), else a build error (missing, or ambiguous); `resolve` and
+  `action_prompt` never narrow (the prompt, Tool Bridge and resolve must name
+  actions alike), so one fitting a single backend is a build error; and an
+  initialize / observe / update slot must reach every backend
+  (`factory._require_every_backend`, via `compose.backends_run_on`), so a
+  single-backend one alone in its slot is a build error naming the compose to
+  write (`{backend: <name>, built_in: none}` leaves one out on purpose);
+  `required_backend` is an optional declaration on top. **`compose`** (`components/compose.py`, a built-in of
+  initialize / observe / update) runs several components in one slot: its `parts`
+  are ordinary slots of the role, run in order, and it is the ONE place a backend is
+  named — a part with `backend: <name>` runs on that backend alone
+  (`ComposedComponent.part_backends`); any other component, and any part naming
+  none, is given all the backends. It is one component to the GM (flow
+  routing, retuning, checkpoint — each part's state saved with its class and backend
+  — hot-swap), and the GM runs a plain update compose's parts one by one
+  (`compose.leaf_components`) so each gets the roster it declares; a compose that
+  overrides `update` is run as one component.
+  Coupling between backends lives only in components
+  and recorded actions, never in a backend holding another. The GM writes one log
+  whose rows name their `backend`; readers that list backends (manifest,
+  silent-backend check) iterate `base_game_master.named_backends`
+  (`<gm>.<backend>` records). Engine, step strategies and chains see it as one GM.
 - **The GM owns what every component shares**, so a custom component stays thin: it
   stamps the resolve `action_format` and a harness agent's Tool Bridge onto the
-  action spec, short-circuits `harness_turn` payloads before resolve, executes a
+  action spec, runs each harness tool call mid-turn through the resolve component
+  under its `turn_lock` (`execute_tool_call`; the engine takes the same lock),
+  short-circuits the finished `harness_turn` payload before resolve, executes a
   typed tool call (seed posts, injected actions) through the shared
   `components/resolve.py::execute_tool_calls` path when the agent's resolver reads
   text only (`consumes_tool_calls = False`), and binds the
@@ -72,8 +109,8 @@ Core runtime layers:
   for a plain-string custom resolve.
 - **Observe components share one base** (`components/base.py::ObservationComponent`,
   re-exported from `observe.py`: backend, flow tags, the `episode_observation_flows`
-  short-circuit; implement `observe_agent(agent_name, flow)`). A backend declares
-  which built-ins an empty slot gets (`default_components`). No flow name is
+  short-circuit; implement `observe_agent(agent_name, flow)`). An empty slot gets the
+  role's backend-neutral default (`factory.ROLE_SPECS[role].default`). No flow name is
   special: an agent class declaring `wants_episode_observation = True` (FixedAgent)
   gets `EPISODE: <n>` from the game master whatever observe component serves it;
   other flows get it only when listed in `episode_observation_flows`.
@@ -110,9 +147,10 @@ Core runtime layers:
   hooks, capability ClassVars). The inherited machinery is split by concern into
   `actions.py` (`@app_action`, `ActionResult`, descriptors, argument parsing),
   `action_surface.py` (catalog/`action_catalog()`, aliases, filters, invocation,
-  tool schemas) and `event_log.py` (loggers, episode stamping, the
-  committed-events mirror). All of it is domain-neutral and imports nothing
-  social; a backend needs no `__init__` call into the base.
+  tool schemas) and `event_log.py` (the game master's `EventRecorder`, and how a
+  backend reports into it). All of it is domain-neutral and imports nothing
+  social; a backend needs no `__init__` call into the base. A backend holds state
+  and describes what happens; its game master records it.
 - `src/silisocs/environments/backends/social/app.py` — the social tier:
   `SocialBackendApp` is a capability interface on top of `BackendApp` (timelines,
   social state, recommendations, declared custom verbs); `PlatformBackedSocialApp`
@@ -234,7 +272,10 @@ resolution.
 Note: scenario `world/default.yaml` files REPLACE the base world group (Hydra
 searchpath shadowing), so every scenario must re-declare the universal run
 params (`num_steps`, `seed`, `output_dir`, ...). Flat scenario
-`sim.yaml`/`env.yaml` files are MERGED into the composed config instead.
+`sim.yaml`/`env.yaml` files are MERGED into the composed config instead —
+except that a slot whose `built_in`/`class_path` they change drops the base
+group's `params` for the old class
+(`runtime/configuration/external.py::_drop_replaced_slot_params`).
 `tests/scenarios/test_bundled_scenarios_compose.py` enforces this for the repo's example
 scenarios. (Example scenarios live in `scenarios/` and are repository content,
 not packaged into the wheel; a pip install ships only the engine + base config.)
@@ -342,7 +383,16 @@ The invariants a contributor must preserve:
 - **Fired-ness is a pure function of `(schedule, step)`** — no checkpoint-schema
   change, and persistent state-setters replay on resume for
   `at_step < start_step`. One-shot event kinds (`inject_*`,
-  `broadcast_observation`) are never replayed.
+  `broadcast_observation`) are never replayed. **Live interventions keep this
+  true:** a request (`control.write_intervention_request`, one action per file in
+  `<output>/interventions.inbox/`, read only under the `control_file` controller)
+  is a request, not a fact; the run applies it at a boundary inside
+  `InterventionSchedule.apply_due` (after that step's scheduled actions), THEN
+  appends it to `live_interventions.jsonl`, which the session loads into the
+  schedule on every run (resume, branch inheritance of rows `< k`). Apply-then-
+  record is what keeps a crash at either point replay-correct; a refused request
+  is an `intervention_rejected` run event plus the `live_interventions_rejected`
+  counter, never a run failure.
 - **Bans are a participation wrapper, not a roster mutation.**
   `BanFilterParticipation` wraps the active policy (soft ban), so a banned agent
   still exists in the world.
@@ -351,12 +401,21 @@ The invariants a contributor must preserve:
   component) and `inject_post` is sugar over it — it asks the GM's backend for
   `post_action(author, text, **args)` (and `ensure_account` for a non-agent
   author), so it names no backend action; `set_component_params` is the
-  retuning language (it calls `gm.set_component_params(params, *, role=None)`; a
+  retuning language (it calls `gm.set_component_params(params, *, role=None,
+  backend=None)`, `backend` limiting it to the components running on that one of
+  several backends; a
   component opts a parameter in ONLY via its class-level `runtime_tunable`
   frozenset — a bare `set_<name>()` no longer opts in — and
   `BaseComponent.set_params` routes each declared name through `set_<name>()` or
-  the same-named attribute) and `set_recsys` is sugar over it. Prefer sugar over a
-  new kind.
+  the same-named attribute, after `check_params`, whose override refuses a bad
+  value — the GM checks every component before applying any, and `dry_run=True`
+  only checks) and `set_recsys` is sugar over it. Prefer sugar
+  over a new kind.
+- **Check before step 0.** `InterventionSchedule.prepare` (before the first step,
+  and before a resume replays persistent actions) runs each handler's
+  `check(action, ctx)` against the live run, so a value no component takes fails
+  at startup; a handler declaring `rebuilds_components = True`
+  (`swap_component`) defers that game master's later checks to fire time.
 - **Handlers retune through seams, never private state.** `set_turn_policy`
   (flow scope) and `set_router` call the active step strategy's
   `set_flow_turn_policy(flow, policy)` / `set_branch_router(flow, router)`; a
@@ -365,7 +424,7 @@ The invariants a contributor must preserve:
   outgoing OR incoming component has non-empty `get_state()`. `resolve` /
   `action_prompt` / `initialize` are out of scope.
 - **Adding a kind:** subclass `InterventionHandler` (declare `kind`,
-  `persistent`, `allowed_keys`, `validate`, `apply`; `retired_keys` maps a removed
+  `persistent`, `allowed_keys`, `validate`, `apply`, optionally `check`; `retired_keys` maps a removed
   key to its migration hint; `turn_policy_slot` if it installs a turn policy) and
   either register it with `@register_intervention` (the built-ins do, one module
   per family under `simulation_engines/interventions/`) or reference it per action
@@ -618,19 +677,22 @@ design is deliberately thin at the edges:
   and publishes the inherited params in the subclass signature, so strict params
   still apply. Handler-dispatched tools go through `SurfaceRegistry.bound` /
   `execute`, which count and log every refusal once.
-- **One thin module — the Tool Bridge (`ToolSurface`).** Built per turn from the acting
-  GM's backend. The backend owns the catalog: `schemas()` returns
-  `backend.generate_tool_schemas()` and `execute()` forwards to
-  `backend.invoke_action_detailed()` (which validates the call, logs committed actions,
-  and reports whether it committed — a call is `ok` only when it committed). Calls the
+- **One thin module — the Tool Bridge (`ToolSurface`).** Built per turn by the acting
+  GM. The backend owns the catalog: `schemas()` returns
+  `backend.generate_tool_schemas()` (the prefixed catalog with several backends). The
+  GM owns execution: `execute()` hands each valid call to the GM's `dispatch`
+  (`ComponentGameMaster.execute_tool_call`), which resolves it like a native typed tool
+  call through the agent's resolve component under the GM's turn lock — so every
+  resolver rule binds harness agents — and reports whether it committed (a call is
+  `ok` only when it committed). Under `observe_before_act: always` the turn policy
+  binds the agent's observation onto the surface (`bind_observation`, beside
+  `bind_budget`), which follows each executed call's result with it. Calls the
   Bridge refuses (not in the offered tools, bad arguments, reserved/flow-filtered) count
   toward `harness_tool_failures`; a well-formed call the backend declines is recorded,
   not counted. The surface adds only the harness
-  concerns: the resolve component's per-flow filter (the public
-  `ResolveComponent.action_allowed`, which the GM hands the surface), injecting the
-  actor argument (via
-  `backend.action_accepts_param`, shared with the resolve components), and recording
-  `harness_events.jsonl`. It is the single seam every adapter consumes, so harness
+  concerns: hiding what the resolve component's per-flow filter forbids (the public
+  `ResolveComponent.action_allowed`, which the GM hands the surface), the episode's
+  action budget, and recording `harness_events.jsonl`; resolve injects the actor. It is the single seam every adapter consumes, so harness
   agents are backend-agnostic by construction. Any spec without a Tool Bridge is a
   one-shot question (probes, seed posts, routing) and never becomes a harness turn;
   `HarnessAgent` answers it on its probe path.
@@ -709,18 +771,22 @@ with `@app_action` and name the actor param `agent_name` for injection; return
 `ActionResult(committed=False)` for rejected or idempotent calls (committed
 calls are logged automatically); optionally `finalize()` for work no later step
 would do (the engine calls it on every backend when the episode loop ends; a
-round game resolves its last round there); accept the factory's ctor kwargs or not
-— `action_logger` is wired post-construction either way, so it can no longer be
-silently swallowed. Validations that now fail at build rather than mid-run: an
+round game resolves its last round there); accept the factory's ctor kwargs
+(`app_description`, `db_path`) or not — a backend owns no logger. Validations that
+now fail at build rather than mid-run: an
 action filter leaving no callable action (`enabled_actions: []` is an empty
 ALLOW-LIST, not "no filter"; FINISHED doesn't count); `provides_checkpoint_state=True`
-with an inherited no-op `get_state`/`set_state`; and a social-only component
-(`social_media`/`timeline_every_turn`/`social_recommendation`, or any component
-declaring `required_backend = SocialBackendApp`; the deprecated
-`requires_social_backend = True` still counts) on a backend that is not an
-instance of the component's `required_backend`.
-An omitted `observe` slot picks `timeline_every_turn` for a social backend and
-`app_observation` otherwise. Backends need NO database (`db_path` belongs to the
+with an inherited no-op `get_state`/`set_state`; and a component whose code uses a
+name its backend lacks (read from the component's source by
+`components/backend_use.py`; `getattr(backend, "x", default)` / `hasattr` reads are
+optional), or that declares a `required_backend` the backend is not an instance of
+(the deprecated `requires_social_backend = True` still counts).
+An omitted slot gets the role's backend-neutral default (`app_initialize` /
+`all_agents` / `default` / `app_observation` / `generic_action` / `app_update`),
+which calls only `BackendApp`'s own hooks (`initialize`, `observe`, `update`) and
+catalog; a backend tier implements those hooks (the social tier: accounts in the
+default follow network, the chronological timeline). The social built-ins are
+chosen explicitly. Backends need NO database (`db_path` belongs to the
 SQLite backends; `resource_market`/`virtual_space` are in-memory references).
 Open `tags` and semantic `fields` declared on `@app_action` are derived for
 custom backend types and persisted in the run manifest. A class-level
@@ -750,19 +816,17 @@ public seam; `_log_action_event` is its internal implementation) remains for
 non-action commit points and direct dispatchers; calling it during an invoked
 action suppresses the automatic row. `invoke_action_detailed(name, kwargs) ->
 (committed, result)` reports the outcome to committed-counting policies.
-Every committed row also appends to an in-memory **committed-events mirror**
-on `BackendApp` — the supported runtime read path so scenario code (routers,
-intervention conditions, state-dependent policies) can ask "how many X committed
-so far" without scraping the log file: `count_committed_events(labels=..., agent=...,
-since_episode=..., before_episode=..., text_contains_any=...)` and the
-`iter_committed_events(...)` generator behind it (per-backend / per-GM). Every
-backend round-trips it for free: checkpoints go through the non-overridable
-`BackendApp.checkpoint_state()` / `restore_checkpoint_state()`, which save the
-mirror beside `get_state()` (the backend's OWN state only) under the reserved
-`committed_events` key; replay-restored backends rebuild it as they replay.
-Episode stamping is `backend.set_episode_index(step)` over the class's
-`episode_loggers`; reads use `current_episode()` / `episode_index`, never a
-logger attribute. `PlatformBackedSocialApp` owns the SQLite lifecycle: a
+Every committed row also lands in the game master's in-memory **committed
+events** (`EventRecorder`) — the supported runtime read path so scenario code
+(routers, intervention conditions, state-dependent policies) can ask "how many X
+committed so far" without scraping the log file: a backend's
+`count_committed_events(labels=..., agent=..., since_episode=..., before_episode=...,
+text_contains_any=...)` and the `iter_committed_events(...)` generator behind it
+(that backend's events). The GM checkpoints them under `committed_events` beside
+the backend snapshot (`get_state()`: the backend's OWN state only) and restores
+them around `set_state` (before, so a replaying backend can read its history, and
+after); replay-restored backends rebuild them as they replay. The engine stamps
+the episode on the recorder; backends read it with `current_episode()`. `PlatformBackedSocialApp` owns the SQLite lifecycle: a
 subclass declares `platform_class` (+ `db_path`) and gets lazy opening (on first
 `self._platform` use, so `db_path` may follow `super().__init__()`), snapshot
 checkpoints and shutdown, with `_extra_state()` / `_apply_extra_state()` for its

@@ -1,0 +1,9 @@
+action_mode: custom
+tool_calling:
+  mode: single
+engine:
+  step:
+    built_in: autonomous
+    class_path: null
+    params:
+      actions_per_agent: 4

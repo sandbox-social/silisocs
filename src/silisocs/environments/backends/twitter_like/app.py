@@ -43,7 +43,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     and follow other users.  Uses a local SQLite database as the backend.
     """
 
-    action_logger: Any = None
     # The SQLite engine the inherited lifecycle builds over db_path (and checkpoints).
     platform_class = TwitterLikePlatform
     # Action-event replay: the logged-event -> action mapping lives beside this app.
@@ -94,10 +93,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     def description(self) -> str:
         """Return a description of the app."""
         return self.app_description
-
-    def initialize(self, agent_names: list[str], **kwargs: Any) -> None:
-        """Compatibility no-op; runtime initializers own social setup."""
-        del agent_names, kwargs
 
     def setup_social_state(
         self,

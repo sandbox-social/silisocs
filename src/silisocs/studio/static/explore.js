@@ -204,7 +204,7 @@ function initExplore(config) {
       button.className = "event-frame";
       episode.textContent = `E${item.episode}`;
       head.append(episode, document.createTextNode(item.label));
-      body.textContent = [item.actor, item.backend_type, ...(item.tags || [])].filter(Boolean).join(" · ");
+      body.textContent = [item.actor, item.environment || item.backend_type, ...(item.tags || [])].filter(Boolean).join(" · ");
       button.append(head, body);
       button.onclick = () => selectEvent(item);
       list.append(button);

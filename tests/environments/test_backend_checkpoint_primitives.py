@@ -1,7 +1,8 @@
-"""BackendApp's shared checkpoint, episode-stamping and logging primitives.
+"""Backend checkpoint, episode-stamping and logging primitives.
 
 A backend implements only its own ``get_state``/``set_state``; the committed-events
-mirror, episode stamping and the public ``log_event`` seam come from the base.
+mirror and the episode clock belong to the game master's recorder, which the public
+``log_event`` seam reports to.
 """
 
 from __future__ import annotations
@@ -10,11 +11,17 @@ from typing import Any
 
 import pytest
 
-from silisocs.environments.backends.base import COMMITTED_EVENTS_KEY, BackendApp, app_action
+from silisocs.environments.backends.base import (
+    COMMITTED_EVENTS_KEY,
+    BackendApp,
+    EventRecorder,
+    app_action,
+)
 from silisocs.environments.backends.social.app import PlatformBackedSocialApp
 from silisocs.environments.backends.sqlite_state import SQLITE_SNAPSHOT_KEY
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
 from silisocs.environments.gm.game_master import ComponentGameMaster
+from tests._game_master import game_master_over, recorded
 
 
 class _Logger:
@@ -59,24 +66,24 @@ class _Counter(BackendApp):
         self.total = int(state["total"])
 
 
-def _counter_with_history() -> _Counter:
-    app = _Counter()
-    app.action_logger = _Logger()
-    app.set_episode_index(1)
+def _counter_with_history(cls: type[_Counter] = _Counter) -> _Counter:
+    app = recorded(cls(), action_logger=_Logger())
+    app.recorder.set_episode(1)
     app.invoke_action_detailed("add", {"agent_name": "Alice", "amount": 2})
-    app.set_episode_index(2)
+    app.recorder.set_episode(2)
     app.invoke_action_detailed("add", {"agent_name": "Bob", "amount": 3})
     return app
 
 
 def test_checkpoint_state_carries_the_mirror_beside_the_backend_state() -> None:
     app = _counter_with_history()
-    payload = app.checkpoint_state()
-    assert payload["total"] == 5
+    assert app.get_state() == {"total": 5}  # the backend's own state only
+    payload = game_master_over(app).get_state()
+    assert payload["backend"]["state"] == {"total": 5}
     assert [event["episode"] for event in payload[COMMITTED_EVENTS_KEY]] == [1, 2]
 
     restored = _Counter()
-    restored.restore_checkpoint_state(payload)
+    game_master_over(restored).set_state(payload)
     assert restored.total == 5
     assert list(restored.iter_committed_events()) == list(app.iter_committed_events())
     # The mirror is already restored while set_state runs (replaying backends read it).
@@ -84,26 +91,26 @@ def test_checkpoint_state_carries_the_mirror_beside_the_backend_state() -> None:
 
 
 def test_a_checkpoint_written_before_the_wrapper_restores() -> None:
-    # Pre-wrapper backends wrote the mirror inside get_state() under the same key.
+    # Older checkpoints kept the mirror inside the backend's state under the same key;
+    # the game master restores it to its recorder and hands the backend only its own.
+    received: list[dict[str, Any]] = []
+
+    class _Recording(_Counter):
+        def set_state(self, state: dict[str, Any]) -> None:
+            received.append(dict(state))
+            super().set_state(state)
+
     legacy = {
         "total": 7,
         "committed_events": [
             {"label": "add", "source_user": "Alice", "episode": 3, "data": {"amount": 7}}
         ],
     }
-    restored = _Counter()
-    restored.restore_checkpoint_state(legacy)
+    restored = _Recording()
+    game_master_over(restored).set_state({"backend": {"backend_type": "custom", "state": legacy}})
     assert restored.total == 7
+    assert received == [{"total": 7}]
     assert restored.count_committed_events(since_episode=3) == 1
-
-
-def test_get_state_may_not_claim_the_reserved_mirror_key() -> None:
-    class _Leaky(_Counter):
-        def get_state(self) -> dict[str, Any]:
-            return {"total": 0, COMMITTED_EVENTS_KEY: []}
-
-    with pytest.raises(ValueError, match="reserved key 'committed_events'"):
-        _Leaky().checkpoint_state()
 
 
 def test_actions_refired_during_restore_leave_the_mirror_exact() -> None:
@@ -114,36 +121,36 @@ def test_actions_refired_during_restore_leave_the_mirror_exact() -> None:
                     self.invoke_action_detailed("add", {"agent_name": "x", "amount": 1})
             self.total = int(state["total"])
 
-    payload = _counter_with_history().checkpoint_state()
-    restored = _Replaying()
-    restored.action_logger = _Logger()
-    restored.restore_checkpoint_state(payload)
-    assert restored.checkpoint_state()[COMMITTED_EVENTS_KEY] == payload[COMMITTED_EVENTS_KEY]
-    assert restored.action_logger.rows == []  # replay never re-logs
+    payload = game_master_over(_counter_with_history(_Replaying)).get_state()
+    logger = _Logger()
+    restored = game_master_over(recorded(_Replaying(), action_logger=logger))
+    restored.set_state(payload)
+    assert restored.get_state()[COMMITTED_EVENTS_KEY] == payload[COMMITTED_EVENTS_KEY]
+    assert restored.backend.total == 5
+    assert logger.rows == []  # replay never re-logs
 
 
-def test_set_episode_index_stamps_every_declared_logger() -> None:
-    class _Extra(_Counter):
-        episode_loggers = (*BackendApp.episode_loggers, "audit_logger")
-        audit_logger: Any = None
-
-    app = _Extra()
+def test_set_episode_stamps_every_logger_the_recorder_has() -> None:
+    app = _Counter()
     assert app.episode_index is None
     assert app.current_episode() == 0
-    app.action_logger, app.exposure_logger, app.audit_logger = _Logger(), _Logger(), _Logger()
-    app.set_episode_index(4)  # harness_logger unset: skipped, not an error
+    action, exposure = _Logger(), _Logger()
+    recorder = EventRecorder(action_logger=action, exposure_logger=exposure)
+    recorder.attach(app)
+    assert app.episode_index == 0  # the clock starts at episode 0 (setup rows)
+    recorder.set_episode(4)  # harness_logger unset: skipped, not an error
     assert app.episode_index == 4
     assert app.current_episode() == 4
-    assert app.exposure_logger.episode_idx == 4
-    assert app.audit_logger.episode_idx == 4
+    assert action.episode_idx == 4
+    assert exposure.episode_idx == 4
 
 
 def test_log_event_is_the_public_commit_seam() -> None:
-    app = _Counter()
-    app.action_logger = _Logger()
-    app.set_episode_index(6)
+    logger = _Logger()
+    app = recorded(_Counter(), action_logger=logger)
+    app.recorder.set_episode(6)
     app.log_event("system", "seed", {"n": 1})
-    assert app.action_logger.rows == [{"source_user": "system", "label": "seed", "data": {"n": 1}}]
+    assert logger.rows == [{"source_user": "system", "label": "seed", "data": {"n": 1}}]
     assert [event["episode"] for event in app.iter_committed_events()] == [6]
 
 
@@ -173,15 +180,17 @@ class _Forum(PlatformBackedSocialApp):
 def test_a_custom_platform_backend_inherits_the_sqlite_lifecycle(tmp_path: Any) -> None:
     src = _Forum(str(tmp_path / "nested" / "src.db"))  # the directory is created for it
     assert src.provides_checkpoint_state and src.supports_checkpoint_branching
-    src.action_logger = _Logger()
+    recorded(src, action_logger=_Logger())
     src._create_accounts(["Alice"], {})
     src.topic = "news"
-    payload = src.checkpoint_state()
+    payload = src.get_state()
+    events = src.recorder.state()
     src.shutdown()
-    assert set(payload) == {SQLITE_SNAPSHOT_KEY, "user_mapping", "topic", COMMITTED_EVENTS_KEY}
+    assert set(payload) == {SQLITE_SNAPSHOT_KEY, "user_mapping", "topic"}
 
-    dst = _Forum(str(tmp_path / "dst.db"))
-    dst.restore_checkpoint_state(payload)
+    dst = recorded(_Forum(str(tmp_path / "dst.db")))
+    dst.recorder.restore(events)
+    dst.set_state(payload)
     assert dst.topic == "news"
     assert dst._get_username("Alice") == payload["user_mapping"]["Alice"]
     assert dst._platform.get_user_id(dst._get_username("Alice")) is not None
@@ -206,9 +215,9 @@ def test_the_platform_opens_lazily_so_db_path_may_follow_super_init(
     cwd.mkdir()
     monkeypatch.chdir(cwd)
     app = _NaturalForum(str(tmp_path / "run" / "forum.db"))
-    app.action_logger = _Logger()
+    recorded(app, action_logger=_Logger())
     app._create_accounts(["Alice"], {})
-    payload = app.checkpoint_state()
+    payload = app.get_state()
     app.shutdown()
     assert (tmp_path / "run" / "forum.db").is_file()
     assert list(cwd.iterdir()) == []  # no stray database from a premature open
@@ -232,7 +241,7 @@ def test_a_platform_backend_without_platform_class_says_what_to_declare() -> Non
             return ""
 
     with pytest.raises(NotImplementedError, match="declares no platform_class"):
-        _Bare().checkpoint_state()
+        _Bare().get_state()
 
 
 def _messaging_gm(tmp_path: Any) -> ComponentGameMaster:
@@ -253,10 +262,11 @@ def _messaging_gm(tmp_path: Any) -> ComponentGameMaster:
 
 def test_game_master_checkpoints_the_backend_through_the_wrapper(tmp_path: Any) -> None:
     gm = _messaging_gm(tmp_path / "a")
-    gm.backend.set_episode_index(2)
+    gm.recorder.set_episode(2)
     gm.backend.log_event("Alice", "note", {"x": 1})
     saved = gm.get_state()
-    assert saved["backend"]["state"][COMMITTED_EVENTS_KEY][0]["episode"] == 2
+    assert saved[COMMITTED_EVENTS_KEY][0]["episode"] == 2
+    assert COMMITTED_EVENTS_KEY not in saved["backend"]["state"]
 
     fresh = _messaging_gm(tmp_path / "b")
     fresh.set_state(saved)

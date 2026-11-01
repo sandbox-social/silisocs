@@ -137,7 +137,7 @@ def _collect_graph(
     interaction_edges: list[_ColoredEdge] = []
 
     for event in frame:
-        if wanted_backend and event.backend_type != wanted_backend:
+        if not event.in_backend(wanted_backend):
             continue
         source = _str_or_none(event.actor)
         if source is not None:

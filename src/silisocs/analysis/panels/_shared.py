@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from silisocs.analysis.inputs import backend_choices
 from silisocs.evaluations.run_artifact import RunArtifact
 from silisocs.evaluations.vocabulary import EventSemantics
 
@@ -38,17 +39,39 @@ def backend_types(artifact: Any) -> list[str]:
     return list(artifact.backend_types) if isinstance(artifact, RunArtifact) else []
 
 
+def in_backend(backend_type: str, space: str, wanted: str) -> bool:
+    """Whether an event of ``backend_type`` in id space ``space`` is in Environment ``wanted``.
+
+    ``wanted`` is a backend type or a run-record name (see :func:`backend_choices`);
+    empty means every backend.
+    """
+    return not wanted or wanted in (backend_type, space)
+
+
+def environment_of(artifact: Any, backend_type: str, space: str) -> str:
+    """Return the Environment an event belongs to, as :func:`backend_choices` names it."""
+    cache = _artifact_cache(artifact)
+    by_name = cache.get("environments_by_name")
+    if by_name is None:
+        by_name = cache["environments_by_name"] = bool(
+            set(backend_choices(artifact)) - set(backend_types(artifact))
+        )
+    return space if by_name and space else backend_type
+
+
 def backend_type_for_event(row: dict[str, Any], artifact: Any) -> str:
     """Return the backend type stamped on an event row."""
     del artifact
     return str(row.get("backend_type") or "").strip()
 
 
-def semantics_for_backend(artifact: Any, backend_type: str) -> EventSemantics:
-    """Resolve one backend type's semantics through ``RunArtifact.semantics_for``."""
-    if not backend_type or not isinstance(artifact, RunArtifact):
+def semantics_for_backend(artifact: Any, backend: str) -> EventSemantics:
+    """Resolve one backend's semantics (a type, or a run-record name) via ``semantics_for``."""
+    if not backend or not isinstance(artifact, RunArtifact):
         return EventSemantics()
-    return artifact.semantics_for("", backend_type=backend_type)
+    if artifact.game_master(backend) is not None:
+        return artifact.semantics_for(backend)
+    return artifact.semantics_for("", backend_type=backend)
 
 
 def event_semantics_for_event(row: dict[str, Any], artifact: Any) -> EventSemantics:
