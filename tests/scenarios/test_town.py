@@ -36,6 +36,7 @@ def _town(tmp_path: Path) -> ComponentGameMaster:
         },
         tool_calling_mode="single",
         agents=agents,
+        output_dir=str(tmp_path),
     )
     town.initialize(agents=agents, context=InitializationContext())
     town.recorder.set_episode(0)

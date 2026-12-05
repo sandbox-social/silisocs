@@ -27,6 +27,7 @@ for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import pytest  # noqa: E402
 
+from silisocs.analysis import panel as analysis_panel  # noqa: E402
 from silisocs.environments.backends import event_semantics  # noqa: E402
 from silisocs.runtime.checkpointing import replay_mappers  # noqa: E402
 
@@ -63,6 +64,21 @@ def _isolate_replay_mappers():
     finally:
         replay_mappers._REPLAY_MAPPERS.clear()
         replay_mappers._REPLAY_MAPPERS.update(snapshot)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_panel_registry():
+    """Restore the process-global analysis panel registry around each test.
+
+    A test that ``@register_panel``s a throwaway panel (one that raises, to test
+    isolation) would otherwise leak it into later tests that open every panel.
+    """
+    snapshot = dict(analysis_panel._PANELS)
+    try:
+        yield
+    finally:
+        analysis_panel._PANELS.clear()
+        analysis_panel._PANELS.update(snapshot)
 
 
 @pytest.fixture(autouse=True)
