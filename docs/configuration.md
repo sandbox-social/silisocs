@@ -59,8 +59,8 @@ only list that slot's built-ins, its base type, and its params:
   in place; `params: null` is the way to reset them.
 - **A scenario file that picks another class starts from its params.** When a
   scenario's flat `env.yaml` / `sim.yaml` / `agents.yaml` / `eval.yaml` (or a
-  world-variant group file) changes a slot's `built_in` or `class_path`, the
-  params the base group gave the old class are dropped, so e.g.
+  world-variant group file) changes a slot's `built_in` or `class_path` (for a
+  backend, its `type`), the params the base group gave the old class are dropped, so e.g.
   `initialize: {built_in: compose, params: {parts: [...]}}` over the social env
   does not inherit the social initializer's `graph`. Keeping the same class
   merges as before.
@@ -2556,8 +2556,12 @@ list of allowed keys, instead of being silently ignored.
 a resume, before the persistent actions already due are replayed), every action
 is checked against the live run: an agent no agent has, a `backend` its game
 master lacks, a `set_component_params` / `set_recsys` parameter no component
-takes, or a value a component refuses (a `recsys_type` its backend does not
-implement) fails the run at startup rather than at the step it fires. A game
+takes, a value a component refuses (a `recsys_type` its backend does not
+implement, an `update_every_n_steps` below 1), or a flow-scoped
+`set_turn_policy` / `set_router` the step strategy cannot take fails the run at
+startup rather than at the step it fires. A component checks the values it
+overrides `check_params` for — the timeline `timeline_mode` is not checked (the
+backend owns its modes), and `swap_component` is checked when it fires. A game
 master's actions after a `swap_component` on it are checked when they fire,
 since the swap can change which components take them. A custom handler adds its
 own check by overriding `check(action, ctx)` (it must change nothing).

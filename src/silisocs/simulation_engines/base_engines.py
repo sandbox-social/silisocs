@@ -358,6 +358,9 @@ class RuntimeEngine(SchedulingMixin):
                         getattr(self.loop_strategy, "name", "") or type(self.loop_strategy).__name__
                     )
                 )
+                self.interventions.reject_pending_requests(
+                    emit=getattr(getattr(self, "run_event_log", None), "emit", None)
+                )
             # The loop ended (ran out of steps, or was stopped at a boundary): give
             # every backend its run-end hook, whatever loop strategy drove the run.
             for game_master in game_masters:

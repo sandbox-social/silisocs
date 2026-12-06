@@ -150,6 +150,12 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
     def check_params(self, params: Mapping[str, Any]) -> set[str]:
         if "recsys_type" in params:
             self._require_supported(str(params["recsys_type"] or "").strip() or None)
+        for name in ("update_every_n_steps", "max_posts"):
+            value = params.get(name, 1)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+        if not isinstance(params.get("lazy", True), bool):
+            raise ValueError(f"lazy must be true or false, got {params['lazy']!r}.")
         return super().check_params(params)
 
     def _diagnose(self, event: str, **data: Any) -> None:

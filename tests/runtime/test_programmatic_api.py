@@ -89,6 +89,27 @@ def test_a_scenario_slot_naming_another_class_drops_the_inherited_params(tmp_pat
     assert set(inherited_observe) <= set(components.observe.params)
 
 
+def test_a_scenario_naming_another_backend_type_drops_the_inherited_params(tmp_path, monkeypatch):
+    """The base env describes its Twitter-like backend; a market must not inherit that."""
+    from silisocs.runtime.configuration.external import merge_external_group_overrides
+
+    (tmp_path / "env.yaml").write_text("gm: {backend: {type: resource_market}}\n", "utf-8")
+    base = compose_config(overrides=["num_steps=1"])
+    monkeypatch.setenv("SILISOCS_EXTERNAL_CONFIG_DIRS", str(tmp_path))
+    assert "Twitter" in base.env.gm.backend.params.app_description
+
+    merged = merge_external_group_overrides(base, value_overrides=[])
+    assert merged.env.gm.backend.params is None
+
+    # Naming the same type again keeps merging over the inherited params.
+    (tmp_path / "env.yaml").write_text("gm: {backend: {type: twitter_like}}\n", "utf-8")
+    monkeypatch.delenv("SILISOCS_EXTERNAL_CONFIG_DIRS")
+    fresh = compose_config(overrides=["num_steps=1"])
+    monkeypatch.setenv("SILISOCS_EXTERNAL_CONFIG_DIRS", str(tmp_path))
+    kept = merge_external_group_overrides(fresh, value_overrides=[])
+    assert "Twitter" in kept.env.gm.backend.params.app_description
+
+
 def test_a_dropped_params_block_is_never_resolved(tmp_path, monkeypatch):
     from omegaconf import OmegaConf
 
@@ -114,3 +135,15 @@ def test_a_dropped_params_block_is_never_resolved(tmp_path, monkeypatch):
     monkeypatch.setenv("SILISOCS_EXTERNAL_CONFIG_DIRS", str(tmp_path))
     merged = merge_external_group_overrides(base, value_overrides=[])
     assert merged.env.gm.components.observe.params is None
+
+
+def test_a_compose_initialize_slot_builds_on_one_backend(tmp_path):
+    """``compose`` is a built-in of every lifecycle role, with one backend or several."""
+    cfg = compose_config(overrides=["num_agents=2", "num_steps=1", "sim.llm.provider=scripted"])
+    graph = cfg.env.gm.components.initialize.params
+    cfg.env.gm.components.initialize = {
+        "built_in": "compose",
+        "params": {"parts": [{"built_in": "social_media", "params": graph}]},
+    }
+    out = run_simulation(cfg, output_dir=tmp_path / "run")
+    assert (out / "run_manifest.json").is_file()

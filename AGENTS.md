@@ -273,7 +273,7 @@ Note: scenario `world/default.yaml` files REPLACE the base world group (Hydra
 searchpath shadowing), so every scenario must re-declare the universal run
 params (`num_steps`, `seed`, `output_dir`, ...). Flat scenario
 `sim.yaml`/`env.yaml` files are MERGED into the composed config instead —
-except that a slot whose `built_in`/`class_path` they change drops the base
+except that a slot whose `built_in`/`class_path` (a backend: `type`) they change drops the base
 group's `params` for the old class
 (`runtime/configuration/external.py::_drop_replaced_slot_params`).
 `tests/scenarios/test_bundled_scenarios_compose.py` enforces this for the repo's example

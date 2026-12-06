@@ -83,6 +83,9 @@
 
 ### 🐛🚑️ Fixes
 
+- **interventions**: an append to `live_interventions.jsonl` after a torn last line (the run died mid-write) cuts the torn text off first, so the next row is no longer glued onto it and lost; a request applied and recorded just before a crash is not reported rejected on restart; a request still waiting when the run ends is rejected (`intervention_rejected`, "the run ended before applying it") instead of left unanswered; a flow-scoped `set_turn_policy` and a `set_router` are checked against the step strategy before step 0; the recommendation update component refuses a non-positive `update_every_n_steps` / `max_posts` and a non-boolean `lazy` in that check
+- **config**: a flat scenario `env.yaml` that changes a backend's `type` drops the base backend's `params` (a market no longer inherits the Twitter-like `app_description`), like a slot whose `built_in` / `class_path` changes
+- **gm**: `initialize: {built_in: compose}` builds on a game master with one backend
 - **gm**: on a game master with several backends, an initialize / observe / update slot that runs on only some of them fails the build, naming the `compose` parts to write — a single-backend component alone in its slot (e.g. a social env's components kept under `backends:`) left the other backends never set up, shown or advanced while the run reported success; `{backend: <name>, built_in: none}` leaves one out on purpose (`observe` gains a `none` built-in)
 - **initialization**: seed posts take a `backend` param, choosing among several backends that take posts (they failed before), and skip agents whose flow may not post (a moderators' flow failed the run); the game master answers `action_allowed(agent, action)` for the flow filter serving an agent
 - **runtime**: the scripted model's `behavior_class_path` object now overrides `sample_choice` and `sample_float` too, as documented (choice-based routers and probes ignored it)

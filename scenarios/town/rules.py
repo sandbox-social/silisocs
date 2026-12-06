@@ -23,7 +23,7 @@ class AdvertiseBeforeListing(ToolCallingResolveComponent):
     """
 
     def resolve(self, *, active_agent: str, action: Any) -> str:
-        lists = any(call.name == "market__LIST_RESOURCE" for call in action.tool_calls)
+        lists = any(self._is_listing(call.name) for call in action.tool_calls)
         if lists and not self._advertised(active_agent):
             return ResolveReport(
                 "The town requires sellers to advertise in the feed before listing goods.",
@@ -32,6 +32,16 @@ class AdvertiseBeforeListing(ToolCallingResolveComponent):
                 finished=False,
             )
         return super().resolve(active_agent=active_agent, action=action)
+
+    def _is_listing(self, action_name: str) -> bool:
+        """Whether this names the market's listing action, under any name it answers to."""
+        routed = self.backend.route(action_name)
+        market = self.backend.backends["market"]
+        return (
+            routed is not None
+            and routed[0] is market
+            and market.canonical_action_name(routed[1]) == "list_resource"
+        )
 
     def _advertised(self, agent_name: str) -> bool:
         feed = self.backend.backends["feed"]

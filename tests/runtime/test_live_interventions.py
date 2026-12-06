@@ -186,6 +186,84 @@ def test_a_torn_last_record_line_is_ignored(tmp_path: Path):
     assert [row["id"] for row in read_live_interventions(tmp_path)] == ["a"]
 
 
+def test_an_append_after_a_torn_line_keeps_the_record_readable(tmp_path: Path):
+    append_live_intervention(tmp_path, {"id": "a", "at_step": 0, "action": _NEWS})
+    with (tmp_path / "live_interventions.jsonl").open("a") as handle:
+        handle.write('{"id": "b", "at_')
+    append_live_intervention(tmp_path, {"id": "c", "at_step": 1, "action": _NEWS})
+    append_live_intervention(tmp_path, {"id": "d", "at_step": 2, "action": _NEWS})
+    assert [row["id"] for row in read_live_interventions(tmp_path)] == ["a", "c", "d"]
+
+
+def _stale(path: Path) -> None:
+    os.utime(path, (1.0, 1.0))
+
+
+def test_a_restart_rejects_stale_requests_but_not_ones_already_recorded(tmp_path: Path):
+    from silisocs.simulation_engines.interventions.schedule import InterventionSchedule
+
+    applied = write_intervention_request(tmp_path, _NEWS)
+    waiting = write_intervention_request(tmp_path, _NEWS)
+    inbox = tmp_path / INTERVENTION_INBOX
+    for path in inbox.iterdir():
+        _stale(path)
+    append_live_intervention(tmp_path, {"id": applied["id"], "at_step": 0, "action": _NEWS})
+    rejected: list[str] = []
+
+    schedule = InterventionSchedule([], {})
+    schedule.take_requests(tmp_path, emit=lambda _event, **row: rejected.append(row["id"]))
+    assert rejected == [waiting["id"]]
+    assert list(inbox.iterdir()) == []
+
+
+def test_requests_still_waiting_when_the_run_ends_are_rejected(tmp_path: Path):
+    from silisocs.simulation_engines.interventions.schedule import InterventionSchedule
+
+    schedule = InterventionSchedule([], {})
+    schedule.take_requests(tmp_path)
+    late = write_intervention_request(tmp_path, _NEWS)
+    rejected: list[dict[str, Any]] = []
+    schedule.reject_pending_requests(emit=lambda _event, **row: rejected.append(row))
+    assert [row["id"] for row in rejected] == [late["id"]]
+    assert "run ended" in rejected[0]["reason"]
+    assert list((tmp_path / INTERVENTION_INBOX).iterdir()) == []
+
+
+def test_a_run_stopped_with_a_request_waiting_rejects_it(tmp_path: Path):
+    out = tmp_path / "run"
+    out.mkdir()
+
+    def operator() -> None:
+        _wait_held(out, 0)
+        write_control_file(out / "run.control", target=1)
+        _wait_held(out, 1)
+        write_intervention_request(out, _NEWS)
+        write_control_file(out / "run.control", stopped=True)
+
+    thread = threading.Thread(target=operator, daemon=True)
+    thread.start()
+    _run(out, steps=3, paused=True)
+    thread.join(timeout=10)
+
+    rejected = [e for e in _events(out) if e["kind"] == "intervention_rejected"]
+    assert [e["reason"] for e in rejected] == ["the run ended before applying it"]
+    assert read_live_interventions(out) == []
+    assert list((out / INTERVENTION_INBOX).iterdir()) == []
+
+
+def test_flow_policies_and_routers_are_checked_against_the_step_strategy():
+    engine = SimpleNamespace(step_strategy=SimpleNamespace(name="sequential"))
+    ctx = InterventionContext(engine=engine, game_masters=[], agents=[], sim_roles={}, step=3)
+    policy = registered_handler("set_turn_policy")
+    router = registered_handler("set_router")
+    assert policy is not None and router is not None
+    slot = {"built_in": "single_action"}
+    with pytest.raises(ValueError, match="no set_flow_turn_policy"):
+        policy.check({"kind": "set_turn_policy", "flow": "a", "slot": slot}, ctx)
+    with pytest.raises(ValueError, match="no set_branch_router"):
+        router.check({"kind": "set_router", "flow": "a", "slot": {"built_in": "x"}}, ctx)
+
+
 def _gm(name: str, *actions: str) -> Any:
     schemas = [{"type": "function", "function": {"name": action}} for action in actions]
     return SimpleNamespace(

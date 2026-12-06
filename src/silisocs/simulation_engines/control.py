@@ -242,8 +242,16 @@ def append_live_intervention(output_dir: str | Path, row: Mapping[str, Any]) -> 
     """Append one applied live intervention to the run's record, durably (fsync).
 
     It is on disk before the step's checkpoint, which may already hold its effect.
+    A torn last line (an earlier append the run died in, never counted as applied)
+    is cut off first, so this row is not glued onto it.
     """
-    with (Path(output_dir) / LIVE_INTERVENTIONS_FILE).open("a", encoding="utf-8") as handle:
+    path = Path(output_dir) / LIVE_INTERVENTIONS_FILE
+    if path.is_file():
+        content = path.read_bytes()
+        if content and not content.endswith(b"\n"):
+            with path.open("r+b") as torn:
+                torn.truncate(content.rfind(b"\n") + 1)
+    with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(dict(row)) + "\n")
         handle.flush()
         os.fsync(handle.fileno())

@@ -14,6 +14,8 @@ import base64
 import json
 from typing import Any, cast
 
+import pytest
+
 from silisocs.environments.backends.event_log import EventRecorder
 from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
 from silisocs.environments.backends.twitter_like.engine import TwitterLikePlatform
@@ -643,3 +645,24 @@ def test_recorder_keeps_counts_and_gates_name_lists(tmp_path) -> None:
     episode = metrics.to_dict()["episode_metrics"][0]
     assert episode["active_agent_names"] == ["Alice", "Bob"]
     SimMetricsCollector.reset()
+
+
+def test_update_component_refuses_a_retune_value_it_could_not_run_with() -> None:
+    """A scheduled retune is checked before step 0: a bad value must fail there."""
+
+    class _Backend:
+        def supported_recsys_types(self) -> set[str]:
+            return {"twitter"}
+
+        def update_recommendations(self, max_posts=10, active_agent_names=None) -> None:
+            del max_posts, active_agent_names
+
+    component = SocialRecommendationUpdateComponent(backend=_Backend())
+    for bad in ({"update_every_n_steps": 0}, {"max_posts": "many"}, {"lazy": "no"}):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            component.check_params(bad)
+    assert component.set_params({"update_every_n_steps": 3, "lazy": False}) == {
+        "update_every_n_steps",
+        "lazy",
+    }
+    assert (component.update_every_n_steps, component.lazy) == (3, False)

@@ -54,6 +54,8 @@ def test_listing_requires_advertising_in_the_feed_first(tmp_path: Path) -> None:
     refused = _act(town, "Alex", "market__LIST_RESOURCE", **listing)
     assert refused.committed == 0
     assert "advertise in the feed" in refused
+    # The rule binds every name the market answers to for that action.
+    assert _act(town, "Alex", "market__list_resource", **listing).committed == 0
 
     assert _act(town, "Alex", "feed__create_tweet", status="Fresh food for sale!").committed == 1
     assert _act(town, "Alex", "market__LIST_RESOURCE", **listing).committed == 1

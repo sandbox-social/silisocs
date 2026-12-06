@@ -65,6 +65,8 @@ class _SetTurnPolicy(InterventionHandler):
         the config (scheduled ``set_turn_policy`` actions included), so a scheduled
         one always passes; one sent to a running run may not.
         """
+        if action.get("flow") is not None:
+            self._flow_setter(ctx)
         cls = turn_policy_class(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
         if not getattr(cls, "uses_finish_action", False):
             return
@@ -81,17 +83,19 @@ class _SetTurnPolicy(InterventionHandler):
         policy = build_turn_policy(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
         flow = action.get("flow")
         if flow is not None:
-            set_flow_turn_policy = step_strategy_setter(
-                ctx,
-                "set_flow_turn_policy",
-                kind=self.kind,
-                needs="'flow' scope needs a flow-aware step strategy: flow or multi_gm*",
-            )
-            set_flow_turn_policy(str(flow).strip(), policy)
+            self._flow_setter(ctx)(str(flow).strip(), policy)
         elif action.get("gm") is not None:
             ctx.engine.gm_turn_policies[str(resolve_gm(action, ctx).name)] = policy
         else:
             ctx.engine.turn_policy = policy
+
+    def _flow_setter(self, ctx: InterventionContext) -> Any:
+        return step_strategy_setter(
+            ctx,
+            "set_flow_turn_policy",
+            kind=self.kind,
+            needs="'flow' scope needs a flow-aware step strategy: flow or multi_gm*",
+        )
 
 
 @register_intervention
@@ -128,10 +132,18 @@ class _SetRouter(InterventionHandler):
             )
         validate_flow_target(action, flow_names)
 
-    def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
-        set_branch_router = step_strategy_setter(
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        """Refuse a step strategy with no branch routers, and a router that cannot build."""
+        self._setter(ctx)
+        build_router(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
+
+    def _setter(self, ctx: InterventionContext) -> Any:
+        return step_strategy_setter(
             ctx, "set_branch_router", kind=self.kind, needs="branches need a multi_gm* strategy"
         )
+
+    def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        set_branch_router = self._setter(ctx)
         router = build_router(dict(action["slot"]), config_path=f"{ctx.config_path}.slot")
         set_branch_router(str(action["flow"]).strip(), router)
 

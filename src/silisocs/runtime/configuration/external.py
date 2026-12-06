@@ -101,7 +101,7 @@ def _drop_replaced_slot_params(base: Any, override: dict[str, Any]) -> None:
     """Clear ``params`` of each slot in ``base`` that ``override`` points at another class.
 
     A slot's ``params`` are its class's constructor arguments, so a scenario file
-    that changes a slot's ``built_in`` / ``class_path`` (e.g. the base env's social
+    that changes a slot's ``built_in`` / ``class_path`` / backend ``type`` (e.g. the base env's social
     initializer to a ``compose``) starts from that class's own params instead of
     merging over the old class's, which it would refuse.
     """
@@ -111,22 +111,27 @@ def _drop_replaced_slot_params(base: Any, override: dict[str, Any]) -> None:
         node = base.get(key) if key in base else None
         if not isinstance(value, dict) or not isinstance(node, DictConfig):
             continue
-        if _selects_another_class(node, value):
+        if "params" in node and _selects_another_class(node, value):
             node["params"] = None
         _drop_replaced_slot_params(node, value)
 
 
+# What names a slot's class: ``class_path``, else ``built_in`` (a backend: ``type``).
+_SELECTION_KEYS = ("class_path", "built_in", "type")
+
+
 def _selects_another_class(base: DictConfig, override: dict[str, Any]) -> bool:
-    if "built_in" not in override and "class_path" not in override:
+    if not any(key in override for key in _SELECTION_KEYS):
         return False
 
     def selected(slot: Any) -> tuple[str, str]:
         class_path = str(slot.get("class_path") or "")
-        return (class_path, "" if class_path else str(slot.get("built_in") or ""))
+        named = slot.get("built_in") or slot.get("type")
+        return (class_path, "" if class_path else str(named or ""))
 
-    # Only the two selection keys: the old params may hold interpolations that no
+    # Only the selection keys: the old params may hold interpolations that no
     # longer resolve (they are being dropped).
-    merged = {key: override.get(key, base.get(key)) for key in ("class_path", "built_in")}
+    merged = {key: override.get(key, base.get(key)) for key in _SELECTION_KEYS}
     return selected(base) != selected(merged)
 
 

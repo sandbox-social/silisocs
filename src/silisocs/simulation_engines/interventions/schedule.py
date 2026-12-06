@@ -211,13 +211,34 @@ class InterventionSchedule:
             started = psutil.Process().create_time() - 1.0
         except psutil.Error:
             started = float("inf")  # cannot date the requests: treat every one as stale
+        applied = {str(row.get("id")) for row in read_live_interventions(output_dir)}
         for path in _pending_requests(Path(output_dir) / INTERVENTION_INBOX):
             if path.stat().st_mtime < started:
                 request = _read_request(path)
-                _reject(
-                    emit, request, path, step=None, reason="the run restarted before applying it"
-                )
+                # Applied and recorded, then the run died before removing the file:
+                # it is replayed from the record, so it was not refused.
+                if str(request.get("id")) not in applied:
+                    _reject(
+                        emit,
+                        request,
+                        path,
+                        step=None,
+                        reason="the run restarted before applying it",
+                    )
                 path.unlink(missing_ok=True)
+
+    def reject_pending_requests(self, *, emit: Callable[..., None] | None = None) -> None:
+        """Refuse the requests still waiting when the run ends; call after the loop.
+
+        A request sent during the last step (or before a stop) meets no further
+        boundary; it gets its verdict instead of sitting in the inbox unanswered.
+        """
+        if not self._takes_requests or self._output_dir is None:
+            return
+        for path in _pending_requests(self._output_dir / INTERVENTION_INBOX):
+            reason = "the run ended before applying it"
+            _reject(emit, _read_request(path), path, step=None, reason=reason)
+            path.unlink(missing_ok=True)
 
     def _add_live(self, at_step: int, action: _Action) -> None:
         self._interventions.append(_Intervention(at_step=at_step, actions=[action]))

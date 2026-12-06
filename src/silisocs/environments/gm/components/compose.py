@@ -152,7 +152,9 @@ class ComposedInitialize(ComposedComponent, InitializeComponent):
     def initialize(self, *, agents: Sequence[Any], gm_context: Any, context: Any) -> None:
         for name, part in zip(self.part_backends, self.parts, strict=True):
             part_context = (
-                dataclasses.replace(gm_context, backend=gm_context.backend.backends[name])
+                dataclasses.replace(
+                    gm_context, backend=getattr(gm_context.backend, "backends", {})[name]
+                )
                 if name
                 else context_for(part, gm_context)
             )
