@@ -431,6 +431,40 @@ def test_set_component_params_retunes_timeline_mode_on_real_observe_component() 
     assert component._timeline_mode == "recommendation"
 
 
+def test_unknown_timeline_mode_retune_is_refused_before_step_0(tmp_path: Any) -> None:
+    """A timeline mode the backend does not declare fails at prepare, not when it fires."""
+    from silisocs.environments.backends.twitter_like.app import TwitterLikeApp
+    from silisocs.environments.gm.components.social_media.observe import (
+        TimelineMakeObservation,
+    )
+
+    backend = TwitterLikeApp(db_path=str(tmp_path / "tw.db"))
+    gm = _GM()
+    gm.observe_c = TimelineMakeObservation(backend=backend)
+    sched = InterventionSchedule.parse(
+        OmegaConf.create(
+            {
+                "interventions": [
+                    {
+                        "at_step": 3,
+                        "actions": [
+                            {"kind": "set_component_params", "params": {"timeline_mode": "bogus"}}
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    try:
+        with pytest.raises(ValueError, match=r"at step 3: Unsupported timeline_mode 'bogus'"):
+            sched.prepare(
+                engine=_Engine(), game_masters=[gm], agents=[], start_step=0, max_steps=10
+            )
+        assert gm.observe_c._timeline_mode == "follower_chronological"
+    finally:
+        backend.shutdown()
+
+
 def test_base_component_set_params_only_applies_declared() -> None:
     component = _TunableComponent()
     assert component.set_params({"max_posts": 7, "unrelated": True}) == {"max_posts"}
@@ -650,9 +684,10 @@ class _SwapGM:
     def __init__(self, name: str = "social") -> None:
         self.name = name
         self.rebuilt: list[tuple[str, dict[str, Any]]] = []
+        self.checked: list[tuple[str, dict[str, Any]]] = []
 
-    def rebuild_component(self, role: str, slot: Any) -> None:
-        self.rebuilt.append((role, dict(slot)))
+    def rebuild_component(self, role: str, slot: Any, *, dry_run: bool = False) -> None:
+        (self.checked if dry_run else self.rebuilt).append((role, dict(slot)))
 
 
 def _swap_schedule(**extra: Any) -> InterventionSchedule:
@@ -671,6 +706,15 @@ def test_swap_component_dispatches_to_gm_rebuild() -> None:
     gm = _SwapGM()
     _swap_schedule().apply_due(step=0, engine=_Engine(), game_masters=[gm], agents=[])
     assert gm.rebuilt == [("observe", {"built_in": "episode_only"})]
+
+
+def test_swap_component_is_dry_built_before_step_0() -> None:
+    gm = _SwapGM()
+    _swap_schedule().prepare(
+        engine=_Engine(), game_masters=[gm], agents=[], start_step=0, max_steps=10
+    )
+    assert gm.checked == [("observe", {"built_in": "episode_only"})]
+    assert gm.rebuilt == []
 
 
 def test_swap_component_replays_on_resume() -> None:

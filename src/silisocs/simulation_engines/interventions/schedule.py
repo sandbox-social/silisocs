@@ -649,8 +649,9 @@ def _check_on_live_run(
     if check and gms and target not in rebuilt:
         try:
             action.handler.check(action.config, ctx)
-        except ValueError as exc:
-            raise ValueError(f"{where}: {exc}") from exc
+        except (ValueError, TypeError) as exc:
+            kind = ValueError if isinstance(exc, ValueError) else TypeError
+            raise kind(f"{where}: {exc}") from exc
     if action.handler.rebuilds_components:
         rebuilt.add(target)
 

@@ -384,17 +384,20 @@ def test_flow_routed_prompts_serve_every_flow_with_agents(tmp_path) -> None:
         _build_with_agents(cfg, [_agent("alice", "a"), _agent("bob", "b"), _agent("carol")])
 
 
-def test_an_instance_prompt_counts_only_when_the_game_master_template_is_empty() -> None:
+def test_an_instance_prompt_of_its_own_counts() -> None:
     cfg = _base_cfg("raw")
     _flow_routed_prompts(
         cfg, {"pa": {"built_in": "default", "params": {"action_prompt": "Prompt A"}}}, {"a": "pa"}
     )
-    # The game master's own template (here the action-count guidance) replaces an
-    # instance's ``action_prompt``, so that text never reaches the agent.
-    with pytest.raises(ValueError, match=r"instances\.pa: .* replaced"):
-        _build_with_agents(cfg, [_agent("alice", "a")])
-    cfg.sim.prompt_additions.action_count_guidance = False
     _build_with_agents(cfg, [_agent("alice", "a")])
+
+
+def test_the_action_count_guidance_setting_reaches_a_generic_game_master() -> None:
+    cfg = _base_cfg("raw")
+    cfg.sim.action_mode = "generic"
+    cfg.sim.prompt_additions.action_count_guidance = False
+    (gm,) = build_game_masters(cfg)
+    assert gm.params["prompt_config"]["add_action_count_guidance"] is False
 
 
 def test_multi_gm_nested_backend_and_component_keys_are_strict() -> None:

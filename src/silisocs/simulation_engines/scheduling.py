@@ -163,6 +163,12 @@ def _raise_first_chain_error(errors: Mapping[int, BaseException]) -> None:
     raise ordered[0]
 
 
+def _reject_prefix_branch(ordered_batches: Sequence[Hop]) -> None:
+    """flow_order flows cannot contain a branch (rejected at build); guard direct calls."""
+    if any(isinstance(batch, BranchHop) for batch in ordered_batches):
+        raise RuntimeError("A flow_order prefix flow cannot contain a branch.")
+
+
 class SchedulingMixin:
     """Turn-scheduling machinery mixed into ``RuntimeEngine`` (see module docstring)."""
 
@@ -510,50 +516,7 @@ class SchedulingMixin:
         This is the execution path used by the base/sequential/flow step strategies and
         by the ``multi_gm_serial`` traversal.
         """
-        log = _StepLog()
-        stages = [self._prep_stage(hop, log) for hop in batches if hop is not None]
-        # Short-circuit only when there are genuinely no batches, not merely no selected
-        # turns, so an all-inactive step still emits the full telemetry envelope.
-        if not log.primary_gm_name:
-            return self._empty_step_result()
-
-        def runner(worker_limit: int) -> None:
-            for stage in stages:
-                for group in self._concrete_stage(stage, log):
-                    self._drain_stage([group], worker_limit, log)
-
-        # Batches drain one at a time, so the peak is the widest single stage.
-        peak = max(map(_stage_width, stages))
-        return self._run_action_phase(peak_turns=peak, log=log, runner=runner)
-
-    def _prep_grouped(
-        self, ordered_batches: Sequence[StepBatch], rest_chains: Sequence[Sequence[Hop]]
-    ) -> tuple[_StepLog, list[_Stage], list[list[_ChainStage]], int]:
-        """Shared prep for the concurrent and staged multi-GM paths.
-
-        ``ordered_batches`` is the flow_order serial prefix (one stage per batch);
-        ``rest_chains`` is the remaining flows' hop lists IN FLOW ORDER, each hop
-        prepped into a stage (an idle slot becomes an empty stage, keeping flows
-        stage-aligned). Also returns the peak concurrent turns: the prefix runs before
-        the rest (they never overlap), and within a flow chain only one stage runs at
-        a time, so the widest single wave is the prefix's widest stage vs. the sum over
-        flows of each flow's widest stage (that sum also bounds the staged path's
-        widest column).
-        """
-        log = _StepLog()
-        prefix: list[_Stage] = []
-        for batch in ordered_batches:
-            stage = self._prep_stage(batch, log)
-            if isinstance(stage, _BranchStage):
-                # flow_order flows cannot contain a branch (rejected at build).
-                raise RuntimeError("A flow_order prefix flow cannot contain a branch.")
-            prefix.append(stage)
-        rest = [[self._prep_stage(hop, log) for hop in chain] for chain in rest_chains]
-        peak = max(
-            max(map(_stage_width, prefix), default=0),
-            sum(max(map(_stage_width, chain), default=0) for chain in rest),
-        )
-        return log, prefix, rest, peak
+        return self._execute(batches)
 
     def execute_chain_groups(
         self,
@@ -574,35 +537,8 @@ class SchedulingMixin:
         bottleneck). A per-turn failure is isolated; a driver-level fault (e.g. a
         broken router) stops that flow and fails the step after the other flows finish.
         """
-        log, prefix, rest, peak = self._prep_grouped(ordered_batches, rest_chains)
-        if not log.primary_gm_name:
-            return self._empty_step_result()
-        active_chains = [[stage for stage in chain if stage] for chain in rest]
-        active_chains = [chain for chain in active_chains if chain]
-
-        def drive(chain: list[_ChainStage], worker_limit: int) -> None:
-            for stage in chain:
-                self._drain_stage(self._concrete_stage(stage, log), worker_limit, log)
-
-        def runner(worker_limit: int) -> None:
-            for stage in prefix:
-                self._drain_stage(stage, worker_limit, log)
-            if not active_chains:
-                return
-            driver_count = min(max(1, worker_limit), len(active_chains))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=driver_count) as drivers:
-                futures = {
-                    drivers.submit(drive, chain, worker_limit): index
-                    for index, chain in enumerate(active_chains)
-                }
-                errors = {
-                    futures[future]: exc
-                    for future in concurrent.futures.as_completed(futures)
-                    if (exc := future.exception()) is not None
-                }
-            _raise_first_chain_error(errors)
-
-        return self._run_action_phase(peak_turns=peak, log=log, runner=runner)
+        _reject_prefix_branch(ordered_batches)
+        return self._execute(ordered_batches, rest_chains, self._drive_chains)
 
     def execute_staged_groups(
         self,
@@ -621,27 +557,88 @@ class SchedulingMixin:
         column. Failure semantics match the concurrent path: a broken router stops its
         flow and fails the step after the other flows finish every column.
         """
-        log, prefix, rest, peak = self._prep_grouped(ordered_batches, rest_chains)
+        _reject_prefix_branch(ordered_batches)
+        return self._execute(ordered_batches, rest_chains, self._drive_columns)
+
+    def _execute(
+        self,
+        serial: Sequence[Hop],
+        rest_chains: Sequence[Sequence[Hop]] = (),
+        drive_rest: Callable[[list[list[_ChainStage]], int, _StepLog], None] | None = None,
+    ) -> StepResult:
+        """Run ``serial`` hops, then let ``drive_rest`` traverse ``rest_chains``.
+
+        The one execution routine, inside one telemetry envelope. ``serial`` hops
+        drain one group at a time: a branch resolves when reached, and its router's
+        error ends the step at once.
+
+        Peak concurrent turns: the serial part never overlaps the rest, and a chain
+        runs one stage at a time, so it is the widest serial stage vs. the sum over
+        chains of each chain's widest stage (which also bounds a staged column).
+        """
+        log = _StepLog()
+        prefix = [self._prep_stage(hop, log) for hop in serial]
+        rest = [[self._prep_stage(hop, log) for hop in chain] for chain in rest_chains]
+        # Short-circuit only when there are genuinely no batches, not merely no selected
+        # turns, so an all-inactive step still emits the full telemetry envelope.
         if not log.primary_gm_name:
             return self._empty_step_result()
-        depth = max((len(chain) for chain in rest), default=0)
+        peak = max(
+            max(map(_stage_width, prefix), default=0),
+            sum(max(map(_stage_width, chain), default=0) for chain in rest),
+        )
 
         def runner(worker_limit: int) -> None:
             for stage in prefix:
-                self._drain_stage(stage, worker_limit, log)
-            errors: dict[int, BaseException] = {}
-            for stage_index in range(depth):
-                # Task names are f"{gm}::{agent}" and each agent is in one flow, so a
-                # column's groups never collide.
-                column: _Stage = []
-                for chain_index, chain in enumerate(rest):
-                    if chain_index in errors or stage_index >= len(chain):
-                        continue
-                    try:
-                        column.extend(self._concrete_stage(chain[stage_index], log))
-                    except Exception as exc:
-                        errors[chain_index] = exc
-                self._drain_stage(column, worker_limit, log)
-            _raise_first_chain_error(errors)
+                for group in self._concrete_stage(stage, log):
+                    self._drain_stage([group], worker_limit, log)
+            if drive_rest is not None:
+                drive_rest(rest, worker_limit, log)
 
         return self._run_action_phase(peak_turns=peak, log=log, runner=runner)
+
+    def _drive_chains(
+        self, rest: list[list[_ChainStage]], worker_limit: int, log: _StepLog
+    ) -> None:
+        """Run each chain as its own pipeline on a driver thread (``execute_chain_groups``)."""
+        chains = [[stage for stage in chain if stage] for chain in rest]
+        chains = [chain for chain in chains if chain]
+        if not chains:
+            return
+
+        def drive(chain: list[_ChainStage]) -> None:
+            for stage in chain:
+                self._drain_stage(self._concrete_stage(stage, log), worker_limit, log)
+
+        driver_count = min(max(1, worker_limit), len(chains))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=driver_count) as drivers:
+            futures = {drivers.submit(drive, chain): index for index, chain in enumerate(chains)}
+            errors = {
+                futures[future]: exc
+                for future in concurrent.futures.as_completed(futures)
+                if (exc := future.exception()) is not None
+            }
+        _raise_first_chain_error(errors)
+
+    def _drive_columns(
+        self, rest: list[list[_ChainStage]], worker_limit: int, log: _StepLog
+    ) -> None:
+        """Drain the chains one stage column at a time (``execute_staged_groups``).
+
+        A global barrier separates columns; a column's branches resolve here, in flow
+        order.
+        """
+        errors: dict[int, BaseException] = {}
+        for stage_index in range(max((len(chain) for chain in rest), default=0)):
+            # Task names are f"{gm}::{agent}" and each agent is in one flow, so a
+            # column's groups never collide.
+            column: _Stage = []
+            for chain_index, chain in enumerate(rest):
+                if chain_index in errors or stage_index >= len(chain):
+                    continue
+                try:
+                    column.extend(self._concrete_stage(chain[stage_index], log))
+                except Exception as exc:
+                    errors[chain_index] = exc
+            self._drain_stage(column, worker_limit, log)
+        _raise_first_chain_error(errors)

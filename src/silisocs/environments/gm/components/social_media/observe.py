@@ -18,6 +18,22 @@ _LOGGER = logging.getLogger(__name__)
 EXPOSURE_LOG_FAILURE_COUNTER = "exposure_log_failures"
 
 
+def require_supported_timeline_mode(backend: Any, timeline_mode: str) -> None:
+    """Refuse a timeline mode ``backend`` does not declare (one declaring none takes any)."""
+    if not isinstance(backend, SocialBackendApp):
+        return
+    supported = backend.supported_timeline_modes()
+    if supported is not None and timeline_mode not in supported:
+        raise ValueError(
+            f"Unsupported timeline_mode {timeline_mode!r} for backend "
+            f"{type(backend).__name__}. Supported: {sorted(supported)}"
+        )
+
+
+def _timeline_mode(value: Any) -> str:
+    return str(value or "follower_chronological").strip()
+
+
 class TimelineMakeObservation(ObservationComponent):
     """Fetch a formatted social-media timeline for the active agent."""
 
@@ -53,7 +69,8 @@ class TimelineMakeObservation(ObservationComponent):
             agent_flow_tags=agent_flow_tags,
             episode_observation_flows=episode_observation_flows,
         )
-        self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
+        self._timeline_mode = _timeline_mode(timeline_mode)
+        require_supported_timeline_mode(self._backend, self._timeline_mode)
         self._default_recsys_type = str(recsys_type or "").strip() or None
         self._timeline_posts = int(timeline_posts)
         self._timeline_config = dict(timeline_config or {})
@@ -65,6 +82,8 @@ class TimelineMakeObservation(ObservationComponent):
     def check_params(self, params: Mapping[str, Any]) -> set[str]:
         if "recsys_type" in params:
             require_supported_recsys(self._backend, str(params["recsys_type"] or "").strip())
+        if "timeline_mode" in params:
+            require_supported_timeline_mode(self._backend, _timeline_mode(params["timeline_mode"]))
         return super().check_params(params)
 
     def set_recsys_type(self, recsys_type: str) -> None:
@@ -73,7 +92,7 @@ class TimelineMakeObservation(ObservationComponent):
 
     def set_timeline_mode(self, timeline_mode: str) -> None:
         """Swap the timeline composition mode (mid-run ``set_component_params``)."""
-        self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
+        self._timeline_mode = _timeline_mode(timeline_mode)
 
     def observe_agent(self, agent_name: str, flow: str) -> str:
         del flow

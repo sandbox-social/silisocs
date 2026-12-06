@@ -1,8 +1,4 @@
-import os
-
 from silisocs.environments.backends.reddit_like.engine import RedditLikePlatform
-
-DB_PATH = "test_reddit_like.db"
 
 
 def _populate(rp):
@@ -92,24 +88,9 @@ def _verify_feeds(rp, p1):
     assert alice_profile["karma"] > 0  # Two upvotes on her post
 
 
-def test_reddit_flow():
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-
-    rp = RedditLikePlatform(DB_PATH, use_queue=True)
-
-    _verify_feeds(rp, _populate(rp))
-
-    print("\nReddit-like Verification Successful!")
-
-    rp.shutdown()
-
-    # Cleanup
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-    if os.path.exists(DB_PATH + "-wal"):
-        os.remove(DB_PATH + "-wal")
-
-
-if __name__ == "__main__":
-    test_reddit_flow()
+def test_reddit_flow(tmp_path):
+    rp = RedditLikePlatform(str(tmp_path / "reddit_like.db"), use_queue=True)
+    try:
+        _verify_feeds(rp, _populate(rp))
+    finally:
+        rp.shutdown()

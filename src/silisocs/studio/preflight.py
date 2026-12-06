@@ -130,36 +130,76 @@ def _parse_documents(
 def _check_backend(
     backend: dict[str, Any], findings: list[dict[str, str]], *, path: str = "env.gm.backend"
 ) -> None:
-    """Report a backend that does not resolve, or action filters it does not declare."""
-    from silisocs.environments.backends.factory import resolve_backend_class  # noqa: PLC0415
+    """Report a backend that does not resolve, or action config the runtime refuses.
 
+    The aliases and filters go through the runtime's own setters, in the factory's
+    order, on an unconstructed instance: the action surface is class-declared
+    with class-default state, so nothing is built and the rules cannot drift.
+    """
+    from silisocs.environments.backends.factory import (  # noqa: PLC0415
+        apply_action_filters,
+        resolve_backend_class,
+    )
+
+    backend_type = str(backend.get("type") or "")
     try:
         backend_class = resolve_backend_class(
-            str(backend.get("type") or ""),
-            class_path=str(backend.get("class_path") or "") or None,
+            backend_type, class_path=str(backend.get("class_path") or "") or None
         )
     except (ImportError, AttributeError, TypeError, ValueError) as exc:
         findings.append({"severity": "error", "path": path, "message": str(exc)})
         return
-    known_actions = {
-        name
-        for action in backend_class.declared_action_catalog()
-        for name in (action["name"], action["selectable_name"])
-    }
-    configured_actions = {
-        str(name)
-        for key in ("enabled_actions", "excluded_actions")
-        for name in (backend.get(key) or [])
-    }
-    unknown_actions = sorted(configured_actions - known_actions)
-    if unknown_actions:
+    if all(
+        backend.get(key) is None
+        for key in ("action_aliases", "enabled_actions", "excluded_actions")
+    ):
+        return
+    surface = backend_class.__new__(backend_class)
+    key = "action_aliases"
+    try:
+        surface.set_action_aliases(backend.get(key))
+        key = "enabled_actions"
+        apply_action_filters(surface, backend, gm_name=path, backend_type=backend_type)
+    except Exception as exc:  # a malformed value (``action_aliases: 5``) is a TypeError
+        # A custom class may keep its actions in constructor state; only it degrades.
+        severity = "warning" if backend.get("class_path") else "error"
+        findings.append({"severity": severity, "path": f"{path}.{key}", "message": str(exc)})
+
+
+def _check_gm_backends(gm: dict[str, Any], findings: list[dict[str, str]]) -> None:
+    """Check ``env.gm``'s one ``backend``, or each of its several ``backends``."""
+    from silisocs.environments.gm.backend_set import validate_backend_name  # noqa: PLC0415
+
+    backend = _section(gm.get("backend"), "env.gm.backend", findings)
+    backends = _section(gm.get("backends"), "env.gm.backends", findings)
+    # Only an explicit ``backend: null`` drops the base env group's backend.
+    if backends and gm.get("backend", {}) is not None:
         findings.append(
             {
                 "severity": "error",
-                "path": f"{path}.enabled_actions",
-                "message": f"Unknown backend actions: {', '.join(unknown_actions)}",
+                "path": "env.gm.backend",
+                "message": "Set either backend or backends: a game master with several "
+                "backends lists them all under backends (set backend: null).",
             }
         )
+    if backend:
+        _check_backend(backend, findings)
+    if len(backends) == 1:
+        findings.append(
+            {
+                "severity": "error",
+                "path": "env.gm.backends",
+                "message": "List at least two backends, or set the one under backend.",
+            }
+        )
+    for name, entry in backends.items():
+        path = f"env.gm.backends.{name}"
+        try:
+            validate_backend_name(name, path="env.gm.backends")
+        except ValueError as exc:
+            findings.append({"severity": "error", "path": "env.gm.backends", "message": str(exc)})
+        if section := _section(entry, path, findings):
+            _check_backend(section, findings, path=path)
 
 
 def _check_llm_key(llm: dict[str, Any], findings: list[dict[str, str]]) -> None:
@@ -271,33 +311,7 @@ def preflight_payload(files: dict[str, str]) -> dict[str, Any]:
     env = parsed.get(_group_file("env", names) or "env.yaml", {})
 
     agents, steps = _run_size(world, findings)
-    gm = _section(env.get("gm"), "env.gm", findings)
-    backend = _section(gm.get("backend"), "env.gm.backend", findings)
-    backends = _section(gm.get("backends"), "env.gm.backends", findings)
-    if backend and backends:
-        findings.append(
-            {
-                "severity": "error",
-                "path": "env.gm.backend",
-                "message": "Set either backend or backends: a game master with several "
-                "backends lists them all under backends (set backend: null).",
-            }
-        )
-    if backend:
-        _check_backend(backend, findings)
-    if len(backends) == 1:
-        findings.append(
-            {
-                "severity": "error",
-                "path": "env.gm.backends",
-                "message": "List at least two backends, or set the one under backend.",
-            }
-        )
-    # Several backends: check each one.
-    for name, entry in backends.items():
-        path = f"env.gm.backends.{name}"
-        if section := _section(entry, path, findings):
-            _check_backend(section, findings, path=path)
+    _check_gm_backends(_section(env.get("gm"), "env.gm", findings), findings)
     llm = _section(sim.get("llm"), "sim.llm", findings)
     _check_llm_key(llm, findings)
     estimate = _scale_estimate(agents, steps, sim, llm, findings)

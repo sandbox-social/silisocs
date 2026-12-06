@@ -537,7 +537,9 @@ workspace or the environment lives on a networked filesystem:
   the engine — roughly 110 modules, the largest block of module loads at startup
   — because it reads its scale estimate off the real turn/participation
   policies. Only the one handler that answers `/api/preflight` imports it, so
-  binding the server no longer pays for it. The rest of the composer
+  binding the server no longer pays for it. Backend action config (aliases,
+  enabled / excluded actions) is checked by the runtime's own setters on an
+  unconstructed backend, so preflight and the run refuse the same things. The rest of the composer
   (`form_schema`, `form_providers`, `compose`) costs nothing to import and is
   imported by the routers directly.
 - **Extension indexing** (`WorkspaceCatalog.extension_catalog`), which reads

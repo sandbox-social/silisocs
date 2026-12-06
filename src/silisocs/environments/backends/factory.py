@@ -194,7 +194,7 @@ def build_game_master_backend(backend_config: Mapping[str, Any], *, gm_name: str
     action_aliases = cfg.get("action_aliases")
     if action_aliases and hasattr(backend, "set_action_aliases"):
         backend.set_action_aliases(action_aliases)
-    _apply_action_filters(backend, cfg, gm_name=gm_name, backend_type=backend_type)
+    apply_action_filters(backend, cfg, gm_name=gm_name, backend_type=backend_type)
     return backend
 
 
@@ -205,7 +205,7 @@ def _action_names(value: Any) -> list[str]:
     return [str(value).strip()]
 
 
-def _apply_action_filters(
+def apply_action_filters(
     backend: Any, cfg: Mapping[str, Any], *, gm_name: str, backend_type: str
 ) -> None:
     """Apply ``enabled_actions``/``excluded_actions``, then check agents can still act."""

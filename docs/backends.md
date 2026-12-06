@@ -429,6 +429,12 @@ implements it against a live server). Everything else is declared, not written:
   component validates a configured type against it at build, so no name table
   anywhere lists your recommenders. `update_recommendations(max_posts,
   active_agent_names)` refreshes them.
+- **Timeline modes**: `supported_timeline_modes()` names the modes
+  `get_timeline_mode` accepts; the timeline observe component validates its
+  `timeline_mode` against it at build and before a retune. The default `None`
+  leaves the mode unchecked (for a backend that ignores it).
+  `PlatformBackedSocialApp` reads the engine's `SUPPORTED_TIMELINE_MODES` (extend
+  it when your engine's `get_timeline` adds a strategy).
 - **Accounts**: `ensure_account(display_name, bio="")` gives a non-agent author (an
   `inject_post` from a news outlet) an account. The default accepts only names
   `_get_username` already knows and otherwise raises `ValueError("<Backend> cannot

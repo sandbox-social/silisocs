@@ -26,7 +26,10 @@ from silisocs.runtime.configuration.validation import (
     BACKEND_ALLOWED_KEYS,
     validate_component_slot_shape,
 )
-from silisocs.runtime.construction.prompts import build_action_prompt
+from silisocs.runtime.construction.prompts import (
+    build_action_prompt,
+    prompt_additions_from_cfg,
+)
 from silisocs.runtime.construction.specs import GameMasterConfig, RuntimeSpec
 from silisocs.runtime.types import DEFAULT_FLOW_TAG, flow_of
 from silisocs.simulation_engines.interventions.schedule import intervention_turn_policy_slots
@@ -129,48 +132,34 @@ def _require_gm_action_prompts(gm: RuntimeSpec, readers: Mapping[str, str]) -> N
         if len(slots) > 1
         else {}
     )
-    # The game master's template, compiled from the primary slot's params, replaces an
-    # instance's own ``action_prompt`` whenever it is non-empty (the action-count
-    # guidance alone makes it so); only the per-agent / per-flow templates win over it.
     primary_text = str(_plain_mapping(slot.get("params")).get("action_prompt") or "").strip()
-    own_text_used = not str(gm.params.get("action_prompt_template") or "").strip()
     for agent, flow in readers.items():
         slot_path, served = slots[component_key(flow_map, flow=flow, role="action_prompt")]
-        problem = _missing_prompt(served, agent, flow, primary_text, own_text_used=own_text_used)
-        if problem:
+        if not _has_prompt(served, agent, flow, primary_text):
             raise ValueError(
                 f"{slot_path}: game master {gm.params.get('name')!r} acts in text (tool "
                 f"calling 'none') with action_mode 'custom', but agent {agent!r} (flow "
-                f"{flow!r}) {problem}, so it would never be shown which actions exist. "
+                f"{flow!r}) has no action prompt, so it would never be shown which actions exist. "
                 f"Write one under {path}.params.action_prompt (or its flow_prompt_templates "
                 "/ agent_prompt_templates), or set action_mode: generic to show the "
                 "backend's action catalog."
             )
 
 
-def _missing_prompt(
-    slot: Mapping[str, Any], agent: str, flow: str, primary_text: str, *, own_text_used: bool
-) -> str:
-    """Why ``agent`` gets no prompt text from ``slot`` ('' when it gets some)."""
+def _has_prompt(slot: Mapping[str, Any], agent: str, flow: str, primary_text: str) -> bool:
+    """Whether ``slot`` gives ``agent`` prompt text: its template for the agent or flow,
+    else its own ``action_prompt``, else the primary slot's (a custom class writes its own).
+    """
     if slot.get("class_path"):
-        return ""
+        return True
     params = _plain_mapping(slot.get("params"))
     for key, templates in (
         (agent, _plain_mapping(params.get("agent_prompt_templates"))),
         (flow, _plain_mapping(params.get("flow_prompt_templates"))),
     ):
         if key in templates:
-            return "" if str(templates[key] or "").strip() else "has no action prompt"
-    own_text = str(params.get("action_prompt") or "").strip()
-    if primary_text or (own_text and own_text_used):
-        return ""
-    if own_text:
-        return (
-            "has no action prompt: this instance's own action_prompt is replaced by the game "
-            "master's template (compiled from the primary slot's params; put the text in "
-            "flow_prompt_templates instead)"
-        )
-    return "has no action prompt"
+            return bool(str(templates[key] or "").strip())
+    return bool(str(params.get("action_prompt") or "").strip() or primary_text)
 
 
 def _build_action_prompt(
@@ -785,7 +774,12 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             "sim_roles": {},
             "agent_flow_tags": {},
             "owned_flows": owned_flows,
-            "prompt_config": dict(action_prompt_params),
+            "prompt_config": {
+                **action_prompt_params,
+                "add_action_count_guidance": prompt_additions_from_cfg(
+                    cfg
+                ).add_action_count_guidance,
+            },
             "sequence": int(spec["sequence"]),
             "mode": str(spec["mode"]),
         }

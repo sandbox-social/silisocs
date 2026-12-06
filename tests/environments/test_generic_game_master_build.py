@@ -389,3 +389,20 @@ def test_a_social_subclass_opts_out_with_required_backend_none() -> None:
     assert _required_backend(AppObservationComponent) is None
     assert _required_backend(_OptedOut) is None
     assert _required_backend(_Inherits) is SocialBackendApp
+
+
+def test_a_scheduled_swap_onto_the_wrong_backend_fails_before_step_0(tmp_path, monkeypatch) -> None:
+    from omegaconf import OmegaConf
+
+    from silisocs.simulation_engines.interventions import InterventionSchedule
+
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _GenericApp())
+    gm = _build_generic_gm(tmp_path)
+    slot = {"class_path": f"{_NeedsSocialObserve.__module__}.{_NeedsSocialObserve.__qualname__}"}
+    action = {"kind": "swap_component", "role": "observe", "slot": slot}
+    schedule = InterventionSchedule.parse(
+        OmegaConf.create({"interventions": [{"at_step": 4, "actions": [action]}]})
+    )
+    with pytest.raises(TypeError, match=r"'swap_component' at step 4: "):
+        schedule.prepare(engine=object(), game_masters=[gm], agents=[], start_step=0, max_steps=9)
+    assert isinstance(gm.observe_component, AppObservationComponent)

@@ -296,9 +296,10 @@ live in `sim.llm`, and they have opposite rules:
 |-----------|---------|-------------|
 | `sim.max_concurrent_actions` | `1000` | Max parallel LLM calls per step |
 | `sim.engine.loop.built_in` | `fixed_steps` | Episode-loop strategy. `fixed_steps` (the only built-in) runs steps from `start_step` up to `num_steps`, firing probe anchors, interventions, and checkpoints at each boundary; `class_path` swaps in a custom `LoopStrategy` (see [Interactive Stepping](#interactive-stepping)) |
-| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot gets `generic_action`; a social backend's custom verbs resolve with `parsed_action`, set explicitly. A game master acting in text (tool calling `none`) in `custom` mode needs an action prompt (`action_prompt.params.action_prompt`, or agent/flow templates, or a `class_path` prompt component); without one it fails at build, since nothing would show agents which actions exist. The check is per agent, once agents are built, against the action-prompt component that serves the agent's flow (its per-agent and per-flow templates count); an agent that does not read the prompt (`FixedAgent`) needs none |
+| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot gets `generic_action`; a social backend's custom verbs resolve with `parsed_action`, set explicitly. A game master acting in text (tool calling `none`) in `custom` mode needs an action prompt (`action_prompt.params.action_prompt`, or agent/flow templates, or a `class_path` prompt component); without one it fails at build, since nothing would show agents which actions exist. The check is per agent, once agents are built, against the action-prompt component that serves the agent's flow (its per-agent and per-flow templates and a flow instance's own `action_prompt` count); an agent that does not read the prompt (`FixedAgent`) needs none |
 | `sim.tool_calling.mode` | `single` | Tool dispatch mode: `none`, `single`, or `multi` |
-| `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt |
+| `sim.preflight.prompt_tokens_per_call` / `completion_tokens_per_call` | `1200` / `180` | Tokens per model call assumed by Studio's pre-launch cost estimate. A run ignores them |
+| `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt (both action modes). A flow instance of the action-prompt slot that sets its own `action_prompt` shows that text, with the same additions (and the primary slot's `output_style` unless it sets its own) |
 | `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set (a positive integer; any other value fails at startup) |
 | `sim.checkpoint.explicit_steps` | `[]` | Additional explicit checkpoint steps (a list of integers) |
 | `sim.checkpoint.source_run` | `null` | Previous output directory to restore from (explicit resume) |
@@ -1759,6 +1760,11 @@ env:
 | `hybrid_recsys_follower` | Twitter, Reddit | Blend of recommendations + followed posts |
 | `curated_global` | Twitter only | Trending posts + personalized recommendations |
 
+Valid modes come from the backend (`supported_timeline_modes()`): an unknown
+`timeline_mode` fails when the component is built, and a `set_component_params`
+retune to one fails before step 0. Mastodon declares none (it always serves the
+server's chronological feed), so its mode is not checked.
+
 | Param | Default (preset) | Meaning |
 |---|---|---|
 | `recsys_type` | `null` | Which recommender's rows an agent **sees**. Distinct from the update component's `default_recsys_type`, which controls what is *computed* — a run that computes several can show one. `null` falls back to the backend's default. The `set_recsys` intervention swaps both. |
@@ -2570,12 +2576,13 @@ list of allowed keys, instead of being silently ignored.
 a resume, before the persistent actions already due are replayed), every action
 is checked against the live run: an agent no agent has, a `backend` its game
 master lacks, a `set_component_params` / `set_recsys` parameter no component
-takes, a value a component refuses (a `recsys_type` its backend does not
-implement, an `update_every_n_steps` below 1), or a flow-scoped
+takes, a value a component refuses (a `recsys_type` or `timeline_mode` its backend does
+not implement, an `update_every_n_steps` below 1), or a flow-scoped
 `set_turn_policy` / `set_router` the step strategy cannot take fails the run at
 startup rather than at the step it fires. A component checks the values it
-overrides `check_params` for — the timeline `timeline_mode` is not checked (the
-backend owns its modes), and `swap_component` is checked when it fires. A game
+overrides `check_params` for; a `swap_component` builds its incoming component
+without installing it, so one that cannot be built for the game master's
+backend(s), or is stateful, also fails at startup. A game
 master's actions after a `swap_component` on it are checked when they fire,
 since the swap can change which components take them. A custom handler adds its
 own check by overriding `check(action, ctx)` (it must change nothing).

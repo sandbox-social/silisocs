@@ -49,6 +49,7 @@ class Post:
 
 class TwitterLikePlatform(SqliteSocialEngineBase):
     SUPPORTED_RECSYS_TYPES = frozenset({"twitter", "twitter_tfidf", "twhin"})
+    SUPPORTED_TIMELINE_MODES = SqliteSocialEngineBase.SUPPORTED_TIMELINE_MODES | {"curated_global"}
     default_db_path = "twitter_like.db"
     # Trending hooks read by SqliteSocialEngineBase.get_trending_posts.
     _trending_engagement_sql = "(p.likes_count + p.reposts_count)"

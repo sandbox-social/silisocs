@@ -105,7 +105,12 @@ def validate_runtime_structure(cfg: DictConfig) -> None:
             "engine",
             "telemetry",
             "roleplaying_instructions",
+            # Read only by Studio's cost estimate; a run ignores it.
+            "preflight",
         },
+    )
+    _assert_allowed_keys(
+        cfg, "sim.preflight", {"prompt_tokens_per_call", "completion_tokens_per_call"}
     )
     _assert_allowed_keys(cfg, "sim.memory", set(_POLICY_SLOT_KEYS))
     _assert_allowed_keys(cfg, "sim.tool_calling", {"mode"})

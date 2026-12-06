@@ -276,6 +276,32 @@ def test_update_component_validates_against_the_backend_at_build(twitter: Any) -
         )
 
 
+def test_timeline_modes_are_declared_by_the_backend(twitter: Any, tmp_path: Any) -> None:
+    shared = {"follower_chronological", "pure_recsys", "hybrid_recsys_follower"}
+    assert twitter.supported_timeline_modes() == frozenset(shared | {"curated_global"})
+    reddit = RedditLikeApp(db_path=str(tmp_path / "rd.db"))
+    assert reddit.supported_timeline_modes() == frozenset(shared)
+    reddit.shutdown()
+    # Mastodon serves its chronological feed whatever the mode: left unchecked.
+    assert SocialNetworkApp().supported_timeline_modes() is None
+
+
+def test_observe_component_validates_timeline_mode_against_the_backend(twitter: Any) -> None:
+    from silisocs.environments.gm.components.social_media.observe import (
+        TimelineMakeObservation,
+    )
+
+    with pytest.raises(ValueError, match="Unsupported timeline_mode 'recommendation'"):
+        TimelineMakeObservation(backend=twitter, timeline_mode="recommendation")
+    component = TimelineMakeObservation(backend=twitter, timeline_mode="curated_global")
+    with pytest.raises(ValueError, match="Unsupported timeline_mode 'bogus'"):
+        component.set_params({"timeline_mode": "bogus"})
+    assert component._timeline_mode == "curated_global"
+    assert component.set_params({"timeline_mode": "pure_recsys"}) == {"timeline_mode"}
+    # A backend declaring no modes takes any (Mastodon ignores the mode).
+    TimelineMakeObservation(backend=SocialNetworkApp(), timeline_mode="anything")
+
+
 def test_recsys_diagnostics_stay_out_of_the_committed_action_log(
     twitter: Any, caplog: pytest.LogCaptureFixture
 ) -> None:

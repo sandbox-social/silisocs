@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from silisocs.environments.gm.components.base import ActionPromptComponent
@@ -43,6 +43,7 @@ class DefaultActionPromptComponent(ActionPromptComponent):
         action_prompt_template: str = "",
         action_prompt: str | None = None,
         output_style: str | None = None,
+        compile_prompt: Callable[[str, str], str] | None = None,
         agent_prompt_templates: Mapping[str, str] | None = None,
         flow_prompt_templates: Mapping[str, str] | None = None,
         enable_tool_calling: bool = False,
@@ -50,7 +51,11 @@ class DefaultActionPromptComponent(ActionPromptComponent):
     ) -> None:
         super().__init__()
         self._backend = backend
-        if not action_prompt_template and action_prompt:
+        if action_prompt and compile_prompt is not None:
+            # This slot's own text, with the additions the game master's template
+            # has (for the primary slot the two are the same text).
+            action_prompt_template = compile_prompt(str(action_prompt), str(output_style or ""))
+        elif not action_prompt_template and action_prompt:
             action_prompt_template = str(action_prompt)
             if output_style:
                 action_prompt_template = f"{action_prompt_template}\n\n{output_style}"

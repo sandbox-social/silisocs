@@ -14,6 +14,11 @@ from silisocs.environments.gm.components.base import (
     ObservationComponent,
 )
 from silisocs.environments.gm.game_master import ComponentGameMaster, MultiFlowGameMaster
+from silisocs.runtime.prompts.action_prompts import (
+    ACT_NUM_MARKER,
+    PromptAdditions,
+    compile_action_prompt,
+)
 
 
 def test_removed_native_component_lifecycle_symbols_are_absent() -> None:
@@ -236,3 +241,81 @@ def test_rebuild_component_targets_default_flow_key_on_multiflow(tmp_path, monke
     # key (unread by the default flow) would have been a silent no-op.
     assert type(gm.components[routed_key]).__name__ == "AppObservationComponent"
     assert type(gm.observe_component).__name__ == "AppObservationComponent"
+
+
+def test_a_flow_instance_shows_its_own_action_prompt(tmp_path, monkeypatch) -> None:
+    """Regression: the game master's template replaced an instance's own text."""
+    monkeypatch.setattr(backend_factory, "create_backend_app", lambda **kwargs: _App())
+    primary = {"action_prompt": "Primary prompt", "output_style": "One line."}
+    gm = MultiFlowGameMaster(
+        model=object(),
+        agents=[_Ent("Alice"), _Ent("Bob")],
+        name="gm",
+        sim_roles={"Alice": "worker", "Bob": "worker"},
+        agent_flow_tags={"Alice": "special", "Bob": "default"},
+        backend_config={
+            "backend_type": "resource_market",
+            "output_dir": str(tmp_path),
+            "enabled_actions": ["ACT"],
+            "turn_policy_built_in": "single_action",
+        },
+        components={
+            "action_prompt": {
+                "built_in": "default",
+                "params": primary,
+                "instances": {
+                    "own": {"built_in": "default", "params": {"action_prompt": "Own prompt"}}
+                },
+                "flow_map": {"special": "own"},
+            },
+            "resolve": {"built_in": "generic_action"},
+            "update": {"built_in": "disabled"},
+        },
+        # What construction compiles from the primary slot's params.
+        action_prompt_template=compile_action_prompt(
+            base_prompt="Primary prompt",
+            output_style="One line.",
+            tool_calling_mode="none",
+            additions=PromptAdditions(),
+        ),
+        action_mode="custom",
+        tool_calling_mode="none",
+        prompt_config=primary,
+    )
+    own, shared = gm.action_prompt("Alice").prompt, gm.action_prompt("Bob").prompt
+    assert own.startswith("Own prompt")
+    assert "Primary prompt" not in own
+    assert ACT_NUM_MARKER in own  # the same additions as the template
+    assert own.endswith("One line.")  # and the primary slot's output style
+    # The primary slot compiles to exactly the game master's template.
+    assert shared == gm.action_prompt_template
+
+
+def test_a_swap_that_cannot_be_built_fails_before_step_0(tmp_path, monkeypatch) -> None:
+    from omegaconf import OmegaConf
+
+    from silisocs.simulation_engines.interventions import InterventionSchedule
+
+    gm = _make_gm(tmp_path, monkeypatch)
+    before = gm.get_component("observe")
+    schedule = InterventionSchedule.parse(
+        OmegaConf.create(
+            {
+                "interventions": [
+                    {
+                        "at_step": 3,
+                        "actions": [
+                            {
+                                "kind": "swap_component",
+                                "role": "observe",
+                                "slot": {"class_path": f"{__name__}._StatefulObserve"},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(ValueError, match=r"at step 3: Refusing to hot-swap in a stateful"):
+        schedule.prepare(engine=object(), game_masters=[gm], agents=[], start_step=0, max_steps=9)
+    assert gm.get_component("observe") is before

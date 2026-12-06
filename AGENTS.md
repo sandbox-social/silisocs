@@ -183,14 +183,14 @@ Core runtime layers:
   plumbing: accounts, recsys wiring) → the concrete apps, which declare data:
   `custom_verbs()` (`{verb: CustomVerb(action, arguments, needs_target)}`, from
   which `parse_and_resolve_action`, `action_aliases()`, `verb_needs_target()` and
-  `post_action()` are derived), `supported_recsys_types()`, `init_recsys()`,
+  `post_action()` are derived), `supported_recsys_types()`, `supported_timeline_modes()`, `init_recsys()`,
   `ensure_account()`. Social GM pieces (the parsed-action resolver, timeline
   observe, recsys update, social initializer) live in
   `environments/gm/components/social_media/`. Generic code — engines,
   interventions, initializers, checkpointing, evaluations, Studio — asks the class
   for a declared capability (`required_backend`, `action_format`,
   `consumes_tool_calls`, `uses_finish_action`,
-  `supported_recsys_types()`, event semantics) and never keeps a table keyed on
+  `supported_recsys_types()`, `supported_timeline_modes()`, event semantics) and never keeps a table keyed on
   backend names or action verbs.
 
 ### 6. Runtime Orchestration
@@ -435,7 +435,9 @@ The invariants a contributor must preserve:
   custom step strategy opts in by defining them (absent -> a clear error).
 - **`swap_component` only accepts stateless components** — refused when the
   outgoing OR incoming component has non-empty `get_state()`. `resolve` /
-  `action_prompt` / `initialize` are out of scope.
+  `action_prompt` / `initialize` are out of scope. Its `check` dry-builds the incoming
+  component (`rebuild_component(role, slot, dry_run=True)`), so a swap that cannot
+  be built fails at `prepare`.
 - **Adding a kind:** subclass `InterventionHandler` (declare `kind`,
   `persistent`, `allowed_keys`, `validate`, `apply`, optionally `check`; `retired_keys` maps a removed
   key to its migration hint; `turn_policy_slot` if it installs a turn policy) and

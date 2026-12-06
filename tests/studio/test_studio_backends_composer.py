@@ -312,3 +312,59 @@ def test_a_class_path_member_and_unknown_keys_survive_the_round_trip() -> None:
     cleared = compose_files(edited, {"env.gm.backends": {}})
     assert _env(cleared)["weird_key"] == {"a": 1}
     assert yaml.safe_load(cleared["sim.yaml"])["mystery"] == 1
+
+
+def _errors(env: dict) -> dict[str, str]:
+    """Preflight's error findings (path -> message) for a draft with this env.yaml."""
+    files = {**_files(), "env.yaml": yaml.safe_dump(env)}
+    findings = preflight_payload(files)["findings"]
+    return {item["path"]: item["message"] for item in findings if item["severity"] == "error"}
+
+
+def _market(**action_config: object) -> dict:
+    return {"gm": {"backend": {"type": "resource_market", **action_config}}}
+
+
+def test_preflight_reports_an_unknown_filter_action() -> None:
+    errors = _errors(_market(enabled_actions=["produce_resource", "fly"]))
+    assert "fly" in errors["env.gm.backend.enabled_actions"]
+
+
+@pytest.mark.parametrize(
+    ("action_config", "path"),
+    [
+        ({"enabled_actions": [], "excluded_actions": None}, "env.gm.backend.enabled_actions"),
+        (
+            {"enabled_actions": ["produce_resource"], "excluded_actions": ["produce_resource"]},
+            "env.gm.backend.enabled_actions",
+        ),
+        ({"action_aliases": {"fly": "soar"}}, "env.gm.backend.action_aliases"),
+        ({"action_aliases": 5}, "env.gm.backend.action_aliases"),
+    ],
+    ids=["empty_allow_list", "enabled_and_excluded", "alias_of_unknown_action", "alias_scalar"],
+)
+def test_preflight_reports_what_the_runtime_refuses_in_action_config(
+    action_config: dict, path: str
+) -> None:
+    """The runtime's own alias/filter rules run, so preflight cannot drift from them."""
+    assert path in _errors(_market(**action_config))
+
+
+def test_preflight_accepts_a_filter_naming_a_configured_alias() -> None:
+    """The runtime applies aliases before filters; a filter may name the alias."""
+    errors = _errors(
+        _market(action_aliases={"produce_resource": ["make"]}, enabled_actions=["make"])
+    )
+    assert not errors
+
+
+def test_preflight_refuses_backends_beside_the_inherited_backend() -> None:
+    """The base env group's backend survives the merge unless the draft nulls it."""
+    errors = _errors({"gm": {"backends": _TOWN}})
+    assert "either backend or backends" in errors["env.gm.backend"]
+    assert not _errors({"gm": {"backend": None, "backends": _TOWN}})
+
+
+def test_preflight_refuses_a_backend_name_the_runtime_refuses() -> None:
+    errors = _errors({"gm": {"backend": None, "backends": {"Feed": _TOWN["feed"], **_TOWN}}})
+    assert "lowercase" in errors["env.gm.backends"]

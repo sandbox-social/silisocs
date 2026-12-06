@@ -143,6 +143,15 @@ def test_retired_output_rootname_key_gets_migration_error() -> None:
         )
 
 
+def test_the_studio_estimate_inputs_do_not_block_a_run() -> None:
+    def sim(preflight: dict) -> None:
+        validate_runtime_structure(OmegaConf.create({"env": {}, "sim": {"preflight": preflight}}))
+
+    sim({"prompt_tokens_per_call": 900, "completion_tokens_per_call": 100})
+    with pytest.raises(ValueError, match="Unsupported config key"):
+        sim({"prompt_token_per_call": 900})
+
+
 def test_retired_output_rootname_raises_even_when_empty() -> None:
     # An empty/null value is still the retired key: the run would otherwise fall
     # back to Hydra's job dir while the config looks like it set an output path.

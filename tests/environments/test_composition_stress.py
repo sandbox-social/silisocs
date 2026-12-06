@@ -342,7 +342,14 @@ def test_a_scheduled_retune_is_checked_before_the_first_step(tmp_path: Path) -> 
     # After a swap, the swapped game master's later actions are checked when they fire.
     prepare(
         schedule(
-            (1, {"kind": "swap_component", "role": "observe", "slot": {"built_in": "default"}}),
+            (
+                1,
+                {
+                    "kind": "swap_component",
+                    "role": "observe",
+                    "slot": {"built_in": "app_observation"},
+                },
+            ),
             (2, {"kind": "set_component_params", "params": {"max_post": 5}}),
         )
     )

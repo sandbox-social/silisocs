@@ -42,6 +42,9 @@ class ComponentWiring:
     tool_calling_mode: str = "single"
     sim_roles: Mapping[str, str] = field(default_factory=dict)
     action_mode: str = "custom"
+    # Compiles a slot's own prompt text like the template (None: the template is
+    # the backend's catalog, which a slot's own text does not replace).
+    compile_prompt: Callable[[str, str], str] | None = None
 
     @property
     def backend(self) -> Any:
@@ -147,6 +150,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
         runtime_kwargs=lambda wiring: {
             **_context_kwargs(wiring, "context", "backend"),
             "action_prompt_template": wiring.action_prompt_template,
+            "compile_prompt": wiring.compile_prompt,
             "enable_tool_calling": wiring.enable_tool_calling,
             "tool_calling_mode": wiring.tool_calling_mode,
         },

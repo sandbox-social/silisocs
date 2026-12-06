@@ -150,7 +150,14 @@ class _SwapComponent(InterventionHandler):
         validate_component_slot_shape(slot, path="interventions.swap_component.slot")
         validate_gm_target(action, gm_names)
 
+    def check(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._swap(action, ctx, dry_run=True)
+
     def apply(self, action: Mapping[str, Any], ctx: InterventionContext) -> None:
+        self._swap(action, ctx, dry_run=False)
+
+    def _swap(self, action: Mapping[str, Any], ctx: InterventionContext, *, dry_run: bool) -> None:
+        """Build the incoming component as the swap does; install it unless ``dry_run``."""
         gm = resolve_gm(action, ctx)
         rebuild = getattr(gm, "rebuild_component", None)
         if not callable(rebuild):
@@ -158,4 +165,4 @@ class _SwapComponent(InterventionHandler):
                 f"swap_component: game master '{getattr(gm, 'name', '')}' does not support "
                 "component hot-swap (no rebuild_component method)."
             )
-        rebuild(str(action["role"]).strip(), dict(action["slot"]))
+        rebuild(str(action["role"]).strip(), dict(action["slot"]), dry_run=dry_run)

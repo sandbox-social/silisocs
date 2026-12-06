@@ -214,6 +214,13 @@ class SocialBackendApp(BackendApp):
         """Return the recommender types :meth:`init_recsys` accepts (default: none)."""
         return frozenset()
 
+    def supported_timeline_modes(self) -> frozenset[str] | None:
+        """Return the modes :meth:`get_timeline_mode` accepts (default ``None``: undeclared).
+
+        ``None`` leaves the mode unchecked (a backend ignoring it, like Mastodon's).
+        """
+        return None
+
     def init_recsys(self, recsys_type: str, **options: Any) -> None:
         """Start computing recommender ``recsys_type`` with backend-specific ``options``."""
         del options
@@ -527,6 +534,10 @@ class PlatformBackedSocialApp(SocialBackendApp):
     def supported_recsys_types(self) -> frozenset[str]:
         """Return the recommender types the platform engine implements."""
         return frozenset(self._platform.SUPPORTED_RECSYS_TYPES)
+
+    def supported_timeline_modes(self) -> frozenset[str]:
+        """Return the timeline modes the platform engine's ``get_timeline`` dispatches."""
+        return frozenset(self._platform.SUPPORTED_TIMELINE_MODES)
 
     def init_recsys(self, recsys_type: str, **options: Any) -> None:
         """Initialize a recommender on the platform, which owns (and validates) its options.

@@ -54,6 +54,10 @@ class SqliteSocialEngineBase:
     # Recommender types this engine's ``init_recsys`` accepts. Declared without a
     # default: a subclass that forgets it fails loudly.
     SUPPORTED_RECSYS_TYPES: ClassVar[frozenset[str]]
+    # Timeline strategies ``get_timeline`` dispatches; a subclass adding one extends it.
+    SUPPORTED_TIMELINE_MODES: ClassVar[frozenset[str]] = frozenset(
+        {"follower_chronological", "pure_recsys", "hybrid_recsys_follower"}
+    )
 
     def __init__(self, db_path: str | None = None, use_queue: bool = True, read_only: bool = False):
         """Open (and, unless ``read_only``, create) the platform database.

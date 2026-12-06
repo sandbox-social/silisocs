@@ -260,6 +260,9 @@ class ComponentGameMaster(BaseGameMaster):
         )
         self.action_mode = str(action_mode or "custom")
         self.tool_calling_mode = str(tool_calling_mode or "none").strip().lower()
+        self._generic_prompt = self.action_mode.strip().lower() == "generic"
+        self._count_guidance = bool((prompt_config or {}).get("add_action_count_guidance", True))
+        self._output_style = str((prompt_config or {}).get("output_style") or "")
         self.enable_tool_calling = self.tool_calling_mode in {"single", "multi"}
         self._context_agent_names = tuple(agent.name for agent in self.agents)
         self._agents_by_name = {agent.name: agent for agent in self.agents}
@@ -329,6 +332,16 @@ class ComponentGameMaster(BaseGameMaster):
             tool_calling_mode=self.tool_calling_mode,
             sim_roles=self.sim_roles,
             action_mode=self.action_mode,
+            compile_prompt=None if self._generic_prompt else self._compile_prompt,
+        )
+
+    def _compile_prompt(self, text: str, output_style: str) -> str:
+        return compile_action_prompt(
+            base_prompt=text,
+            # The output style describes the resolve grammar, which the slots share.
+            output_style=output_style or self._output_style,
+            tool_calling_mode=self.tool_calling_mode,
+            additions=PromptAdditions(add_action_count_guidance=self._count_guidance),
         )
 
     def set_component_params(
@@ -377,7 +390,9 @@ class ComponentGameMaster(BaseGameMaster):
             raise ValueError(f"game master {self.name!r} has no backend {name!r} ({held}).")
         return members[name]
 
-    def rebuild_component(self, role_key: str, slot_cfg: Mapping[str, Any]) -> Any:
+    def rebuild_component(
+        self, role_key: str, slot_cfg: Mapping[str, Any], *, dry_run: bool = False
+    ) -> Any:
         """Hot-swap one STATELESS component (``observe`` | ``next_acting`` | ``update``).
 
         Rebuilds the component from ``slot_cfg`` with the same per-role factory and
@@ -389,7 +404,8 @@ class ComponentGameMaster(BaseGameMaster):
         stateful component is retuned via ``set_component_params`` instead of
         replaced. On a MultiFlowGameMaster this targets the role's primary
         (default-flow) component; flow-specialized instances are not individually
-        swappable in v1.
+        swappable in v1. ``dry_run`` builds and checks the replacement without
+        installing it (the swap intervention's pre-run check).
         """
         role = str(role_key).strip()
         if role not in HOT_SWAPPABLE_ROLES:
@@ -419,6 +435,8 @@ class ComponentGameMaster(BaseGameMaster):
                 f"Refusing to hot-swap in a stateful '{role}' component "
                 f"{type(replacement).__name__} (non-empty get_state() at construction)."
             )
+        if dry_run:
+            return replacement
         self._component_registry[target_key] = replacement
         setattr(self, _SLOT_ATTRS[role], replacement)
         return replacement
