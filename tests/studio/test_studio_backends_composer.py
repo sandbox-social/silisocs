@@ -8,14 +8,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from silisocs.studio.form_providers import configured_backends
-from silisocs.studio.forms import (
-    ScenarioRepository,
-    compose_files,
-    materialize_form_schema,
-    preflight_payload,
-    run_choice_provider,
-)
+from silisocs.studio.compose import compose_files
+from silisocs.studio.form_providers import configured_backends, materialize_form_schema
+from silisocs.studio.form_schema import run_choice_provider
+from silisocs.studio.preflight import preflight_payload
+from silisocs.studio.scenario_repository import ScenarioRepository
 
 _TOWN = {
     "feed": {"type": "twitter_like"},
@@ -210,3 +207,108 @@ def test_a_composed_multi_backend_scenario_runs(
             for line in (run / "exposure_events.jsonl").read_text(encoding="utf-8").splitlines()
         ]
         assert {row["episode"] for row in seen} == {0, 1}
+
+
+def _set_part(composed: dict[str, str], role: str, backend: str, **changes: object) -> None:
+    env = _env(composed)
+    for part in env["gm"]["components"][role]["params"]["parts"]:
+        if part["backend"] == backend:
+            part.update(changes)
+    composed["env.yaml"] = yaml.safe_dump(env, sort_keys=False)
+
+
+def _parts(composed: dict[str, str], role: str) -> list[dict]:
+    return _env(composed)["gm"]["components"][role]["params"]["parts"]
+
+
+def test_editing_the_list_keeps_what_the_user_set_on_a_part() -> None:
+    feed_and_market = {"feed": _TOWN["feed"], "market": _TOWN["market"]}
+    composed = compose_files(_files(), {"env.gm.backends": feed_and_market})
+    _set_part(composed, "observe", "feed", params={"timeline_posts": 3})
+    _set_part(composed, "update", "feed", params={"update_every_n_steps": 5})
+    observe = {
+        "backend": "feed",
+        "built_in": "timeline_every_turn",
+        "params": {"timeline_posts": 3},
+    }
+    update = {
+        "backend": "feed",
+        "built_in": "social_recommendation",
+        "params": {"update_every_n_steps": 5},
+    }
+
+    # Adding a backend appends its part; the hand-set parts stay as written.
+    added = compose_files(composed, {"env.gm.backends": _TOWN})
+    assert _parts(added, "observe") == [observe, {"backend": "market"}, {"backend": "dm"}]
+    assert _parts(added, "update") == [update, {"backend": "market"}, {"backend": "dm"}]
+    # Removing one drops only its part.
+    removed = compose_files(added, {"env.gm.backends": {"feed": _TOWN["feed"], "dm": _TOWN["dm"]}})
+    assert _parts(removed, "observe") == [observe, {"backend": "dm"}]
+    assert _parts(removed, "update") == [update, {"backend": "dm"}]
+    # Clearing the list reclaims only the composer's own slots; a hand-set one is
+    # left for the runtime to report (its parts name the old backends).
+    cleared = _env(compose_files(removed, {"env.gm.backends": {}}))["gm"]["components"]
+    assert set(cleared) == {"observe", "update"}
+
+
+def test_a_retyped_backend_gets_the_defaults_of_its_new_class() -> None:
+    composed = compose_files(_files(), {"env.gm.backends": _TOWN})
+    _set_part(composed, "observe", "dm", built_in="none")
+    retyped = {**_TOWN, "feed": {"type": "resource_market"}}
+    parts = _parts(compose_files(composed, {"env.gm.backends": retyped}), "observe")
+    # The feed's social default follows its new class; the hand-set part stays.
+    assert parts == [
+        {"backend": "feed"},
+        {"backend": "market"},
+        {"backend": "dm", "built_in": "none"},
+    ]
+    # With no social member and nothing hand-set, the neutral default fits.
+    plain = compose_files(_files(), {"env.gm.backends": _TOWN})
+    components = _env(compose_files(plain, {"env.gm.backends": retyped}))["gm"]["components"]
+    assert components["observe"] == {
+        "built_in": "app_observation",
+        "class_path": None,
+        "params": None,
+    }
+
+
+def test_a_hand_written_compose_is_left_alone() -> None:
+    composed = compose_files(_files(), {"env.gm.backends": _TOWN})
+    env = _env(composed)
+    # A part naming no backend runs on all of them: not a shape the composer writes.
+    env["gm"]["components"]["observe"]["params"]["parts"].append(
+        {"built_in": "timeline_every_turn"}
+    )
+    composed["env.yaml"] = yaml.safe_dump(env, sort_keys=False)
+    written = env["gm"]["components"]["observe"]
+    edited = compose_files(
+        composed, {"env.gm.backends": {"feed": _TOWN["feed"], "dm": _TOWN["dm"]}}
+    )
+    assert _env(edited)["gm"]["components"]["observe"] == written
+
+
+def test_an_explicit_action_mode_is_kept() -> None:
+    sim = "llm:\n  provider: scripted\naction_mode: custom\n"
+    composed = compose_files(_files(sim), {"env.gm.backends": _TOWN})
+    # Not rewritten at all, so the author's document is unchanged byte for byte.
+    assert composed["sim.yaml"] == sim
+    assert compose_files(composed, {"env.gm.backends": {}})["sim.yaml"] == sim
+    # A single backend's type edit swaps the social prompt component for the
+    # generic one, so the social mode goes with it.
+    retyped = compose_files(_files(sim), {"env.gm.backend.type": "resource_market"})
+    assert yaml.safe_load(retyped["sim.yaml"])["action_mode"] == "generic"
+
+
+def test_a_class_path_member_and_unknown_keys_survive_the_round_trip() -> None:
+    files = _files("llm:\n  provider: scripted\nmystery: 1\n")
+    files["env.yaml"] += "weird_key: {a: 1}\n"
+    market = {"class_path": "silisocs.environments.backends.resource_market.ResourceMarketApp"}
+    composed = compose_files(files, {"env.gm.backends": {"feed": _TOWN["feed"], "m": market}})
+    assert _parts(composed, "observe")[1] == {"backend": "m"}
+    _set_part(composed, "observe", "m", note="kept")
+    edited = compose_files(composed, {"env.gm.backends": {**_TOWN, "m": market}})
+    assert [part["backend"] for part in _parts(edited, "observe")] == ["feed", "m", "market", "dm"]
+    assert {"backend": "m", "note": "kept"} in _parts(edited, "observe")
+    cleared = compose_files(edited, {"env.gm.backends": {}})
+    assert _env(cleared)["weird_key"] == {"a": 1}
+    assert yaml.safe_load(cleared["sim.yaml"])["mystery"] == 1

@@ -19,7 +19,7 @@ from silisocs.simulation_engines.policies.participation import (
     ActivityMarkovParticipation,
     ActivityProbabilityParticipation,
 )
-from silisocs.studio.forms import compose_files
+from silisocs.studio.compose import compose_files
 from silisocs.studio.scenario_repository import scenario_relative_files
 
 # --- Composer: the components follow the backend --------------------------------

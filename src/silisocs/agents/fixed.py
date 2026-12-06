@@ -151,10 +151,12 @@ class FixedAgent(Agent):
     (tool calls for a tool-call spec; the ``parsed_action`` block when unstamped).
 
     It declares ``wants_episode_observation``, so every game master observes it with
-    the bare ``EPISODE: <n>`` line its plan is keyed by.
+    the bare ``EPISODE: <n>`` line its plan is keyed by, and ``reads_action_prompt =
+    False``: its plan, not the prompt text, names its actions.
     """
 
     wants_episode_observation: ClassVar[bool] = True
+    reads_action_prompt: ClassVar[bool] = False
 
     def __init__(
         self,

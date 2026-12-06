@@ -209,8 +209,11 @@ def test_probe_execution_attributed_to_probe_phase() -> None:
     phases_seen: list[str] = []
 
     class _ProbeRunner:
-        def maybe_run(self, *, step, agents, worker_limit, agent_flows=None):
-            del step, worker_limit, agent_flows
+        def anchors_in_use(self) -> set[str]:
+            return {"pre_step"}
+
+        def maybe_run(self, *, step, agents, worker_limit, agent_flows=None, anchor):
+            del step, worker_limit, agent_flows, anchor
             phases_seen.append(model._retry_phase)
             model.sample_text("probe question")
             return True, len(agents)

@@ -2,7 +2,7 @@
 
 Converts arbitrary runtime objects into structures that ``json.dump``/``json.dumps``
 can serialize. It lives in the low-level ``io`` package so both telemetry logging
-(``io.jsonl``) and checkpoint serialization (``checkpointing.serialization``) reuse a
+(``io.jsonl``) and checkpoint serialization (``checkpointing``) reuse a
 single implementation without a layering inversion.
 """
 

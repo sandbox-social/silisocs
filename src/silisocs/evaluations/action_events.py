@@ -38,6 +38,10 @@ RUN_ARTIFACT_FILES: dict[str, str] = {
     # The record the run writes (simulation_engines.control.LIVE_INTERVENTIONS_FILE),
     # spelled here so run readers never import the engine package.
     "live_interventions": "live_interventions.jsonl",
+    # What in-place resumes moved out of the working files: one folder per resume,
+    # ``step_<N>_<UTC time>/``, holding the removed rows at their run-relative paths
+    # (two levels down, so no stream resolver takes it for a game master's folder).
+    "abandoned_timelines": "abandoned_timelines",
 }
 
 

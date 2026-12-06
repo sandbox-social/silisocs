@@ -88,7 +88,9 @@ class InterventionHandler(ABC):
 
         Called once before the run's first step (and before a resume replays
         persistent actions), with ``ctx.step`` the action's ``at_step``, so a bad
-        value fails at startup instead of when it fires. It must change nothing.
+        value fails at startup instead of when it fires; a live request (and its
+        replay from the run's record) is checked when it is applied instead. It
+        must change nothing.
         """
 
     @abstractmethod

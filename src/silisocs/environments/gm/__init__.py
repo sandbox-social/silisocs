@@ -32,10 +32,4 @@ def __getattr__(name: str):
         from silisocs.environments.gm.components import initialize
 
         return getattr(initialize, name)
-    if name == "build_game_master_initializer":
-        raise AttributeError(
-            "build_game_master_initializer was removed: a GM initializer is built by the game "
-            "master's `initialize` component slot (env.gm.components.initialize; builder: "
-            'silisocs.environments.gm.components.factory.build_component("initialize", ...)).'
-        )
     raise AttributeError(name)

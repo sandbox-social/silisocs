@@ -28,10 +28,6 @@ from silisocs.runtime.checkpointing import (
     resolve_checkpoint_source,
 )
 from silisocs.runtime.execution.config_drift import config_drift, interpolated_paths, under
-from silisocs.simulation_engines.control import (
-    append_live_intervention,
-    read_live_interventions,
-)
 
 # Config keys the branch launcher sets on every child (Studio strips them from the
 # parent's argv before appending its own); a user override may not touch them.
@@ -396,7 +392,7 @@ def _saved_game_masters(checkpoint: Mapping[str, Any]) -> dict[str, dict[str, An
     }
 
 
-def _validate_game_master(  # noqa: PLR0913 - one GM's checkpoint contract
+def _validate_game_master(
     name: str,
     live_gm: Any,
     spec: Any,
@@ -514,26 +510,6 @@ def _fired_interventions(config: Mapping[str, Any], step: int) -> list[Any]:
     ]
 
 
-def inherit_live_interventions(source_run: str | Path, output_dir: str | Path, step: int) -> None:
-    """Give a branch from ``step`` the live interventions its parent applied before it.
-
-    They already happened in the parent, so they are the child's history too (a
-    resume of the child replays them); the parent's later ones are its own future.
-    A child that already has a record (a re-launch into its directory) must agree.
-    """
-    inherited = [row for row in read_live_interventions(source_run) if int(row["at_step"]) < step]
-    present = [row for row in read_live_interventions(output_dir) if int(row["at_step"]) < step]
-    if present:
-        if present != inherited:
-            raise ValueError(
-                f"Branch's live interventions before checkpoint step {step} differ from its "
-                "parent's: they already happened in the parent and cannot change."
-            )
-        return
-    for row in inherited:
-        append_live_intervention(output_dir, row)
-
-
 def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str, Any]) -> None:
     """Validate a composed branch child before checkpoint state is applied.
 
@@ -541,7 +517,9 @@ def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str
     the child's effective config must match its parent's except for launcher-owned
     paths and the declared ``branch.override_keys``, so a scenario file edited since
     the parent ran cannot silently change an "exact" continuation. Interventions
-    scheduled before the checkpoint already fired in the parent and stay fixed.
+    scheduled before the checkpoint already fired in the parent and stay fixed (the
+    live ones the parent applied before it are copied in by the session, as for any
+    resume into another directory: ``resume.inherit_live_interventions``).
     """
     step = int(checkpoint["step"])
     _require_steps_after(OmegaConf.select(cfg, "num_steps"), step)
@@ -576,4 +554,3 @@ def validate_branch_child(cfg: DictConfig, runtime: Any, checkpoint: Mapping[str
             "they already fired in the parent. Schedule new interventions at or after "
             f"step {step}."
         )
-    inherit_live_interventions(source_run.resolve(), output_dir, step)

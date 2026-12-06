@@ -17,9 +17,8 @@ from silisocs.runtime.io.json_safe import json_safe
 
 def test_serializers_are_a_single_implementation() -> None:
     from silisocs.runtime.checkpointing import json_safe as via_pkg
-    from silisocs.runtime.checkpointing.serialization import json_safe as via_module
 
-    assert json_safe is via_module is via_pkg
+    assert json_safe is via_pkg
 
 
 def test_unknown_object_falls_back_to_str_and_never_crashes_json_dump() -> None:

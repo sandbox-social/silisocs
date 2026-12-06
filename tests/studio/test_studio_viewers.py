@@ -155,27 +155,15 @@ def test_a_manifest_class_path_is_never_imported_unless_installed(tmp_path, monk
     assert not marker.exists()
 
 
-def test_manifests_predating_recorded_databases_fall_back_to_the_backend_db(tmp_path):
-    """No ``database`` key at all (pre mid-2026 manifests): ``<backend_type>.db`` only."""
-    root = tmp_path.resolve()
+def test_a_manifest_naming_no_database_offers_no_database_viewer(tmp_path):
+    """Only a recorded ``database`` is read; a conventional ``<backend_type>.db`` is not."""
     (tmp_path / "twitter_like.db").write_bytes(b"")
-    (tmp_path / "gm_b").mkdir()
-    (tmp_path / "gm_b" / "reddit_like.db").write_bytes(b"")
-    (tmp_path / "stray.db").write_bytes(b"")  # never globbed
     (tmp_path / "run_manifest.json").write_text(
         json.dumps(
             {
                 "status": "success",
-                "game_masters": [
-                    {"name": "gm_a", "backend_type": "twitter_like"},
-                    {"name": "gm_b", "backend_type": "reddit_like"},
-                    # An explicit null is a backend recorded WITHOUT a database.
-                    {"name": "gm_c", "backend_type": "twitter_like", "database": None},
-                ],
+                "game_masters": [{"name": "gm_a", "backend_type": "twitter_like"}],
             }
         )
     )
-    assert [(viewer.source.game_master, viewer.database) for viewer in run_viewers(tmp_path)] == [
-        ("gm_a", root / "twitter_like.db"),
-        ("gm_b", root / "gm_b" / "reddit_like.db"),
-    ]
+    assert run_viewers(tmp_path) == []

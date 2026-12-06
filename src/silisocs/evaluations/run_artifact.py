@@ -80,16 +80,13 @@ class GameMasterRecord:
     """One game master as the run manifest records it (``game_masters[]``).
 
     ``database`` is resolved against the run directory (``None`` for a backend
-    without one); ``database_recorded`` is False only for a manifest written before
-    game masters recorded their database at all (key absent, not null);
-    ``event_semantics`` is the vocabulary the backend declared when
+    without one); ``event_semantics`` is the vocabulary the backend declared when
     the run was written. Consumers read these fields instead of the raw dict.
     """
 
     name: str
     backend_type: str
     database: Path | None = None
-    database_recorded: bool = True
     supports_checkpoint_branching: bool = False
     backend_class_path: str | None = None
     visualizer: Mapping[str, Any] | None = None
@@ -108,7 +105,6 @@ class GameMasterRecord:
             name=str(raw.get("name") or ""),
             backend_type=str(raw.get("backend_type") or "").strip(),
             database=db_path,
-            database_recorded="database" in raw,
             supports_checkpoint_branching=bool(raw.get("supports_checkpoint_branching")),
             backend_class_path=str(class_path) if class_path else None,
             visualizer=visualizer if isinstance(visualizer, Mapping) else None,
@@ -437,16 +433,11 @@ class StudyArtifact:
     @cached_property
     def definition(self) -> dict[str, Any] | None:
         """The authored ``study.yaml`` document."""
-        for name in ("study.yaml", "study.yml"):
-            path = self.study_dir / name
-            try:
-                data = yaml.safe_load(path.read_text(encoding="utf-8"))
-            except OSError:
-                continue
-            except yaml.YAMLError:
-                return None
-            return data if isinstance(data, dict) else None
-        return None
+        try:
+            data = yaml.safe_load((self.study_dir / "study.yaml").read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return None
+        return data if isinstance(data, dict) else None
 
     @cached_property
     def plan(self) -> dict[str, Any] | None:

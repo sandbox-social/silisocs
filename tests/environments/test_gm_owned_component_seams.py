@@ -316,14 +316,15 @@ def test_agents_declaring_episode_observation_get_it_from_any_observe(tmp_path: 
     social.backend.shutdown()
 
 
-def test_singular_episode_flow_is_a_deprecated_alias(market: Any) -> None:
-    with pytest.warns(DeprecationWarning, match="episode_observation_flows"):
-        component = EpisodeObservation(
-            backend=market, agent_flow_tags={"A": "pre"}, episode_observation_flow="pre"
-        )
+def test_episode_only_serves_the_listed_flows(market: Any) -> None:
+    component = EpisodeObservation(
+        backend=market, agent_flow_tags={"A": "pre"}, episode_observation_flows=["pre"]
+    )
     assert component.make_observation("A") == "EPISODE: 0"
     assert component.make_observation("B") == ""
     assert EpisodeObservation(backend=market).make_observation("B") == "EPISODE: 0"
+    with pytest.raises(TypeError, match="episode_observation_flow"):
+        EpisodeObservation(backend=market, episode_observation_flow="pre")  # type: ignore[call-arg]
 
 
 def test_app_observation_params_are_checked_against_backend_observe(market: Any) -> None:

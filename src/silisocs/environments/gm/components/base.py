@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
@@ -44,21 +43,6 @@ class BaseComponent:
     # mismatch fails at build time instead of as an AttributeError mid-run.
     # None: any BackendApp.
     required_backend: ClassVar[type | None] = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Warn when a subclass sets the deprecated ``requires_social_backend``.
-
-        Only a truthy value warns: an explicit ``requires_social_backend = False``
-        is how a subclass of a social component opts out of the requirement.
-        """
-        super().__init_subclass__(**kwargs)
-        if vars(cls).get("requires_social_backend"):
-            warnings.warn(
-                f"{cls.__qualname__}.requires_social_backend is deprecated; declare "
-                "required_backend = SocialBackendApp instead (still honoured).",
-                DeprecationWarning,
-                stacklevel=2,
-            )
 
     def __init__(self) -> None:
         """Take no parameters, so a subclass's own ``__init__`` signature is its contract.
@@ -169,21 +153,11 @@ class ObservationComponent(BaseComponent):
         backend: Any | None = None,
         agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
-        episode_observation_flow: str | None = None,
     ) -> None:
         self._backend = backend
         self._agent_flow_tags = dict(agent_flow_tags or {})
-        flows = list(episode_observation_flows or ())
-        if episode_observation_flow is not None:
-            warnings.warn(
-                "observe param episode_observation_flow (singular) is deprecated; use "
-                "episode_observation_flows: [<flow>] instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            flows.append(episode_observation_flow)
         self._episode_observation_flows = frozenset(
-            str(flow).strip() for flow in flows if str(flow).strip()
+            str(flow).strip() for flow in episode_observation_flows or () if str(flow).strip()
         )
 
     def flow_for(self, agent_name: str) -> str:

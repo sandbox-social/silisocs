@@ -199,11 +199,11 @@ class ProbeRunner(Protocol):
     """Evaluation-owned in-run probe deployment service.
 
     ``anchor`` names the loop position probes are firing at ("pre_step",
-    "post_step", or "run_end"). A runner that also exposes ``anchors_in_use() ->
-    set[str]`` is called with ``anchor`` and driven at every anchor it reports;
-    one that omits it (legacy/custom) is only ever driven at ``pre_step`` with the
-    ``anchor``-less call, so the parameter stays optional for backward compat.
+    "post_step", or "run_end"); the loop drives the runner at every anchor
+    ``anchors_in_use()`` reports.
     """
+
+    def anchors_in_use(self) -> set[str]: ...
 
     def maybe_run(
         self,
@@ -212,7 +212,7 @@ class ProbeRunner(Protocol):
         agents: list[Any],
         worker_limit: int | None,
         agent_flows: Mapping[str, str] | None = None,
-        anchor: str = "pre_step",
+        anchor: str,
     ) -> tuple[bool, int]: ...
 
 

@@ -101,13 +101,3 @@ def test_target_required_action_with_non_numeric_target_is_rejected(tmp_path: An
         assert app.count_committed_events(labels=["reply"]) == 0
     finally:
         app.shutdown()
-
-
-def test_moved_parsed_resolve_names_its_new_home() -> None:
-    """A stale import/class_path of the old location fails with the replacement."""
-    from silisocs.environments.gm.components import resolve
-
-    with pytest.raises(
-        AttributeError, match=r"social_media\.resolve\.ParsedActionResolveComponent"
-    ):
-        resolve.ParsedActionResolveComponent  # noqa: B018

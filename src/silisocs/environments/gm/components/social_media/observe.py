@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.observe import ObservationComponent
@@ -23,7 +23,7 @@ class TimelineMakeObservation(ObservationComponent):
 
     # Reads a timeline through SocialBackendApp-only methods; the GM refuses to
     # build this component on a backend that has none.
-    required_backend = SocialBackendApp
+    required_backend: ClassVar[type | None] = SocialBackendApp
 
     # Safe without the GM lock: the timeline is read under the backend's own state
     # lock, which also serializes every action on that backend.
@@ -42,7 +42,6 @@ class TimelineMakeObservation(ObservationComponent):
         context: Any | None = None,
         agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
-        episode_observation_flow: str | None = None,
         timeline_mode: str | None = None,
         recsys_type: str | None = None,
         timeline_posts: int = 10,
@@ -53,7 +52,6 @@ class TimelineMakeObservation(ObservationComponent):
             backend=backend,
             agent_flow_tags=agent_flow_tags,
             episode_observation_flows=episode_observation_flows,
-            episode_observation_flow=episode_observation_flow,
         )
         self._timeline_mode = str(timeline_mode or "follower_chronological").strip()
         self._default_recsys_type = str(recsys_type or "").strip() or None

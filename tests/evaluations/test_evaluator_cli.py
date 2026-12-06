@@ -12,7 +12,6 @@ from silisocs.evaluations.cli import evaluator_parser, required_event_files, run
 from silisocs.evaluations.run_artifact import RunArtifact, load_run
 from silisocs.studies import evaluation_presets
 from silisocs.studies.evaluation_presets import (
-    BUILTIN_EVAL_PRESETS,
     EVAL_PRESETS,
     PYTHON_TOKEN,
     register_eval_preset,
@@ -79,7 +78,6 @@ def test_builtin_summary_evaluator_runs_through_the_shared_cli(tmp_path: Path) -
 
 
 def test_builtin_presets_are_registered_through_the_public_seam() -> None:
-    assert BUILTIN_EVAL_PRESETS is EVAL_PRESETS
     assert "builtin.study_eval" in EVAL_PRESETS
     spec = {"command": [PYTHON_TOKEN, "-m", "mylab.eval"], "output_subpath": "mylab.json"}
 

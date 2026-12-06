@@ -343,9 +343,6 @@ class TwitterLikePlatform(SqliteSocialEngineBase):
     def unlike(self, username: str, post_id: int) -> bool:
         return self._unreact(username, post_id, "likes")
 
-    # ``unlike_post`` is the extended-action spelling of ``unlike``.
-    unlike_post = unlike
-
     def dislike_post(self, username: str, post_id: int) -> bool:
         """Add a dislike (negative reaction) to a post, replacing a like."""
         return self._react(username, post_id, "dislikes", "likes")

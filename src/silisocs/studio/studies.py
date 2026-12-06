@@ -70,15 +70,8 @@ class StudyRepository:
         }
 
     def definition_path(self, study_id: str) -> Path:
-        """Return the study's definition file: the one on disk, else the default name.
-
-        Reads and writes resolve the same path, so a ``study.yml`` study is
-        edited in place rather than shadowed by a second ``study.yaml``.
-        """
-        directory = self.root / self.validate_id(study_id)
-        legacy = directory / "study.yml"
-        default = directory / "study.yaml"
-        return legacy if legacy.is_file() and not default.is_file() else default
+        """Return the study's ``study.yaml`` (read and written at the same path)."""
+        return self.root / self.validate_id(study_id) / "study.yaml"
 
     def list(self) -> list[dict[str, Any]]:
         """Every study with its planned run count; an unreadable one carries its ``error``.
@@ -108,11 +101,7 @@ class StudyRepository:
         """Count study definitions without parsing them."""
         if not self.root.is_dir():
             return 0
-        return sum(
-            1
-            for path in self.root.iterdir()
-            if path.is_dir() and ((path / "study.yaml").is_file() or (path / "study.yml").is_file())
-        )
+        return sum(1 for path in self.root.iterdir() if (path / "study.yaml").is_file())
 
     def load(
         self,

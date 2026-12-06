@@ -38,6 +38,10 @@ Core runtime layers:
 - `src/silisocs/agents/fixed.py` — deterministic fixed-action agent
 - Custom agents subclass `Agent`, accept a `LanguageModel`, implement
   `name`, `observe(str)`, and `act(ActionSpec) -> ActionOutput`
+- A text-acting game master in `custom` mode needs an action prompt for every agent
+  that reads one: `construction/game_masters.py::require_action_prompts` checks
+  each built agent against the action-prompt component serving its flow; a class that never reads the
+  prompt declares `reads_action_prompt = False` (FixedAgent)
 - To add a custom agent, point `persona_pipeline.classes.*.class_path` at the
   runtime class and provide strict constructor `params`
 
@@ -69,7 +73,8 @@ Core runtime layers:
   to that backend, and the neutral hooks (`initialize` / `observe` / `update`) run on
   each. Backends own no components. **Which backend a component runs on is read
   from its code** (`components/backend_use.py::component_backend`, at build and
-  hot-swap): the set when it has every name the class uses on its backend, else the
+  hot-swap; it reads the game master's backend only as the framework hands it over,
+  see §6): the set when it has every name the class uses on its backend, else the
   one backend that has them all (so a single-backend component is reused
   unchanged), else a build error (missing, or ambiguous); `resolve` and
   `action_prompt` never narrow (the prompt, Tool Bridge and resolve must name
@@ -392,7 +397,14 @@ The invariants a contributor must preserve:
   schedule on every run (resume, branch inheritance of rows `< k`). Apply-then-
   record is what keeps a crash at either point replay-correct; a refused request
   is an `intervention_rejected` run event plus the `live_interventions_rejected`
-  counter, never a run failure.
+  counter, never a run failure. A resume into another directory (branch or plain
+  `source_run`) copies the source's record rows with `at_step < N`
+  (`resume.inherit_live_interventions`, called once from
+  `session._restore_checkpoint`); an in-place rewind moves rows `>= N` to the
+  run's `abandoned_timelines/` archive; a resume from the latest checkpoint keeps
+  them and they fire again. A recorded row is checked when it fires, not at
+  `prepare`, and one the re-run refuses takes the request refusal path
+  (`InterventionSchedule._refire`); configured interventions still fail loudly.
 - **Bans are a participation wrapper, not a roster mutation.**
   `BanFilterParticipation` wraps the active policy (soft ban), so a banned agent
   still exists in the world.
@@ -415,7 +427,8 @@ The invariants a contributor must preserve:
   and before a resume replays persistent actions) runs each handler's
   `check(action, ctx)` against the live run, so a value no component takes fails
   at startup; a handler declaring `rebuilds_components = True`
-  (`swap_component`) defers that game master's later checks to fire time.
+  (`swap_component`) defers that game master's later checks to fire time. Live
+  requests and their recorded replays are checked when applied.
 - **Handlers retune through seams, never private state.** `set_turn_policy`
   (flow scope) and `set_router` call the active step strategy's
   `set_flow_turn_policy(flow, policy)` / `set_branch_router(flow, router)`; a
@@ -765,6 +778,13 @@ MoltBook facade, no live-internet tools (surfaces expose only backend catalogs).
 - `sim.checkpoint.restore`
 - Resume restores game-master and entity component state plus raw log.
 
+**A resume never deletes records.** `resume.discard_abandoned_timeline` MOVES what
+an in-place resume removes (event-log rows for episodes `>= N`; on a rewind also live
+interventions `>= N` and checkpoints later than `N`) to
+`<run>/abandoned_timelines/step_<N>_<UTC>/` at run-relative paths. The folder sits
+two levels down, so stream resolvers never take it for a game master's folder; it is
+the `abandoned_timelines` run artifact.
+
 **Custom backend contract** (the enforced parts; full checklist in
 `docs/backends.md`): implement `name()`/`description()` (abstract); expose actions
 with `@app_action` and name the actor param `agent_name` for injection; return
@@ -777,10 +797,14 @@ now fail at build rather than mid-run: an
 action filter leaving no callable action (`enabled_actions: []` is an empty
 ALLOW-LIST, not "no filter"; FINISHED doesn't count); `provides_checkpoint_state=True`
 with an inherited no-op `get_state`/`set_state`; and a component whose code uses a
-name its backend lacks (read from the component's source by
-`components/backend_use.py`; `getattr(backend, "x", default)` / `hasattr` reads are
-optional), or that declares a `required_backend` the backend is not an instance of
-(the deprecated `requires_social_backend = True` still counts).
+name its backend lacks (read from the methods the component runs by
+`components/backend_use.py`, which counts only the game master's backend as the
+framework hands it over — `self.backend` / `self._backend`, the constructor's
+`backend` / `context.backend`, `gm_context.backend`, and locals or own-method params
+bound to one of these — never another object's `.backend`; a name a method reads via
+`getattr(backend, "x", default)` / `hasattr` is optional in that method only; one the
+backend's class could make at run time — `__getattr__`, a `self.x =` — counts as
+present; a member picked at run time through `.backends` is not checked), or that declares a `required_backend` the backend is not an instance of.
 An omitted slot gets the role's backend-neutral default (`app_initialize` /
 `all_agents` / `default` / `app_observation` / `generic_action` / `app_update`),
 which calls only `BackendApp`'s own hooks (`initialize`, `observe`, `update`) and
@@ -825,7 +849,11 @@ text_contains_any=...)` and the `iter_committed_events(...)` generator behind it
 (that backend's events). The GM checkpoints them under `committed_events` beside
 the backend snapshot (`get_state()`: the backend's OWN state only) and restores
 them around `set_state` (before, so a replaying backend can read its history, and
-after); replay-restored backends rebuild them as they replay. The engine stamps
+after); replay-restored backends rebuild them as they replay (the built-in replay
+strategy first rewinds the record to the rows replay does not rebuild and reports
+each replayed action's original episode from `current_episode()`, so an action
+reading its own history sees what it saw the first time; the checkpointed record is
+put back after; a replayed row the backend refuses raises). The engine stamps
 the episode on the recorder; backends read it with `current_episode()`. `PlatformBackedSocialApp` owns the SQLite lifecycle: a
 subclass declares `platform_class` (+ `db_path`) and gets lazy opening (on first
 `self._platform` use, so `db_path` may follow `super().__init__()`), snapshot

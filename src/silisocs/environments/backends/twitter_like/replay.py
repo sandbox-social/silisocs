@@ -67,7 +67,8 @@ _REPLAY: dict[str, tuple[str, Args]] = {
     "like": ("like_tweet", _post),
     "unlike": ("unlike_tweet", _post),
     "repost": ("repost_tweet", _post),
-    "unlike_post": ("unlike_post", _post),
+    # Logged by the removed ``unlike_post`` action (runs written before 0.5.0).
+    "unlike_post": ("unlike_tweet", _post),
     "dislike_post": ("dislike_post", _post),
     "undo_dislike_post": ("undo_dislike_post", _post),
     "report_post": ("report_post", _report),

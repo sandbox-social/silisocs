@@ -25,7 +25,6 @@ from silisocs.runtime.checkpointing.save import (
     ShardedCheckpointSaveStrategy,
     build_checkpoint_save_strategy,
 )
-from silisocs.runtime.checkpointing.serialization import json_safe
 from silisocs.runtime.checkpointing.state import (
     checkpoint_authoritative_gm_names,
     checkpoint_has_backend_state,
@@ -42,6 +41,7 @@ from silisocs.runtime.checkpointing.state import (
     save_checkpoint,
     select_resume_source,
 )
+from silisocs.runtime.io.json_safe import json_safe
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",

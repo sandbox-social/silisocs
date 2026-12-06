@@ -374,42 +374,18 @@ def test_required_backend_guard_names_any_declared_interface(tmp_path, monkeypat
         _swap_observe(gm, _NeedsMarketObserve)
 
 
-def test_requires_social_backend_is_a_deprecated_alias(tmp_path, monkeypatch) -> None:
-    with pytest.warns(DeprecationWarning, match="required_backend = SocialBackendApp"):
-
-        class _LegacyFlagObserve(AppObservationComponent):
-            requires_social_backend = True
-
-    assert _required_backend(_LegacyFlagObserve) is SocialBackendApp
-    assert _required_backend(AppObservationComponent) is None
-
-
-def test_requires_social_backend_false_opts_a_social_subclass_out() -> None:
-    """Regression: an explicit ``requires_social_backend = False`` warned and was
-    ignored, so a subclass of a social component could not opt out.
-    """
-    import warnings
-
+def test_a_social_subclass_opts_out_with_required_backend_none() -> None:
     from silisocs.environments.gm.components.social_media.observe import (
         TimelineMakeObservation,
     )
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)  # a falsy flag does not warn
-
-        class _OptedOut(TimelineMakeObservation):
-            requires_social_backend = False
-
-    assert _required_backend(TimelineMakeObservation) is SocialBackendApp
-    assert _required_backend(_OptedOut) is None
+    class _OptedOut(TimelineMakeObservation):
+        required_backend = None
 
     class _Inherits(TimelineMakeObservation):
         pass
 
+    assert _required_backend(TimelineMakeObservation) is SocialBackendApp
+    assert _required_backend(AppObservationComponent) is None
+    assert _required_backend(_OptedOut) is None
     assert _required_backend(_Inherits) is SocialBackendApp
-
-    class _Explicit(TimelineMakeObservation):
-        requires_social_backend = False
-        required_backend = ResourceMarketApp  # type: ignore[assignment]  # wins in one class
-
-    assert _required_backend(_Explicit) is ResourceMarketApp

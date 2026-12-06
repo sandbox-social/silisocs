@@ -84,7 +84,11 @@ from silisocs.runtime.execution.process import (
     initialize_runtime_environment,
     restored_process_state,
 )
-from silisocs.runtime.execution.resume import ResumePlan, discard_abandoned_timeline
+from silisocs.runtime.execution.resume import (
+    ResumePlan,
+    discard_abandoned_timeline,
+    inherit_live_interventions,
+)
 from silisocs.runtime.execution.run_events import RunEventLog
 from silisocs.runtime.execution.run_record import RunRecord, resolved_llm_provider
 from silisocs.runtime.io import close_jsonl_writers, configure_logging
@@ -262,12 +266,12 @@ def _build_and_run(
         if resume.checkpoint_data is not None:
             _restore_checkpoint(cfg, resume, runtime, flow_chains=flow_chains)
             if resume.in_place:
-                discard_abandoned_timeline(output_dir, step=start_step)
+                _archive_abandoned_timeline(resume.start_step, run)
             if branch_seed is not None:
                 random.seed(branch_seed)
     run.log_startup_phase("engine_initialize", time.time() - t0)
-    # After restore (a branch child has inherited its parent's record by now) and
-    # before the loop's prepare, so a resume replays the live interventions too.
+    # After restore (a resume into a new directory has copied its source's record by
+    # now) and before the loop's prepare, so a resume replays the live interventions too.
     _attach_live_interventions(cfg, sim_engine, output_dir, run.run_events)
 
     # Provisional manifest: the run becomes loadable (Studio run page, live
@@ -542,11 +546,17 @@ def _restore_checkpoint(
 ) -> None:
     """Apply the resume plan's checkpoint: object state, replay, then RNG state."""
     checkpoint_data = cast(dict[str, Any], resume.checkpoint_data)
-    if _branch_lineage(cfg) is not None:
-        try:
+    try:
+        if _branch_lineage(cfg) is not None:
             validate_branch_child(cfg, runtime.objects, checkpoint_data)
-        except ValueError as exc:
-            raise ConfigValidationError(str(exc)) from exc
+        if not resume.in_place:
+            # A resume into another directory (a branch, or a plain source_run) holds
+            # the source's live interventions before its step as its own history.
+            inherit_live_interventions(
+                resume.checkpoint_meta["source_run"], str(cfg.output_dir), resume.start_step
+            )
+    except ValueError as exc:
+        raise ConfigValidationError(str(exc)) from exc
     load_checkpoint_into_runtime(
         runtime.objects,
         checkpoint_data,
@@ -575,6 +585,21 @@ def _restore_checkpoint(
             per_gm_strategies=build_per_gm_checkpoint_restores(cfg),
         )
     restore_rng_state_from_metadata(resume.checkpoint_meta)
+
+
+def _archive_abandoned_timeline(step: int, run: RunRecord) -> None:
+    """After an in-place restore to ``step``, move the later timeline out of the working files.
+
+    Nothing is deleted (see ``resume.discard_abandoned_timeline``); where the copy
+    went is logged and reported as a ``timeline_archived`` run event.
+    """
+    archive = discard_abandoned_timeline(run.output_dir, step=step)
+    if archive is None:
+        return
+    where = str(archive.relative_to(run.output_dir))
+    run.logger.info("Resuming at step %d: moved the later timeline to %s", step, where)
+    if run.run_events is not None:
+        run.run_events.emit("timeline_archived", step=step, path=where)
 
 
 def _shutdown_backends(game_masters: Sequence[Any]) -> None:

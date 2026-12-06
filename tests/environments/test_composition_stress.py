@@ -21,7 +21,7 @@ from omegaconf import OmegaConf
 from silisocs.agents.harness.fake import FakeHarnessAgent
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.action_prompt import DefaultActionPromptComponent
-from silisocs.environments.gm.components.backend_use import backend_uses
+from silisocs.environments.gm.components.backend_use import backend_uses, component_backend
 from silisocs.environments.gm.components.base import ObservationComponent, UpdateComponent
 from silisocs.environments.gm.components.compose import ComposedUpdate
 from silisocs.environments.gm.components.initialize import InitializationContext
@@ -692,6 +692,118 @@ def test_a_class_without_readable_source_is_not_guessed_at(tmp_path: Path) -> No
     dynamic = type("Dynamic", (ObservationComponent,), {"observe_agent": lambda *a: "ok"})
     assert backend_uses(dynamic).required >= set()  # its bases are still read
     assert not issubclass(dynamic, SocialBackendApp)
+
+
+class _PlainBackend:
+    """A backend stand-in with one method."""
+
+    def current_episode(self) -> int:
+        return 0
+
+
+class _LoopsOverMembers(ObservationComponent):
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        for name, backend in self._backend.backends.items():
+            backend.log_event(agent_name, "seen", {"backend": name})
+        return ""
+
+
+class _OthersBackend(ObservationComponent):
+    def __init__(self, *, backend: Any | None = None) -> None:
+        super().__init__(backend=backend)
+        self.memory = SimpleNamespace(backend=SimpleNamespace(flush=lambda: "ok"))
+
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        return str(self.memory.backend.flush())
+
+
+class _ReadsLazy(ObservationComponent):
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        return str(self._backend.cache)
+
+
+class _ReadsServed(ObservationComponent):
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        return str(self._backend.served)
+
+
+class _LazyBackend(_PlainBackend):
+    """Creates ``cache`` only once started."""
+
+    def start(self) -> None:
+        self.cache: dict[str, Any] = {}
+
+
+class _ServingBackend(_PlainBackend):
+    """Serves ``served`` through ``__getattr__``."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "served":
+            return "yes"
+        raise AttributeError(name)
+
+
+class _ExtendsTheNeed(_BaseNeedsTimeline):
+    """Overrides a method but runs its base's through ``super()``."""
+
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        return "> " + super().observe_agent(agent_name, flow)
+
+
+class _Aliases(ObservationComponent):
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        world = self._backend
+        return str(world.no_such_method())
+
+
+class _GuardsOnceUsesTwice(ObservationComponent):
+    def observe_agent(self, agent_name: str, flow: str) -> str:
+        if hasattr(self._backend, "trending"):
+            return str(self._backend.trending())
+        return self.headline()
+
+    def headline(self) -> str:
+        return str(self._backend.trending()[0])
+
+
+def test_a_loop_over_the_members_requires_nothing_of_the_backend() -> None:
+    assert backend_uses(_LoopsOverMembers).required == frozenset()
+    backend = _PlainBackend()
+    assert backend_uses(_LoopsOverMembers).members == frozenset()
+    assert _component_backend(_LoopsOverMembers, backend) is backend
+
+
+def test_another_objects_backend_attribute_is_not_the_game_masters() -> None:
+    assert "flush" not in backend_uses(_OthersBackend).required
+    backend = _PlainBackend()
+    assert _component_backend(_OthersBackend, backend) is backend
+
+
+def test_what_the_backend_may_create_at_run_time_is_not_refused() -> None:
+    lazy, serving = _LazyBackend(), _ServingBackend()
+    assert _component_backend(_ReadsLazy, lazy) is lazy
+    assert _component_backend(_ReadsServed, serving) is serving
+    with pytest.raises(TypeError, match=r"lacks \['served'\]"):
+        _component_backend(_ReadsServed, lazy)
+
+
+def test_a_base_method_reached_through_super_still_counts() -> None:
+    assert "get_timeline" in backend_uses(_ExtendsTheNeed).required
+
+
+def test_a_local_alias_of_the_backend_is_checked() -> None:
+    with pytest.raises(TypeError, match=r"lacks \['no_such_method'\]"):
+        _component_backend(_Aliases, _PlainBackend())
+
+
+def test_a_guard_in_one_method_does_not_excuse_another() -> None:
+    assert "trending" in backend_uses(_GuardsOnceUsesTwice).required
+    with pytest.raises(TypeError, match=r"lacks \['trending'\]"):
+        _component_backend(_GuardsOnceUsesTwice, _PlainBackend())
+
+
+def _component_backend(cls: type, backend: Any) -> Any:
+    return component_backend(cls, backend, path="env.gm.components.observe")
 
 
 # ------------------------------------------------------------------ agents and interventions

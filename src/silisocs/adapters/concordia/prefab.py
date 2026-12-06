@@ -2,8 +2,7 @@
 
 Pure Concordia code, so it lives in the adapter package. Select it with
 ``class_path: silisocs.adapters.concordia.prefab.ConcordiaAgent`` plus
-``compat: concordia`` (the older ``silisocs.agents.concordia.ConcordiaAgent`` path is a
-re-export kept for existing configs).
+``compat: concordia``.
 """
 
 from __future__ import annotations

@@ -12,16 +12,12 @@ from silisocs.environments.gm.components.factory import component_built_ins
 from silisocs.runtime.construction.engines import engine_strategy_built_ins
 from silisocs.simulation_engines.policies.factory import policy_built_ins
 from silisocs.simulation_engines.policies.participation import ParticipationPolicy
-from silisocs.studio.forms import (
-    PreviewContext,
-    ScenarioRepository,
-    compose_files,
-    materialize_form_schema,
-    preflight_payload,
-    run_choice_provider,
-    run_preview_provider,
-)
+from silisocs.studio.compose import compose_files
+from silisocs.studio.form_providers import materialize_form_schema
+from silisocs.studio.form_schema import PreviewContext, run_choice_provider, run_preview_provider
+from silisocs.studio.preflight import preflight_payload
 from silisocs.studio.save_conflicts import SaveConflictError
+from silisocs.studio.scenario_repository import ScenarioRepository
 
 
 def _files(*, backend_type: str = "resource_market") -> dict[str, str]:

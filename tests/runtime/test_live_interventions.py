@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from silisocs.runtime.execution.branching import inherit_live_interventions
+from silisocs.runtime.execution.resume import inherit_live_interventions
 from silisocs.runtime.execution.session import compose_config, run_simulation
 from silisocs.simulation_engines.control import (
     INTERVENTION_INBOX,
@@ -30,7 +30,7 @@ from silisocs.simulation_engines.interventions import (
     intervention_templates,
     validate_intervention_action,
 )
-from silisocs.simulation_engines.interventions.base import registered_handler
+from silisocs.simulation_engines.interventions.base import InterventionHandler, registered_handler
 
 _SILENCE = {
     "kind": "set_participation",
@@ -40,8 +40,9 @@ _NEWS = {"kind": "inject_post", "author": "Newsroom", "text": "Breaking: live ne
 _BAD = {"kind": "set_recsys", "recsys_type": "bogus"}
 
 
-def _run(out: Path, *, steps: int, paused: bool) -> Path:
+def _run(out: Path, *, steps: int, paused: bool, extra: tuple[str, ...] = ()) -> Path:
     overrides = [
+        *extra,
         "num_agents=2",
         "sim.llm.provider=scripted",
         "sim.max_concurrent_actions=2",
@@ -72,7 +73,10 @@ def _wait_held(out: Path, step: int) -> None:
 
 
 def _actions(out: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in (out / "action_events.jsonl").read_text().splitlines()]
+    path = out / "action_events.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def _agent_rows(out: Path, episode: int) -> list[dict[str, Any]]:
@@ -158,6 +162,42 @@ def test_a_resume_replays_live_settings_not_one_shot_events(steered_run: Path, t
         e for e in _events(out) if e["kind"] == "intervention_rejected" and e["id"] == stale["id"]
     ]
     assert discarded and discarded[0]["step"] is None
+
+
+def test_a_resume_into_a_new_directory_inherits_the_live_record(steered_run: Path, tmp_path: Path):
+    """Without a branch id too: the live settings applied before the checkpoint are
+    the new directory's history, so they replay like the configured ones.
+    """
+    out = tmp_path / "continued"
+    out.mkdir()
+    source = (f"sim.checkpoint.source_run={steered_run}", "sim.checkpoint.source_step=3")
+    record = read_live_interventions(steered_run)
+    _run(out, steps=5, paused=False, extra=source)
+
+    assert read_live_interventions(out) == record
+    assert read_live_interventions(steered_run) == record  # the source is untouched
+    assert not _agent_rows(out, 3) and not _agent_rows(out, 4)  # the silence replayed
+
+
+def test_a_rewind_moves_the_abandoned_live_record_aside_and_does_not_refire_it(
+    steered_run: Path, tmp_path: Path
+):
+    import shutil
+
+    out = tmp_path / "rewound"
+    shutil.copytree(steered_run, out)
+    record = read_live_interventions(out)
+    rewind = (f"sim.checkpoint.source_run={out}", "sim.checkpoint.source_step=2")
+    _run(out, steps=4, paused=False, extra=rewind)
+
+    # The silence and the post were the abandoned timeline's: not applied again.
+    assert read_live_interventions(out) == []
+    assert _agent_rows(out, 2)
+    news = [row for row in _actions(out) if row.get("source_user") == "Newsroom"]
+    assert not [row for row in news if "post" in str(row.get("label"))]
+    archived = [e for e in _events(out) if e["kind"] == "timeline_archived"]
+    assert [e["step"] for e in archived] == [2]
+    assert read_live_interventions(out / archived[0]["path"]) == record
 
 
 def test_a_branch_inherits_the_live_interventions_before_its_step(tmp_path: Path):
@@ -310,3 +350,69 @@ def test_run_readers_name_the_record_the_run_writes() -> None:
     from silisocs.simulation_engines.control import LIVE_INTERVENTIONS_FILE
 
     assert RUN_ARTIFACT_FILES["live_interventions"] == LIVE_INTERVENTIONS_FILE
+
+
+class _Refused(InterventionHandler):
+    """Passes its check, then the backend refuses it (a post the re-run never made)."""
+
+    kind = "refused"
+    persistent = False
+    allowed_keys = frozenset({"persistent"})
+
+    def apply(self, action: Any, ctx: InterventionContext) -> None:
+        raise ValueError("post 7 does not exist")
+
+
+_REFUSED = {"kind": "custom", "class_path": f"{__name__}._Refused"}
+
+
+class _RefusedSetting(_Refused):
+    persistent = True
+
+
+def _refire(tmp_path: Path, rows: list[dict[str, Any]], *, start_step: int) -> list[dict[str, Any]]:
+    from silisocs.runtime.telemetry import SimMetricsCollector
+    from silisocs.simulation_engines.interventions.schedule import InterventionSchedule
+
+    for row in rows:
+        append_live_intervention(tmp_path, row)
+    emitted: list[dict[str, Any]] = []
+    engine = SimpleNamespace(
+        run_event_log=SimpleNamespace(emit=lambda kind, **row: emitted.append(dict(row, kind=kind)))
+    )
+    SimMetricsCollector.reset()
+    schedule = InterventionSchedule([], {})
+    schedule.load_live_record(tmp_path)
+    run: dict[str, Any] = {"engine": engine, "game_masters": [], "agents": []}
+    schedule.prepare(**run, start_step=start_step, max_steps=start_step + 2)
+    schedule.apply_due(step=start_step, **run)
+    assert SimMetricsCollector.get().counter("live_interventions_rejected") == len(emitted)
+    return emitted
+
+
+def test_a_recorded_live_intervention_refused_on_refire_is_rejected_not_fatal(tmp_path: Path):
+    setting = {"kind": "custom", "class_path": f"{__name__}._RefusedSetting"}
+    rows = [
+        {"id": "old", "at_step": 0, "action": setting, "applied_at": "t"},
+        {"id": "rerun", "at_step": 1, "action": _REFUSED, "applied_at": "t"},
+    ]
+    emitted = _refire(tmp_path, rows, start_step=1)
+    assert [(e["kind"], e["id"], e["step"]) for e in emitted] == [
+        ("intervention_rejected", "old", 0),
+        ("intervention_rejected", "rerun", 1),
+    ]
+    assert all("recorded live intervention" in e["reason"] for e in emitted)
+    assert all("post 7 does not exist" in e["reason"] for e in emitted)
+    assert len(read_live_interventions(tmp_path)) == 2  # the record is never edited
+
+
+def test_a_scheduled_intervention_refused_at_fire_time_still_fails_the_run():
+    from silisocs.simulation_engines.interventions.schedule import InterventionSchedule
+
+    schedule = InterventionSchedule.parse(
+        {"interventions": [{"at_step": 1, "actions": [_REFUSED]}]}
+    )
+    run: dict[str, Any] = {"engine": SimpleNamespace(), "game_masters": [], "agents": []}
+    schedule.prepare(**run, start_step=0, max_steps=3)
+    with pytest.raises(ValueError, match="post 7"):
+        schedule.apply_due(step=1, **run)

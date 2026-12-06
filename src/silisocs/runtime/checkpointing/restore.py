@@ -16,7 +16,7 @@ from silisocs.runtime.checkpointing.policy import checkpoint_schedule
 from silisocs.runtime.checkpointing.replay_mappers import replay_mapper_for
 from silisocs.runtime.class_loading import build_slot
 from silisocs.runtime.io.jsonl_read import iter_jsonl
-from silisocs.runtime.types import ActionOutput
+from silisocs.runtime.types import ActionOutput, require_committed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -117,14 +117,7 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
             raise ValueError("Checkpoint replay requires action_events.jsonl.")
         _assert_backends_replayable(replay_gms)
         replay_names = frozenset(str(getattr(gm, "name", "")) for gm in replay_gms)
-        # The committed events the game master restored from the checkpoint; the
-        # replayed actions re-record them, so the record is put back afterwards (an
-        # older checkpoint without them keeps the record the replay rebuilds).
-        records = {
-            id(gm): (recorder, recorder.state())
-            for gm in replay_gms
-            if (recorder := getattr(gm, "recorder", None)) is not None
-        }
+        records = _rewind_records(replay_gms)
         # Replay files in order (each per-GM log is chronological); each row is
         # routed back to its resolving GM via the ``gm_name`` tag.
         for events_file in context.action_events_files:
@@ -148,12 +141,47 @@ class SocialActionEventReplayRestore(CheckpointRestoreStrategy):
                     continue
                 # The row is already in action_events.jsonl: replay it into the
                 # backend's state and mirror (original episode) without re-logging.
+                episode = int(row["episode"])
                 replaying = getattr(target_gm.backend, "replaying", None)
-                with replaying(int(row["episode"])) if replaying else contextlib.nullcontext():
-                    target_gm.resolve_action(source_user, action)
-        for recorder, events in records.values():
+                with replaying(episode) if replaying else contextlib.nullcontext():
+                    report = target_gm.resolve_action(source_user, action)
+                # A logged row committed once; refused now, the restored state would
+                # silently differ from the checkpoint.
+                require_committed(
+                    report, what=f"Replaying {label!r} by {source_user!r} (episode {episode})"
+                )
+        for recorder, events in records:
             if events:
                 recorder.restore(events)
+
+
+def _rewind_records(game_masters: Sequence[Any]) -> list[tuple[Any, list[dict[str, Any]]]]:
+    """Empty each replayed game master's committed events of the rows replay rebuilds.
+
+    ``set_state`` restored the checkpoint's whole record; replayed actions that read
+    their history (``count_committed_events``) must see only what preceded them, as
+    they first did. Rows the backend declares non-replayable stay (replay never
+    re-records them). Returns each recorder with the checkpointed record, put back
+    once replay ends: it keeps those rows' order and payloads exactly (an older
+    checkpoint without one keeps the record the replay rebuilt).
+    """
+    records = []
+    for game_master in game_masters:
+        recorder = getattr(game_master, "recorder", None)
+        if recorder is None:
+            continue
+        events = recorder.state()
+        skipped = _replay_skipped_labels(game_master)
+        recorder.restore([event for event in events if event.get("label") in skipped])
+        records.append((recorder, events))
+    return records
+
+
+def _replay_skipped_labels(game_master: Any) -> frozenset[str]:
+    """The labels ``game_master``'s backend declares non-replayable."""
+    backend = getattr(game_master, "backend", None)
+    labels: frozenset[str] = getattr(type(backend), "replay_skipped_labels", frozenset)()
+    return labels
 
 
 def _replay_event_fields(
@@ -367,9 +395,7 @@ def _map_event_for_gm(game_master: Any, label: str, data: Mapping[str, Any]) -> 
     A label the GM's backend declares non-replayable (its setup/read rows, see
     ``BackendApp.non_replayable_labels``) is skipped before the mapper sees it.
     """
-    backend = getattr(game_master, "backend", None)
-    skipped: frozenset[str] = getattr(type(backend), "replay_skipped_labels", frozenset)()
-    if label in skipped:
+    if label in _replay_skipped_labels(game_master):
         return None
     mapper = replay_mapper_for(game_master)
     return mapper(label, data) if mapper is not None else None

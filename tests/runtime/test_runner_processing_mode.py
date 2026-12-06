@@ -293,24 +293,108 @@ def test_multi_gm_specs_can_use_distinct_backends() -> None:
     assert by_name["market_gm"].params["backend_config"]["params"] == {"initial_cash": 5}
 
 
+_NATIVE = "silisocs.agents.native.NativeAgent"
+_MULTI_FLOW_GM = "silisocs.environments.gm.game_master.MultiFlowGameMaster"
+
+
+def _agent(name: str, flow: str = "default", class_path: str = _NATIVE) -> AgentConfig:
+    return AgentConfig(
+        class_path=class_path, params={"name": name, "sim_role": {"name": "user"}, "flow_tag": flow}
+    )
+
+
+def _build_with_agents(cfg, agents: list[AgentConfig]) -> list[GameMasterConfig]:
+    """Build the GM specs and route the agents onto them, as the session does."""
+    game_masters = build_game_masters(cfg)
+    populate_agent_data(cfg, agents, game_masters)
+    return game_masters
+
+
+def _flow_routed_prompts(cfg, instances: dict[str, Any], flow_map: dict[str, str]) -> None:
+    cfg.env.gm.class_path = _MULTI_FLOW_GM
+    cfg.env.gm.components.action_prompt = {
+        "built_in": "default",
+        "params": None,
+        "instances": instances,
+        "flow_map": flow_map,
+    }
+
+
 def test_a_text_game_master_needs_a_prompt_naming_its_actions() -> None:
     cfg = _base_cfg("raw")
     cfg.env.gm.components.action_prompt.params = {}
     with pytest.raises(ValueError, match=r"components\.action_prompt: .* has no action prompt"):
-        build_game_masters(cfg)
+        _build_with_agents(cfg, [_agent("alice")])
     # The backend's catalog, the prompt a custom component writes, or tool schemas.
     cfg.sim.action_mode = "generic"
-    build_game_masters(cfg)
+    _build_with_agents(cfg, [_agent("alice")])
     cfg.sim.action_mode = "custom"
     cfg.env.gm.components.action_prompt = {
         "class_path": "silisocs.environments.gm.components.action_prompt."
         "DefaultActionPromptComponent"
     }
-    build_game_masters(cfg)
+    _build_with_agents(cfg, [_agent("alice")])
     cfg.env.gm.components.action_prompt = {"built_in": "default"}
     cfg.sim.tool_calling.mode = "single"
     cfg.env.gm.components.resolve = {"built_in": "tool_calling"}
-    build_game_masters(cfg)
+    _build_with_agents(cfg, [_agent("alice")])
+
+
+def test_a_text_game_master_without_a_prompt_serves_agents_that_do_not_read_it() -> None:
+    cfg = _base_cfg("raw")
+    cfg.env.gm.components.action_prompt.params = None
+    fixed = _agent("plan", class_path="silisocs.agents.fixed.FixedAgent")
+    harness = _agent("bot", class_path="silisocs.agents.harness.fake.FakeHarnessAgent")
+    # A scripted plan ignores the prompt; a harness agent is shown the actions as tools.
+    _build_with_agents(cfg, [fixed, harness])
+    with pytest.raises(ValueError, match=r"'alice'.* has no action prompt"):
+        _build_with_agents(cfg, [fixed, harness, _agent("alice")])
+
+
+def test_flow_routed_prompts_serve_every_flow_with_agents(tmp_path) -> None:
+    cfg = _base_cfg("raw")
+    cfg.output_dir = str(tmp_path)
+    _flow_routed_prompts(
+        cfg,
+        {
+            "pa": {"built_in": "default", "params": {"flow_prompt_templates": {"a": "Prompt A"}}},
+            "pb": {"built_in": "default", "params": {"agent_prompt_templates": {"bob": "Hi B"}}},
+        },
+        {"a": "pa", "b": "pb"},
+    )
+    # The default flow has no prompt, but no agent is in it.
+    [spec] = _build_with_agents(cfg, [_agent("alice", "a"), _agent("bob", "b")])
+
+    from silisocs.environments.gm.game_master import MultiFlowGameMaster
+
+    class _Stub:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def observe(self, observation: str) -> None:
+            pass
+
+    gm = MultiFlowGameMaster(**spec.params, agents=[_Stub("alice"), _Stub("bob")])
+    assert gm.action_prompt("alice").prompt == "Prompt A"
+    assert gm.action_prompt("bob").prompt == "Hi B"
+
+    with pytest.raises(
+        ValueError, match=r"action_prompt: .*'carol' \(flow 'default'\) has no action prompt"
+    ):
+        _build_with_agents(cfg, [_agent("alice", "a"), _agent("bob", "b"), _agent("carol")])
+
+
+def test_an_instance_prompt_counts_only_when_the_game_master_template_is_empty() -> None:
+    cfg = _base_cfg("raw")
+    _flow_routed_prompts(
+        cfg, {"pa": {"built_in": "default", "params": {"action_prompt": "Prompt A"}}}, {"a": "pa"}
+    )
+    # The game master's own template (here the action-count guidance) replaces an
+    # instance's ``action_prompt``, so that text never reaches the agent.
+    with pytest.raises(ValueError, match=r"instances\.pa: .* replaced"):
+        _build_with_agents(cfg, [_agent("alice", "a")])
+    cfg.sim.prompt_additions.action_count_guidance = False
+    _build_with_agents(cfg, [_agent("alice", "a")])
 
 
 def test_multi_gm_nested_backend_and_component_keys_are_strict() -> None:

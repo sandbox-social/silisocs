@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib
 import subprocess
 import sys
 from pathlib import Path
@@ -43,16 +42,3 @@ def test_importing_base_does_not_load_the_social_tier() -> None:
 def test_unknown_base_attributes_still_raise() -> None:
     with pytest.raises(AttributeError):
         _ = base.NotAThing  # type: ignore[attr-defined]
-
-
-@pytest.mark.parametrize(
-    "module",
-    [
-        "silisocs.environments.gm",
-        "silisocs.initialization.game_masters",
-        "silisocs.initialization.game_masters.runtime",
-    ],
-)
-def test_the_removed_gm_initializer_builder_names_its_replacement(module: str) -> None:
-    with pytest.raises(AttributeError, match="`initialize` component slot"):
-        _ = importlib.import_module(module).build_game_master_initializer

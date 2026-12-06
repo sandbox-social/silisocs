@@ -410,8 +410,7 @@ dependency changes. A genuinely custom control can use
 `silisocs.studio.form_schema` (the framework — it imports no engine code); the
 shipped scenario schema and its providers live in `silisocs.studio.form_providers`,
 document read/write in `silisocs.studio.compose`, and validation plus the scale
-estimate in `silisocs.studio.preflight`. `silisocs.studio.forms` re-exports all
-four, so either import path works.
+estimate in `silisocs.studio.preflight`.
 
 **The components follow the backend.** A composed scenario runs against the
 default (social) env group, whose GM components call `SocialBackendApp`-only
@@ -425,13 +424,16 @@ import is left alone and reported by preflight.
 **Several backends.** The Platform group's *Backends* field edits
 `env.gm.backends` (each key a backend name, each value its slot: `type`,
 `class_path`, `params`, `enabled_actions`). Listing backends writes
-`env.gm.backend: null` and `action_mode: generic`, and gives `initialize` /
+`env.gm.backend: null` (and `action_mode: generic` when the draft sets no action
+mode of its own), and gives `initialize` /
 `observe` / `update` slots that reach every backend: with a social backend among
 them, a `compose` whose parts give each social backend the default env group's
 own component (its timeline, recommender, follow graph) and every other backend
 its own hooks; without one, the backend-neutral defaults. As with a backend-type
-edit, only slots the composer wrote (or inherited) change, and emptying the field
-restores the single backend. The panel picker offers every panel any listed
+edit, only slots the composer wrote (or inherited) change — a per-backend
+`compose` is merged by backend name, so what you set on one backend's part
+survives adding, removing or retyping another — and emptying the field restores
+the single backend. The panel picker offers every panel any listed
 backend can feed. Other fields expose the rest of the run surface: action mode
 and tool calling, the action prompt, each component role's `params` (compose
 `parts`, `flow_action_filters`), seed posts (`sim.initialization.simulation`,

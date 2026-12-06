@@ -24,11 +24,11 @@ from silisocs.runtime.checkpointing.save import (
     MonolithicJsonSaveStrategy,
     reassemble_sharded_checkpoint,
 )
-from silisocs.runtime.checkpointing.serialization import json_safe
 from silisocs.runtime.class_loading import load_attr
 from silisocs.runtime.construction.assembly import RuntimeObjects, add_agent, add_game_master
 from silisocs.runtime.construction.specs import RuntimeRole, RuntimeSpec
 from silisocs.runtime.io import flush_jsonl_writers, redact_secrets
+from silisocs.runtime.io.json_safe import json_safe
 
 logger = logging.getLogger(__name__)
 
@@ -469,22 +469,25 @@ def latest_checkpoint_step(output_dir: str | Path) -> int:
     return max(steps, default=-1)
 
 
-def discard_checkpoints_after(output_dir: str | Path, step: int) -> list[int]:
-    """Delete every checkpoint later than ``step`` (manifest, shards, sidecars).
+def discard_checkpoints_after(output_dir: str | Path, step: int, *, move_to: Path) -> list[int]:
+    """Move every checkpoint later than ``step`` (manifest, shards, sidecars) to ``move_to``.
 
     A deliberate rewind to ``step`` abandons that timeline; left in place, its later
-    checkpoints would be picked by the next auto-resume. Returns the steps removed.
+    checkpoints would be picked by the next auto-resume. Returns the steps moved.
     """
     if not has_checkpoints(output_dir):
         return []
     checkpoints_dir = Path(output_dir) / "checkpoints"
     removed = [saved for saved in list_checkpoint_steps(output_dir) if saved > step]
+    if removed:
+        move_to.mkdir(parents=True, exist_ok=True)
     for later in removed:
-        # The manifest first: a crash mid-cleanup leaves no manifest pointing at
+        # The manifest first: a crash mid-move leaves no manifest pointing at
         # missing shards.
-        (checkpoints_dir / f"step_{later}_checkpoint.json").unlink()
+        manifest = checkpoints_dir / f"step_{later}_checkpoint.json"
+        manifest.rename(move_to / manifest.name)
         for leftover in checkpoints_dir.glob(f"step_{later}_*"):
-            leftover.unlink()
+            leftover.rename(move_to / leftover.name)
     return removed
 
 

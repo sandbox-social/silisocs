@@ -92,7 +92,7 @@ class StudioWarmup:
 
             load_plugins(None)
             self.phase = "Loading the scenario composer"
-            importlib.import_module("silisocs.studio.forms")
+            importlib.import_module("silisocs.studio.preflight")
             self.phase = "Indexing workspace extensions"
             self._workspace.extension_catalog()
         finally:

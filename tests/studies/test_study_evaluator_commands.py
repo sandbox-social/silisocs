@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS, PYTHON_TOKEN
+from silisocs.studies.evaluation_presets import EVAL_PRESETS, PYTHON_TOKEN
 from silisocs.studies.plan import build_run_command, expand_runs, resolve_runner_python
 
 
@@ -37,12 +37,12 @@ def _eval_command(tmp_path: Path, evaluations: list[dict[str, Any]]) -> tuple[st
 
 
 def test_no_builtin_preset_hardcodes_a_launcher() -> None:
-    for preset_id, preset in BUILTIN_EVAL_PRESETS.items():
+    for preset_id, preset in EVAL_PRESETS.items():
         assert preset["command"][0] == PYTHON_TOKEN, preset_id
         assert "uv" not in preset["command"], preset_id
 
 
-@pytest.mark.parametrize("preset_id", sorted(BUILTIN_EVAL_PRESETS))
+@pytest.mark.parametrize("preset_id", sorted(EVAL_PRESETS))
 def test_preset_command_starts_with_the_resolved_interpreter(
     tmp_path: Path, preset_id: str
 ) -> None:

@@ -49,8 +49,6 @@ def _default_evaluator_preset(mode: str) -> dict[str, Any]:
 _EVAL_PRESETS: dict[str, dict[str, Any]] = {}
 #: Every registered preset (built-in and plugin), name -> spec. A live view.
 EVAL_PRESETS: Mapping[str, dict[str, Any]] = MappingProxyType(_EVAL_PRESETS)
-#: Backwards-compatible name for :data:`EVAL_PRESETS`.
-BUILTIN_EVAL_PRESETS = EVAL_PRESETS
 
 
 #: The evaluator-entry keys a preset may set (the ``EvalSpec`` fields a study reads;

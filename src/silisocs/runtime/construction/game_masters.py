@@ -10,8 +10,11 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from silisocs.environments.backends.factory import resolve_backend_db_path
+from silisocs.environments.gm.components.factory import _slot_instances_cfg
 from silisocs.environments.gm.components.roles import COMPONENT_ROLES
 from silisocs.environments.gm.game_master import ComponentGameMaster
+from silisocs.environments.gm.routing import build_flow_to_component_map, component_key
+from silisocs.runtime.class_loading import load_attr
 from silisocs.runtime.configuration.projection import (
     RuntimeProjection,
     normalize_action_mode,
@@ -24,8 +27,8 @@ from silisocs.runtime.configuration.validation import (
     validate_component_slot_shape,
 )
 from silisocs.runtime.construction.prompts import build_action_prompt
-from silisocs.runtime.construction.specs import GameMasterConfig
-from silisocs.runtime.types import DEFAULT_FLOW_TAG
+from silisocs.runtime.construction.specs import GameMasterConfig, RuntimeSpec
+from silisocs.runtime.types import DEFAULT_FLOW_TAG, flow_of
 from silisocs.simulation_engines.interventions.schedule import intervention_turn_policy_slots
 from silisocs.simulation_engines.policies.factory import step_strategy_class, turn_policy_class
 from silisocs.simulation_engines.policies.routers import BranchSpec
@@ -57,39 +60,117 @@ def _collect_declared_flow_tags(cfg: DictConfig) -> set[str]:
     return declared
 
 
-def _require_text_action_prompt(
-    *, action_mode: str, tool_calling_mode: str, slot: Any, path: str
+def require_action_prompts(
+    game_masters: Sequence[RuntimeSpec],
+    agent_configs: Sequence[RuntimeSpec],
+    agent_flow_tags: Mapping[str, str],
 ) -> None:
-    """Refuse a text-mode game master whose built-in prompt would name no action.
+    """Refuse a text-mode game master on which an agent reading its prompt gets none.
 
-    In ``custom`` action mode the prompt is the world's own text; without tool
-    calling nothing else shows an agent which actions exist (``generic`` mode
-    writes the backend's catalog, tool calling carries the schemas, a
-    ``class_path`` prompt component writes its own).
+    In ``custom`` action mode without tool calling, the prompt text is all that shows
+    an agent which actions exist (``generic`` mode writes the backend's catalog, tool
+    calling carries the schemas, a ``class_path`` prompt component writes its own).
+    Checked once agents are routed: only an agent whose class reads the prompt
+    (``reads_action_prompt``, and no Tool Bridge: ``wants_tool_surface``) needs text,
+    from the action-prompt component serving its flow on each game master it reaches.
     """
-    if action_mode == "generic" or tool_calling_mode in {"single", "multi"}:
-        return
-    slot = _plain_mapping(slot)
-    if slot.get("class_path"):
-        return
-    params = _plain_mapping(slot.get("params"))
-    if any(params.get(key) for key in _PROMPT_TEXT_PARAMS):
-        return
-    raise ValueError(
-        f"{path}: this game master acts in text (tool calling 'none') with action_mode "
-        "'custom' but has no action prompt, so agents would never be shown which actions "
-        "exist. Write one under action_prompt.params.action_prompt, or set action_mode: "
-        "generic to show the backend's action catalog."
+    classes = {a.class_path: load_attr(a.class_path) for a in agent_configs if not a.compat}
+    readers = {
+        str(a.params["name"]): flow_of(agent_flow_tags, str(a.params["name"]))
+        for a in agent_configs
+        if a.compat
+        or (
+            getattr(classes[a.class_path], "reads_action_prompt", True)
+            and not getattr(classes[a.class_path], "wants_tool_surface", False)
+        )
+    }
+    # A flow no chain names runs on the lowest-sequence game master.
+    routed = {flow for gm in game_masters for flow in gm.params.get("owned_flows", ())}
+    lowest = min(game_masters, key=lambda gm: int(gm.params.get("sequence", 0)), default=None)
+    for gm in game_masters:
+        if _acts_in_custom_text(gm.params):
+            owned = set(gm.params.get("owned_flows", ()))
+            served = {
+                name: flow
+                for name, flow in readers.items()
+                if flow in owned or (gm is lowest and flow not in routed)
+            }
+            _require_gm_action_prompts(gm, served)
+
+
+def _acts_in_custom_text(gm_params: Mapping[str, Any]) -> bool:
+    return (
+        "components" in gm_params
+        and gm_params.get("action_mode") != "generic"
+        and gm_params.get("tool_calling_mode") not in {"single", "multi"}
     )
 
 
-# The built-in action-prompt params that give agents a prompt text.
-_PROMPT_TEXT_PARAMS = (
-    "action_prompt",
-    "action_prompt_template",
-    "agent_prompt_templates",
-    "flow_prompt_templates",
-)
+def _require_gm_action_prompts(gm: RuntimeSpec, readers: Mapping[str, str]) -> None:
+    """Every reader (name -> flow) gets prompt text from the component serving its flow."""
+    path = f"{gm.params.get('components_path', 'env.gm.components')}.action_prompt"
+    slot = _plain_mapping(gm.params["components"].get("action_prompt"))
+    slots = {"action_prompt": (path, slot)}
+    if getattr(load_attr(gm.class_path), "routes_flows", False):
+        nested = "instances" in slot
+        slots |= {
+            f"action_prompt__{name}": (
+                f"{path}.instances.{name}" if nested else f"{path}.{name}",
+                _plain_mapping(instance),
+            )
+            for name, instance in _slot_instances_cfg(slot).items()
+        }
+    flow_map = (
+        build_flow_to_component_map(
+            readers,
+            {role: {role: None} for role in COMPONENT_ROLES} | {"action_prompt": slots},
+            {"action_prompt": slot},
+        )
+        if len(slots) > 1
+        else {}
+    )
+    # The game master's template, compiled from the primary slot's params, replaces an
+    # instance's own ``action_prompt`` whenever it is non-empty (the action-count
+    # guidance alone makes it so); only the per-agent / per-flow templates win over it.
+    primary_text = str(_plain_mapping(slot.get("params")).get("action_prompt") or "").strip()
+    own_text_used = not str(gm.params.get("action_prompt_template") or "").strip()
+    for agent, flow in readers.items():
+        slot_path, served = slots[component_key(flow_map, flow=flow, role="action_prompt")]
+        problem = _missing_prompt(served, agent, flow, primary_text, own_text_used=own_text_used)
+        if problem:
+            raise ValueError(
+                f"{slot_path}: game master {gm.params.get('name')!r} acts in text (tool "
+                f"calling 'none') with action_mode 'custom', but agent {agent!r} (flow "
+                f"{flow!r}) {problem}, so it would never be shown which actions exist. "
+                f"Write one under {path}.params.action_prompt (or its flow_prompt_templates "
+                "/ agent_prompt_templates), or set action_mode: generic to show the "
+                "backend's action catalog."
+            )
+
+
+def _missing_prompt(
+    slot: Mapping[str, Any], agent: str, flow: str, primary_text: str, *, own_text_used: bool
+) -> str:
+    """Why ``agent`` gets no prompt text from ``slot`` ('' when it gets some)."""
+    if slot.get("class_path"):
+        return ""
+    params = _plain_mapping(slot.get("params"))
+    for key, templates in (
+        (agent, _plain_mapping(params.get("agent_prompt_templates"))),
+        (flow, _plain_mapping(params.get("flow_prompt_templates"))),
+    ):
+        if key in templates:
+            return "" if str(templates[key] or "").strip() else "has no action prompt"
+    own_text = str(params.get("action_prompt") or "").strip()
+    if primary_text or (own_text and own_text_used):
+        return ""
+    if own_text:
+        return (
+            "has no action prompt: this instance's own action_prompt is replaced by the game "
+            "master's template (compiled from the primary slot's params; put the text in "
+            "flow_prompt_templates instead)"
+        )
+    return "has no action prompt"
 
 
 def _build_action_prompt(
@@ -677,12 +758,6 @@ def build_game_masters(cfg: DictConfig) -> list[GameMasterConfig]:
             tool_calling_mode=eff_tool_calling_mode,
             resolve_class=resolve_class,
             resolve_path=str(spec["resolve_path"]),
-        )
-        _require_text_action_prompt(
-            action_mode=eff_action_mode,
-            tool_calling_mode=eff_tool_calling_mode,
-            slot=gm_components_cfg.get("action_prompt"),
-            path=str(spec["resolve_path"]).rsplit(".", 1)[0] + ".action_prompt",
         )
         action_prompt = _build_action_prompt(
             cfg,

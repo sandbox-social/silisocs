@@ -206,7 +206,11 @@ class _StubProbeRunner:
     def __init__(self) -> None:
         self.received_flows: list = []
 
-    def maybe_run(self, *, step, agents, worker_limit, agent_flows=None):
+    def anchors_in_use(self) -> set[str]:
+        return {"pre_step"}
+
+    def maybe_run(self, *, step, agents, worker_limit, agent_flows=None, anchor):
+        del anchor
         self.received_flows.append(agent_flows)
         return True, len(agents)
 
@@ -260,7 +264,7 @@ class _AnchorRecordingRunner:
     def anchors_in_use(self) -> set[str]:
         return set(self._anchors)
 
-    def maybe_run(self, *, step, agents, worker_limit, agent_flows=None, anchor="pre_step"):
+    def maybe_run(self, *, step, agents, worker_limit, agent_flows=None, anchor):
         del worker_limit, agent_flows
         self.calls.append((step, anchor))
         return True, len(agents)
@@ -287,20 +291,3 @@ def test_loop_fires_probe_anchors_in_order() -> None:
         (1, "post_step"),
         (1, "run_end"),
     ]
-
-
-def test_loop_legacy_runner_fires_pre_step_only() -> None:
-    from silisocs.simulation_engines.policies.loops import FixedStepsLoopStrategy
-
-    # A runner without anchors_in_use is pre_step-only and called without anchor.
-    runner = _StubProbeRunner()
-    FixedStepsLoopStrategy().run(
-        engine=_StubEngine(runner),
-        game_masters=[_GM({})],
-        agents=[_DummyAgent("Alice")],
-        max_steps=2,
-        start_step=0,
-        verbose=False,
-        checkpoint_callback=None,
-    )
-    assert runner.received_flows == [{}, {}]  # one pre_step call per step, no extras

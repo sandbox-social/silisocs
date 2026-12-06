@@ -252,10 +252,6 @@ ignore_imports = [
   # `NativeAgent.__init__` takes an `AgentInitializationContext`; the type lives
   # with the initializer that produces it.
   "silisocs.agents.native -> silisocs.initialization.context",
-  # Re-export of the moved Concordia prefab under its original public class_path
-  # (`silisocs.agents.concordia.ConcordiaAgent`), kept for existing configs and
-  # checkpoints. Nothing else in `agents` imports the adapter layer above it.
-  "silisocs.agents.concordia -> silisocs.adapters.concordia.prefab",
 ]
 
 # Scenario authoring/lookup is a CLI-and-content concern layered ON the runtime,

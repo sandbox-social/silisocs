@@ -197,7 +197,7 @@ def test_truncate_event_logs_covers_per_gm_logs(tmp_path):
     (per_gm / "exposure_events.jsonl").write_text(
         json.dumps({"episode": 0}) + "\n" + json.dumps({"episode": 3}) + "\n", encoding="utf-8"
     )
-    truncate_event_logs(tmp_path, before_episode=1)
+    truncate_event_logs(tmp_path, before_episode=1, archive=tmp_path / "archive")
     lines = (per_gm / "exposure_events.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["episode"] for line in lines] == [0]
 
@@ -212,7 +212,7 @@ def test_truncate_event_logs_covers_every_registered_stream(tmp_path, monkeypatc
             json.dumps({"episode": 0}) + "\n" + json.dumps({"episode": 2}) + "\n",
             encoding="utf-8",
         )
-    truncate_event_logs(tmp_path, before_episode=1)
+    truncate_event_logs(tmp_path, before_episode=1, archive=tmp_path / "archive")
     for name in ("custom_events.jsonl", "harness_events.jsonl"):
         lines = (tmp_path / name).read_text(encoding="utf-8").splitlines()
         assert [json.loads(line)["episode"] for line in lines] == [0]
@@ -226,7 +226,7 @@ def test_truncate_event_logs_survives_a_torn_last_line(tmp_path):
         encoding="utf-8",
     )
     with pytest.warns(UserWarning, match="torn last line"):
-        truncate_event_logs(tmp_path, before_episode=1)
+        truncate_event_logs(tmp_path, before_episode=1, archive=tmp_path / "archive")
     lines = (tmp_path / "action_events.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["episode"] for line in lines] == [0]
 
@@ -242,7 +242,7 @@ def test_truncate_event_logs_rejects_corruption_before_the_last_line(tmp_path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="action_events.jsonl"):
-        truncate_event_logs(tmp_path, before_episode=1)
+        truncate_event_logs(tmp_path, before_episode=1, archive=tmp_path / "archive")
 
 
 def _finished_run(run_dir: Path, *, num_steps: int, checkpoint_step: int) -> None:
@@ -274,3 +274,107 @@ def test_an_explicit_source_run_may_rewind_a_finished_run(tmp_path):
         config={"num_steps": 2, "seed": 1},
     )
     assert plan.start_step == 1
+
+
+def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _checkpoint(run_dir: Path, step: int) -> None:
+    checkpoints = run_dir / "checkpoints"
+    checkpoints.mkdir(exist_ok=True)
+    (checkpoints / f"step_{step}_checkpoint.json").write_text(
+        json.dumps({"step": step, "objects": {}}), encoding="utf-8"
+    )
+
+
+def _live(*steps: int) -> list[dict[str, Any]]:
+    return [{"id": f"r{at}", "at_step": at, "action": {"kind": "x"}} for at in steps]
+
+
+def _multi_gm_timeline(run_dir: Path, *, upto: int) -> None:
+    """A multi-GM run: per-GM action logs, a root probe log, prompts and a live record."""
+    _write_rows(run_dir / "gm_a" / "action_events.jsonl", [{"episode": e} for e in range(upto)])
+    _write_rows(run_dir / "gm_b" / "action_events.jsonl", [{"episode": 0}])  # loses nothing
+    _write_rows(run_dir / "probe_events.jsonl", [{"episode": e} for e in range(upto)])
+    _write_rows(run_dir / "prompts_and_responses.jsonl", [{"episode_idx": e} for e in range(upto)])
+    _write_rows(run_dir / "live_interventions.jsonl", _live(*range(upto)))
+
+
+def test_a_rewind_archives_exactly_what_it_removes(tmp_path):
+    from silisocs.evaluations.action_events import resolve_stream_files
+
+    _prior_run(tmp_path, config={"num_steps": 9, "seed": 1}, checkpoint_step=1)
+    _checkpoint(tmp_path, 3)
+    _multi_gm_timeline(tmp_path, upto=4)
+
+    archive = discard_abandoned_timeline(tmp_path, step=1)
+
+    assert archive is not None and archive.parent == tmp_path / "abandoned_timelines"
+    assert archive.name.startswith("step_1_")
+    # The working files hold the timeline before step 1; the archive what was removed.
+    assert _read_rows(tmp_path / "gm_a" / "action_events.jsonl") == [{"episode": 0}]
+    assert _read_rows(archive / "gm_a" / "action_events.jsonl") == [
+        {"episode": e} for e in (1, 2, 3)
+    ]
+    assert _read_rows(archive / "probe_events.jsonl") == [{"episode": e} for e in (1, 2, 3)]
+    assert _read_rows(archive / "prompts_and_responses.jsonl") == [
+        {"episode_idx": e} for e in (1, 2, 3)
+    ]
+    assert _read_rows(tmp_path / "live_interventions.jsonl") == _live(0)
+    assert _read_rows(archive / "live_interventions.jsonl") == _live(1, 2, 3)
+    # A file that lost no rows is not copied; later checkpoints move, not vanish.
+    assert not (archive / "gm_b").exists()
+    assert sorted(p.name for p in (tmp_path / "checkpoints").iterdir()) == [
+        "step_1_checkpoint.json"
+    ]
+    assert (archive / "checkpoints" / "step_3_checkpoint.json").is_file()
+    # Readers never take the archive for a game master's live stream.
+    assert resolve_stream_files(tmp_path, "action_events") == [
+        tmp_path / "gm_a" / "action_events.jsonl",
+        tmp_path / "gm_b" / "action_events.jsonl",
+    ]
+
+    # A second rewind makes a second archive and leaves the first one alone.
+    first = {p: p.read_bytes() for p in archive.rglob("*") if p.is_file()}
+    _checkpoint(tmp_path, 2)
+    _checkpoint(tmp_path, 5)
+    _multi_gm_timeline(tmp_path, upto=6)
+    second = discard_abandoned_timeline(tmp_path, step=2)
+    assert second is not None and second != archive
+    assert {p: p.read_bytes() for p in archive.rglob("*") if p.is_file()} == first
+    assert _read_rows(second / "live_interventions.jsonl") == _live(2, 3, 4, 5)
+    assert _read_rows(tmp_path / "live_interventions.jsonl") == _live(0, 1)
+
+
+def test_a_resume_from_the_latest_checkpoint_that_removes_nothing_archives_nothing(tmp_path):
+    _prior_run(tmp_path, config={"num_steps": 9, "seed": 1}, checkpoint_step=2)
+    _multi_gm_timeline(tmp_path, upto=2)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    assert discard_abandoned_timeline(tmp_path, step=2) is None
+
+    assert not (tmp_path / "abandoned_timelines").exists()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_a_crash_resume_archives_the_partial_step_but_keeps_its_live_record(tmp_path):
+    """Resuming from the latest checkpoint re-runs the step the run died in: its
+    partial log rows are archived, and the live interventions applied at it stay in
+    the record (they fire again in the re-run; a request recorded but not yet
+    removed from the inbox is applied from the record, never lost).
+    """
+    _prior_run(tmp_path, config={"num_steps": 9, "seed": 1}, checkpoint_step=2)
+    _multi_gm_timeline(tmp_path, upto=3)
+
+    archive = discard_abandoned_timeline(tmp_path, step=2)
+
+    assert archive is not None
+    assert _read_rows(archive / "gm_a" / "action_events.jsonl") == [{"episode": 2}]
+    assert _read_rows(tmp_path / "live_interventions.jsonl") == _live(0, 1, 2)
+    assert not (archive / "live_interventions.jsonl").exists()

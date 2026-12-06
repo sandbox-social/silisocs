@@ -30,18 +30,6 @@ __all__ = [
     "build_game_master_initializer_strategy",
 ]
 
-_REMOVED_BUILDER = (
-    "build_game_master_initializer was removed: a GM initializer is built by the game "
-    "master's `initialize` component slot (env.gm.components.initialize; builder: "
-    'silisocs.environments.gm.components.factory.build_component("initialize", ...)).'
-)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "build_game_master_initializer":
-        raise AttributeError(_REMOVED_BUILDER)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 class GameMasterInitializerStrategy:
     """Engine-level game-master initialization phase strategy."""

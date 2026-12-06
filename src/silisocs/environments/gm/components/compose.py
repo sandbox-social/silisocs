@@ -152,9 +152,7 @@ class ComposedInitialize(ComposedComponent, InitializeComponent):
     def initialize(self, *, agents: Sequence[Any], gm_context: Any, context: Any) -> None:
         for name, part in zip(self.part_backends, self.parts, strict=True):
             part_context = (
-                dataclasses.replace(
-                    gm_context, backend=getattr(gm_context.backend, "backends", {})[name]
-                )
+                dataclasses.replace(gm_context, backend=gm_context.backend.backends[name])
                 if name
                 else context_for(part, gm_context)
             )
@@ -175,13 +173,11 @@ class ComposedObservation(ComposedComponent, ObservationComponent):
         backend: Any | None = None,
         agent_flow_tags: Mapping[str, str] | None = None,
         episode_observation_flows: Sequence[str] | None = None,
-        episode_observation_flow: str | None = None,
     ) -> None:
         super().__init__(
             backend=backend,
             agent_flow_tags=agent_flow_tags,
             episode_observation_flows=episode_observation_flows,
-            episode_observation_flow=episode_observation_flow,
         )
         self._set_parts(parts)
         self.read_only = all(getattr(part, "read_only", False) for part in self.parts)

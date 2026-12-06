@@ -26,10 +26,7 @@ class EchoChamberObservation(ObservationComponent):
 
     def make_observation(self, agent_name: str) -> str:
         name = str(agent_name or "").strip()
-        # The base engine syncs the current step onto the app action logger.
-        engine_episode = int(
-            getattr(getattr(self._backend, "action_logger", None), "episode_idx", 0)
-        )
+        engine_episode = self._backend.current_episode()
         replication_episode = max(0, engine_episode - 1)
         if not hasattr(self._backend, "echo_observation_for"):
             raise TypeError("EchoChamberObservation requires an app with echo_observation_for().")

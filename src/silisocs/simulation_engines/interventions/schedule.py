@@ -82,6 +82,9 @@ class _Action:
     handler: InterventionHandler
     config: Mapping[str, Any]
     where: str = "interventions"
+    # The id of the live intervention this action replays from the run's record
+    # (None for a configured one): checked when it fires, and refused softly.
+    live_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -188,12 +191,14 @@ class InterventionSchedule:
 
         Call before :meth:`prepare`, so a resume replays them like configured ones:
         each at its recorded step, after the configured actions of that step, in
-        the order they were applied.
+        the order they were applied. Unlike a configured one, a recorded action is
+        checked when it fires, as its request was, and one the re-run refuses is
+        rejected like a request (:meth:`_refire`), never failing the run.
         """
         self._output_dir = Path(output_dir)
         for row in read_live_interventions(self._output_dir):
-            where = f"live intervention {row.get('id')}"
-            self._add_live(int(row["at_step"]), _parse_action(row["action"], where=where))
+            action = _parse_action(row["action"], where=f"live intervention {row.get('id')}")
+            self._add_live(int(row["at_step"]), replace(action, live_id=str(row.get("id"))))
 
     def take_requests(
         self, output_dir: str | Path, *, emit: Callable[..., None] | None = None
@@ -221,7 +226,7 @@ class InterventionSchedule:
                     _reject(
                         emit,
                         request,
-                        path,
+                        path.stem,
                         step=None,
                         reason="the run restarted before applying it",
                     )
@@ -237,7 +242,7 @@ class InterventionSchedule:
             return
         for path in _pending_requests(self._output_dir / INTERVENTION_INBOX):
             reason = "the run ended before applying it"
-            _reject(emit, _read_request(path), path, step=None, reason=reason)
+            _reject(emit, _read_request(path), path.stem, step=None, reason=reason)
             path.unlink(missing_ok=True)
 
     def _add_live(self, at_step: int, action: _Action) -> None:
@@ -313,7 +318,8 @@ class InterventionSchedule:
         each handler's ``check`` refuses (a retune no component takes, a value it
         refuses); an account name no agent has is warned about, as is an
         ``at_step`` past the run's horizon, since it legitimately never fires in a
-        shorter (e.g. branched) run.
+        shorter (e.g. branched) run. A live intervention replayed from the run's
+        record is not checked here but when it fires, as its request was.
         """
         roster = {str(name) for name in agent_names}
         live = InterventionContext(
@@ -334,6 +340,9 @@ class InterventionSchedule:
                 )
             for action in intervention.actions:
                 where = f"intervention {action.handler.kind!r} at step {intervention.at_step}"
+                if action.live_id is not None:  # checked when it fires (_refire)
+                    _check_on_live_run(action, live, rebuilt, where=where, check=False)
+                    continue
                 for key in action.handler.agent_keys:
                     unknown = _names_outside(action.config.get(key), roster)
                     if unknown:
@@ -404,7 +413,7 @@ class InterventionSchedule:
                 )
                 action.handler.apply(action.config, ctx)
             except _REFUSALS as exc:
-                _reject(emit, request, path, step=step, reason=str(exc))
+                _reject(emit, request, path.stem, step=step, reason=str(exc))
             else:
                 append_live_intervention(
                     self._output_dir,
@@ -415,7 +424,7 @@ class InterventionSchedule:
                         "applied_at": datetime.now(UTC).isoformat(),
                     },
                 )
-                self._add_live(step, action)
+                self._add_live(step, replace(action, live_id=str(request["id"])))
                 self._record(step=step, kind=action.handler.kind, replayed=False, live=True)
                 if callable(emit):
                     emit(
@@ -439,17 +448,57 @@ class InterventionSchedule:
         if not request.get("id"):
             raise ValueError("unreadable request (expected JSON with an 'id' and an 'action').")
         action = _parse_action(request.get("action"), where=f"live intervention {request['id']}")
+        self._check_action(
+            action, step=step, engine=engine, game_masters=game_masters, agents=agents
+        )
+        return action
+
+    def _check_action(
+        self,
+        action: _Action,
+        *,
+        step: int,
+        engine: Any,
+        game_masters: Sequence[Any],
+        agents: Sequence[Any],
+    ) -> None:
+        """Run every check a scheduled action gets on one live action, at ``step``."""
         action.handler.validate(
             action.config, gm_names={str(gm.name) for gm in game_masters}, flow_names=()
         )
-        InterventionSchedule([_Intervention(step, [action])], self._sim_roles).validate_targets(
+        checked = replace(action, live_id=None)
+        InterventionSchedule([_Intervention(step, [checked])], self._sim_roles).validate_targets(
             agent_names=[agent.name for agent in agents],
             max_steps=step + 1,
             game_masters=game_masters,
             engine=engine,
             agents=agents,
         )
-        return action
+
+    def _refire(self, action: _Action, ctx: InterventionContext) -> bool:
+        """Apply a recorded live action again; one the re-run refuses is rejected, not fatal.
+
+        It was the operator's command for this step in an earlier attempt; the re-run
+        may not hold what it named (a post the re-run never made), so it gets a
+        request's verdict: an ``intervention_rejected`` run event and the
+        ``live_interventions_rejected`` counter. The record keeps the row.
+        """
+        try:
+            self._check_action(
+                action,
+                step=ctx.step,
+                engine=ctx.engine,
+                game_masters=ctx.game_masters,
+                agents=ctx.agents,
+            )
+            action.handler.apply(action.config, ctx)
+        except _REFUSALS as exc:
+            emit = getattr(getattr(ctx.engine, "run_event_log", None), "emit", None)
+            request = {"id": action.live_id, "action": action.config}
+            reason = f"recorded live intervention could not be re-applied: {exc}"
+            _reject(emit, request, str(action.live_id), step=ctx.step, reason=reason)
+            return False
+        return True
 
     def replay_persistent(
         self, *, start_step: int, engine: Any, game_masters: Sequence[Any], agents: Sequence[Any]
@@ -496,7 +545,11 @@ class InterventionSchedule:
             for action in intervention.actions:
                 if persistent_only and not action.handler.persistent:
                     continue
-                action.handler.apply(action.config, replace(ctx, config_path=action.where))
+                action_ctx = replace(ctx, config_path=action.where)
+                if action.live_id is None:
+                    action.handler.apply(action.config, action_ctx)
+                elif not self._refire(action, action_ctx):
+                    continue
                 self._record(step=intervention.at_step, kind=action.handler.kind, replayed=replayed)
 
     def _record(self, *, step: int, kind: str, replayed: bool, live: bool = False) -> None:
@@ -545,19 +598,20 @@ def _read_request(path: Path) -> dict[str, Any]:
 def _reject(
     emit: Callable[..., None] | None,
     request: Mapping[str, Any],
-    path: Path,
+    name: str,
     *,
     step: int | None,
     reason: str,
 ) -> None:
+    """Report a refused live intervention ``name`` (its request file's stem, or its id)."""
     action = request.get("action")
     kind = str(action.get("kind") or "") if isinstance(action, Mapping) else ""
-    logger.warning("live intervention %s refused: %s", path.name, reason)
+    logger.warning("live intervention %s refused: %s", name, reason)
     SimMetricsCollector.get().increment_counter(LIVE_REJECTED_COUNTER)
     if callable(emit):
         emit(
             "intervention_rejected",
-            id=str(request.get("id") or path.stem),
+            id=str(request.get("id") or name),
             step=step,
             action_kind=kind,
             reason=reason,
@@ -577,16 +631,22 @@ def validate_intervention_action(
 
 
 def _check_on_live_run(
-    action: _Action, ctx: InterventionContext, rebuilt: set[str], *, where: str
+    action: _Action,
+    ctx: InterventionContext,
+    rebuilt: set[str],
+    *,
+    where: str,
+    check: bool = True,
 ) -> None:
     """Run the handler's ``check``, unless an earlier action may have rebuilt its game master.
 
     A game master named in ``rebuilt`` had its components swapped by an earlier
     action, so what the check would ask may not exist yet; it is checked at fire time.
+    ``check=False`` only notes what the action rebuilds (it is checked when it fires).
     """
     gms = ctx.game_masters
     target = str(action.config.get("gm") or (gms[0].name if len(gms) == 1 else ""))
-    if gms and target not in rebuilt:
+    if check and gms and target not in rebuilt:
         try:
             action.handler.check(action.config, ctx)
         except ValueError as exc:

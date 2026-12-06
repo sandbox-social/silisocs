@@ -139,8 +139,13 @@ def _gm_components(env: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]
 _LIFECYCLE_ROLES = ("initialize", "observe", "update")
 
 
-def _is_generated_compose(slot: Any) -> bool:
-    """True only for a per-backend compose this composer wrote itself."""
+def _backend_parts(slot: Any) -> list[dict[str, Any]] | None:
+    """The parts of a compose shaped like this composer's, else ``None``.
+
+    That shape is the exact slot keys the composer writes and one part per
+    distinct backend name; a part naming no backend (it runs on all of them) or a
+    backend twice means the slot was written by hand.
+    """
     if not (
         isinstance(slot, dict)
         and set(slot) == {"built_in", "class_path", "params"}
@@ -150,31 +155,77 @@ def _is_generated_compose(slot: Any) -> bool:
         and set(slot["params"]) == {"parts"}
         and isinstance(slot["params"]["parts"], list)
     ):
-        return False
-    return all(
-        isinstance(part, dict)
-        and set(part) <= {"backend", "built_in", "params"}
-        and part.get("built_in", "")
-        in {"", *(_packaged_env_component(role).get("built_in") for role in _LIFECYCLE_ROLES)}
-        for part in slot["params"]["parts"]
-    )
+        return None
+    parts = slot["params"]["parts"]
+    names = [part.get("backend") if isinstance(part, dict) else None for part in parts]
+    if not all(isinstance(name, str) and name for name in names) or len(set(names)) < len(names):
+        return None
+    return parts
 
 
-def _is_generated(slot: Any) -> bool:
-    return _is_generated_component_slot(slot) or _is_generated_compose(slot)
+def _is_default_part(role: str, part: dict[str, Any]) -> bool:
+    """True for a part exactly as this composer writes it, for any backend class."""
+    name = part["backend"]
+    social = _social_part(role, name, recsys=False)
+    return part in ({"backend": name}, social, _social_part(role, name, recsys=True))
 
 
-def _social_part(role: str, name: str, cls: Any) -> dict[str, Any]:
-    """A social backend's compose part for ``role``: the default env group's slot."""
+def _is_generated_compose(slot: Any, role: str) -> bool:
+    """True only for a per-backend compose whose every part is the composer's own."""
+    parts = _backend_parts(slot)
+    return parts is not None and all(_is_default_part(role, part) for part in parts)
+
+
+def _is_generated(slot: Any, role: str) -> bool:
+    return _is_generated_component_slot(slot) or _is_generated_compose(slot, role)
+
+
+def _social_part(role: str, name: str, *, recsys: bool) -> dict[str, Any]:
+    """A social backend's compose part for ``role``: the default env group's slot.
+
+    ``recsys`` says whether the backend supports the default env group's
+    recommender, which the update part then names.
+    """
     base = _packaged_env_component(role)
     part: dict[str, Any] = {"backend": name, "built_in": base.get("built_in")}
     params = dict(base.get("params") or {})
     if role == "initialize" and params.get("graph"):
         part["params"] = {"graph": params["graph"]}
-    recsys = params.get("default_recsys_type") if role == "update" else None
-    if recsys and recsys in cls.supported_recsys_types():
-        part["params"] = {"default_recsys_type": recsys}
+    default_recsys = params.get("default_recsys_type") if role == "update" else None
+    if default_recsys and recsys:
+        part["params"] = {"default_recsys_type": default_recsys}
     return part
+
+
+def _member_part(role: str, name: str, cls: Any) -> dict[str, Any]:
+    """The part this composer writes for backend ``name`` (class ``cls``) in ``role``."""
+    from silisocs.environments.backends.social.app import SocialBackendApp  # noqa: PLC0415
+
+    if cls is None or not issubclass(cls, SocialBackendApp):
+        return {"backend": name}
+    recsys = (_packaged_env_component("update").get("params") or {}).get("default_recsys_type")
+    return _social_part(role, name, recsys=bool(recsys) and recsys in cls.supported_recsys_types())
+
+
+def _lifecycle_slot(
+    role: str, existing: Any, members: list[tuple[str, str, Any]], neutral: dict[str, Any]
+) -> dict[str, Any]:
+    """The ``role`` slot reaching every member, merged by backend name with ``existing``.
+
+    A part the user changed (anything but exactly what this composer writes) is
+    kept as it is, in its place; a removed backend's part goes, a new backend's is
+    appended, and a composer default is rewritten for the member's current class.
+    Without hand-set parts and without a social member, the neutral default fits.
+    """
+    fresh = {name: _member_part(role, name, cls) for name, _, cls in members}
+    current = [part for part in _backend_parts(existing) or [] if part["backend"] in fresh]
+    kept = {part["backend"]: part for part in current if not _is_default_part(role, part)}
+    order = [part["backend"] for part in current]
+    order += [name for name in fresh if name not in order]
+    parts = [kept.get(name, fresh[name]) for name in order]
+    if all(part == {"backend": part["backend"]} for part in parts):
+        return neutral
+    return {"built_in": "compose", "class_path": None, "params": {"parts": parts}}
 
 
 def _packaged_env_component(role: str) -> dict[str, Any]:
@@ -196,7 +247,7 @@ def _reclaim_generated_components(gm: dict[str, Any], components: dict[str, Any]
     this composer previously wrote, never a user-authored slot.
     """
     for role in _generic_components_block(None):
-        if _is_generated(components.get(role)):
+        if _is_generated(components.get(role), role):
             components.pop(role, None)
     if not components:
         gm.pop("components", None)
@@ -208,16 +259,33 @@ def _fill_generic_components(
     touched: set[str],
 ) -> None:
     """Give a non-social backend the generic components and ``generic`` action mode."""
-    sim_file, sim, tool_calling = _sim_tool_calling(documents)
+    _, sim, tool_calling = _sim_tool_calling(documents)
     # Fill only slots that are absent or hold our own prior generic block;
     # never overwrite a slot the user customized with params or a class_path.
     for role, slot in _generic_components_block(tool_calling).items():
-        if role not in components or _is_generated(components.get(role)):
+        if role not in components or _is_generated(components.get(role), role):
             components[role] = slot
     # The social group's prompt text is written for a timeline; a generic
     # backend describes itself through its own action catalog instead (and the
     # resolve chosen above is the generic-mode one).
-    if isinstance(sim, dict):
+    # Here the composer replaced the social prompt component itself, so the
+    # social group's mode goes with it.
+    if isinstance(sim, dict) and sim.get("action_mode") != "generic":
+        sim["action_mode"] = "generic"
+        touched.add(_group_file("sim", list(documents)) or "sim.yaml")
+
+
+def _default_action_mode(documents: dict[str, Any], touched: set[str]) -> None:
+    """Write ``action_mode: generic`` unless the draft sets an action mode itself.
+
+    For a list of backends: an explicit value is the author's, and one a game
+    master cannot run with is for preflight / the runtime to report.
+    """
+    sim_file = _group_file("sim", list(documents)) or "sim.yaml"
+    sim = documents.get(sim_file)
+    if not isinstance(sim, dict):
+        sim = documents[sim_file] = {}
+    if sim.get("action_mode") in (None, ""):
         sim["action_mode"] = "generic"
         touched.add(sim_file)
 
@@ -250,9 +318,10 @@ def _apply_backends_component_defaults(documents: dict[str, Any], touched: set[s
     part per backend — a social backend its social built-in, any other its own
     hooks; without one, each gets its backend-neutral default. ``env.gm.backend`` is
     cleared, and emptying ``env.gm.backends`` restores the single backend. Like a
-    backend-type edit, only slots this composer wrote (or inherited ones) change.
+    backend-type edit, only slots this composer wrote (or inherited ones) change;
+    in a per-backend compose that is merged by backend name, so a part the user
+    changed survives an edit of the list (see :func:`_lifecycle_slot`).
     """
-    from silisocs.environments.backends.social.app import SocialBackendApp  # noqa: PLC0415
     from silisocs.studio.form_providers import configured_backends  # noqa: PLC0415
 
     env_file = _group_file("env", list(documents)) or "env.yaml"
@@ -273,32 +342,18 @@ def _apply_backends_component_defaults(documents: dict[str, Any], touched: set[s
         name: yaml.safe_dump(document, sort_keys=False) for name, document in documents.items()
     }
     members = configured_backends(files)
-    social = {
-        name: cls
-        for name, _, cls in members
-        if cls is not None and issubclass(cls, SocialBackendApp)
-    }
-    sim_file, sim, tool_calling = _sim_tool_calling(documents)
+    _, _, tool_calling = _sim_tool_calling(documents)
     for role, neutral in _generic_components_block(tool_calling).items():
-        if role in components and not _is_generated(components[role]):
-            continue
-        components[role] = neutral
-        if role in _LIFECYCLE_ROLES and social:
-            parts = [
-                _social_part(role, name, social[name]) if name in social else {"backend": name}
-                for name, _, _ in members
-            ]
-            components[role] = {
-                "built_in": "compose",
-                "class_path": None,
-                "params": {"parts": parts},
-            }
+        existing, lifecycle = components.get(role), role in _LIFECYCLE_ROLES
+        if lifecycle and _backend_parts(existing) is not None:
+            components[role] = _lifecycle_slot(role, existing, members, neutral)
+        elif role not in components or _is_generated_component_slot(existing):
+            components[role] = (
+                _lifecycle_slot(role, None, members, neutral) if lifecycle else neutral
+            )
     # No social prompt fits several backends: they describe themselves (the
     # generic catalog in text; the tool schemas with tool calling).
-    if not isinstance(sim, dict):
-        sim = documents[sim_file] = {}
-    sim["action_mode"] = "generic"
-    touched.add(sim_file)
+    _default_action_mode(documents, touched)
 
 
 def _apply_backend_component_defaults(documents: dict[str, Any], touched: set[str]) -> None:

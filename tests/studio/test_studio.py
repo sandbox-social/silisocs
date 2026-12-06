@@ -10,8 +10,8 @@ pytest.importorskip("fastapi")
 
 from silisocs.design.tokens import ACCENT
 from silisocs.studio.app import create_app
-from silisocs.studio.forms import ScenarioRepository
 from silisocs.studio.jobs import Job
+from silisocs.studio.scenario_repository import ScenarioRepository
 from tests.studio._client import studio_client
 
 

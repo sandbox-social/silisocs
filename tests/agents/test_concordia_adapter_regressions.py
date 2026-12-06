@@ -77,11 +77,9 @@ def test_prompt_braces_survive_concordia_formatting() -> None:
     assert spec.call_to_action.format(name="Alice") == 'Alice, reply as {"action": "post"}'
 
 
-def test_original_prefab_class_path_still_resolves_to_the_moved_prefab() -> None:
+def test_prefab_declares_concordia_compat() -> None:
     from silisocs.adapters.concordia.prefab import ConcordiaAgent
-    from silisocs.runtime.class_loading import load_attr
 
-    assert load_attr("silisocs.agents.concordia.ConcordiaAgent") is ConcordiaAgent
     assert ConcordiaAgent.silisocs_compat == "concordia"  # the capability assembly reads
 
 

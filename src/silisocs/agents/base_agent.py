@@ -42,6 +42,10 @@ class Agent(ABC):
     # observation. Every game master serves that observation to an acting agent
     # declaring it, whatever observe component is configured for its flow.
     wants_episode_observation: ClassVar[bool] = False
+    # Declared capability: this agent reads the action prompt's text to learn which
+    # actions exist. An agent that never does (a scripted plan) declares False, so a
+    # text-mode game master need not carry a prompt for it.
+    reads_action_prompt: ClassVar[bool] = True
 
     def __init__(self, model: LanguageModel) -> None:
         """Store the language model used by this agent."""

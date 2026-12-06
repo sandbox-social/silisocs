@@ -400,7 +400,7 @@ def test_binding_studio_does_not_import_the_composer_engine_tree(tmp_path):
     turn/participation policies, so it imports the engine — the single largest
     block of module loads at startup, and the one that matters most exactly
     where startup is slow (a networked filesystem). It is warmed on a thread
-    instead (through the ``silisocs.studio.forms`` aggregate), so this asserts
+    instead, so this asserts
     the bind path itself stays clear of it — in a subprocess, because the rest
     of the suite has long since imported everything.
 
@@ -417,7 +417,7 @@ from silisocs.studio.app import StudioWarmup, create_app
 
 StudioWarmup.start = lambda self: None  # measure the bind path, not the warm-up
 create_app({str(tmp_path)!r}, state_dir={str(tmp_path / "state")!r}, repo_root={str(tmp_path)!r})
-engine_tree = ("silisocs.studio.forms", "silisocs.studio.preflight", "omegaconf", "antlr4")
+engine_tree = ("silisocs.studio.preflight", "omegaconf", "antlr4")
 deferred = [name for name in engine_tree if name in sys.modules]
 assert not deferred, deferred
 """

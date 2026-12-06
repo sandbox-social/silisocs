@@ -529,28 +529,6 @@ class TwitterLikeApp(PlatformBackedSocialApp):
     # ================================================================ #
 
     @app_action
-    def unlike_post(self, agent_name: str, post_id: int) -> str | ActionResult:
-        """Remove a like from a previously liked post.
-
-        Args:
-            agent_name: The full display name of the user removing the like.
-            post_id: The ID of the post to unlike.
-        """
-        actor_display_name = str(agent_name)
-        username = self._get_username(agent_name)
-        result = self._platform.unlike_post(username, post_id)
-        msg = f"{actor_display_name} {'unliked' if result else 'could not unlike'} post {post_id}."
-        self._print(msg, emoji="🚫❤️")
-        if not result:
-            return ActionResult(msg, committed=False)
-        self._log_action_event(
-            source_user=actor_display_name,
-            label="unlike_post",
-            data={"post_id": str(post_id)},
-        )
-        return msg
-
-    @app_action
     def dislike_post(self, agent_name: str, post_id: int) -> str | ActionResult:
         """Dislike (downvote) a post.
 

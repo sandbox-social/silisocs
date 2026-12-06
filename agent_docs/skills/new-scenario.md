@@ -99,7 +99,7 @@ Assess each role against the supported agent classes:
 |---|---|---|
 | **NativeAgent** | `silisocs.agents.native.NativeAgent` | Any native agent that thinks, forms opinions, posts, reacts, follows — driven by an LLM using persona + goal + memory |
 | **FixedAgent** | `silisocs.agents.fixed.FixedAgent` | Scripted/deterministic agents: news bots, automated accounts, agents with a fixed posting schedule |
-| **ConcordiaAgent** | `silisocs.adapters.concordia.prefab.ConcordiaAgent` with `compat: concordia` (the class declares `compat`; the old `silisocs.agents.concordia` path re-exports it) | Explicit compatibility for older Concordia-style scenario agents |
+| **ConcordiaAgent** | `silisocs.adapters.concordia.prefab.ConcordiaAgent` with `compat: concordia` (the class declares `compat`) | Explicit compatibility for older Concordia-style scenario agents |
 
 For each role the user describes:
 - If it maps cleanly to an existing class: confirm which one and why.
@@ -291,9 +291,7 @@ deliberate, and the alternatives fail at build):
   `timeline_mode` set, so every agent sees a timeline. If you add a fixed or
   pre-scripted flow (e.g. `fixed_pre`) that should see only `EPISODE: <n>`, list it
   explicitly: `episode_observation_flows: [fixed_pre]` — a **plural list**, accepted
-  by every observe component. Nothing injects `fixed_pre` for you any more. The
-  singular `episode_observation_flow` is a deprecated alias (it warns); do not
-  write it.
+  by every observe component. Nothing injects `fixed_pre` for you any more.
 - `sim.yaml` sets `action_mode: generic` with `tool_calling.mode: multi`, and
   `env.yaml` pairs it with the `tool_calling` resolve component.
 

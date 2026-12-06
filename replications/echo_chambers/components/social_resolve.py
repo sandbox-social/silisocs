@@ -72,7 +72,7 @@ class EchoSocialToolResolve(ToolCallingResolveComponent):
 
         terminal_probe = _terminal_probe_payload(action_text)
         if terminal_probe is not None:
-            episode = int(getattr(getattr(self.backend, "action_logger", None), "episode_idx", 0))
+            episode = self.backend.current_episode()
             replication_episode = max(0, episode - 1)
             update = self._update_from_reported_belief(
                 agent_name=active_agent,
@@ -91,7 +91,7 @@ class EchoSocialToolResolve(ToolCallingResolveComponent):
 
         social_result = self.resolve(active_agent=active_agent, action=action)
         if self._probe_belief:
-            episode = int(getattr(getattr(self.backend, "action_logger", None), "episode_idx", 0))
+            episode = self.backend.current_episode()
             replication_episode = max(0, episode - 1)
             update = self._agent_reported_update(
                 agent_name=active_agent,

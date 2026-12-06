@@ -219,17 +219,3 @@ def execute_tool_calls(
         attempted=len(plans),
         finished=any(is_finish_token(name) for name, _ in tool_calls),
     )
-
-
-# Moved to the social layer (the ACTION TYPE format is the social custom mode).
-_MOVED_TO_SOCIAL = frozenset({"ParsedActionResolveComponent", "find_and_parse_action_data"})
-
-
-def __getattr__(name: str) -> Any:
-    if name in _MOVED_TO_SOCIAL:
-        raise AttributeError(
-            f"{__name__}.{name} moved to "
-            f"silisocs.environments.gm.components.social_media.resolve.{name}; "
-            "update the import or class_path (built_in: parsed_action is unchanged)."
-        )
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

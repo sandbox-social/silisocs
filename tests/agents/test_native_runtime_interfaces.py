@@ -197,8 +197,8 @@ def test_native_agent_set_state_caps_restored_memory() -> None:
         memory_history=5,
     )
 
-    # Simulate a checkpoint from an older, uncapped run.
-    entity.set_state({"memory_text": [f"old {i}" for i in range(100)]})
+    # Simulate a checkpoint from an uncapped run.
+    entity.set_state({"memory": {"memories": [f"old {i}" for i in range(100)]}})
 
     memories = entity.get_all_memories_as_text()
     assert len(memories) == 5

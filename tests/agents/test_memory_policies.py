@@ -269,13 +269,6 @@ def test_native_agent_uses_injected_memory_policy() -> None:
     assert "hello" in agent._context()
 
 
-def test_native_agent_legacy_memory_text_state_restores() -> None:
-    agent = NativeAgent(name="A", model=NoLanguageModel(), memory_history=5)
-    agent.set_state({"memory_text": [f"old {i}" for i in range(100)]})
-    memories = agent.get_all_memories_as_text()
-    assert len(memories) == 5 and memories[0] == "old 95"
-
-
 def test_native_agent_new_state_round_trip() -> None:
     agent = NativeAgent(name="A", model=NoLanguageModel(), observation_history=1)
     for text in ("x", "y", "z"):

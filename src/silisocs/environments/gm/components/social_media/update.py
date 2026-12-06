@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.environments.backends.social.app import SocialBackendApp
 from silisocs.environments.gm.components.base import UpdateComponent
@@ -65,7 +65,7 @@ class SocialRecommendationUpdateComponent(UpdateComponent):
     component instances and route them from the game master.
     """
 
-    required_backend = SocialBackendApp
+    required_backend: ClassVar[type | None] = SocialBackendApp
 
     # Mid-run tunable via the generic set_component_params intervention:
     # recsys_type goes through set_recsys_type below; the rest are plain

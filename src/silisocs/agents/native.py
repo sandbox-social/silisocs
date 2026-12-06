@@ -132,6 +132,3 @@ class NativeAgent(Agent):
         self._observations.restore(state.get("observations", ()))
         if "memory" in state:
             self._memory.set_state(state["memory"])
-        elif "memory_text" in state:
-            # Legacy checkpoint (pre-memory-slot): raw memory list.
-            self._memory.set_state({"memories": text_items(state["memory_text"])})

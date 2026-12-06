@@ -379,8 +379,7 @@ config keeps its behavior.
   `verb_needs_target()` and `post_action()` from that table. A backend that
   overrode `parse_and_resolve_action` keeps working but should declare its verbs
   instead. `ParsedActionResolveComponent` / `find_and_parse_action_data` moved to
-  `silisocs.environments.gm.components.social_media.resolve` (the old import raises
-  naming the new path) and require a social backend; an omitted `resolve` slot in
+  `silisocs.environments.gm.components.social_media.resolve` and require a social backend; an omitted `resolve` slot in
   custom mode on a non-social backend now picks `generic_action`. Custom verbs
   honour `enabled_actions` / `excluded_actions`.
 - **Recommender capability is declared by the backend (BREAKING for custom
@@ -541,9 +540,8 @@ config keeps its behavior.
 - **`episode_only` with no flows serves everyone routed to it.** It used to
   default to the `fixed_pre` flow and hand every other agent an empty string; now
   every agent routed to it sees `EPISODE: <n>`, and `episode_observation_flows`
-  narrows that to the listed flows. The singular `episode_observation_flow` is a
-  deprecated alias on every observe component (a `DeprecationWarning`); write the
-  plural list.
+  narrows that to the listed flows. The singular `episode_observation_flow` is gone
+  (an unknown param at build); write the plural list.
 - **Backend observe params are declared by the backend.**
   `AppObservationComponent(observation_params=...)` raises a migration
   `TypeError`: put the params directly in the slot's `params` (e.g. `limit: 5`).
@@ -611,7 +609,8 @@ config keeps its behavior.
   `create_tweet`.
 - **Component capabilities are declared flags.** Declare
   `required_backend = SocialBackendApp` instead of `requires_social_backend = True`
-  (still honoured, with a `DeprecationWarning`); a custom resolver that reads
+  (the old flag is gone and no longer read; `required_backend = None` opts a
+  subclass of a social component out); a custom resolver that reads
   `OutputType.TOOL_CALLS` declares `consumes_tool_calls = True` (custom `class_path`
   resolves are now validated against `sim.tool_calling.mode`); a custom turn
   policy that ends turns on FINISHED declares `uses_finish_action = True`.
@@ -622,7 +621,7 @@ config keeps its behavior.
   is gone); tool calls use the args as given. `FixedActionBuilder.
   normalize_fixed_action_plan` moved to `silisocs.agents.fixed.plan_from_action_list`.
 - **Concordia prefab path.** `silisocs.agents.concordia.ConcordiaAgent` moved to
-  `silisocs.adapters.concordia.prefab.ConcordiaAgent` (the old path re-exports it), which declares `silisocs_compat = "concordia"`.
+  `silisocs.adapters.concordia.prefab.ConcordiaAgent` (the old path is gone), which declares `silisocs_compat = "concordia"`.
   A Concordia result that names an invalid choice or no number now raises instead
   of silently becoming free text. `get_last_log()` was removed from the native,
   fixed and Concordia agents (nothing read it).
@@ -850,6 +849,20 @@ config keeps its behavior.
 
 ### Framework clean-up
 
+- **Old names are gone.** Import from the new homes: `silisocs.adapters.concordia.prefab`
+  (not `silisocs.agents.concordia`), `silisocs.runtime.io.json_safe` (not
+  `runtime.checkpointing.serialization`), `silisocs.studio.form_schema` /
+  `form_providers` / `compose` / `preflight` (not `studio.forms`),
+  `gm.components.social_media.resolve` for the parsed-action resolver, and
+  `evaluation_presets()` (not `BUILTIN_EVAL_PRESETS`).
+- **A study file is `study.yaml`.** The `study.yml` fallback is removed.
+- **Twitter has one unlike action, `unlike_tweet`.** The duplicate `unlike_post`
+  action is removed; the logged label stays `unlike`, and old logs that name
+  `unlike_post` still replay.
+- **A custom probe runner provides `anchors_in_use()` and takes `anchor=`** in
+  `deploy`; runners without them are no longer adapted.
+- **Run manifests name each game master's database.** A run recorded before the
+  manifest carried it no longer has one guessed from the file layout.
 - **No flow name is special to the engine.** The engine's built-in step
   strategies no longer default `flow_order` to `[fixed_pre, default]`; the packaged
   `sim/base.yaml` declares that prefix as config. A scenario composing the packaged

@@ -42,7 +42,7 @@ from silisocs.evaluations.probes.types import (
     registered_probe_class,
 )
 from silisocs.evaluations.run_artifact import load_run
-from silisocs.studies.evaluation_presets import BUILTIN_EVAL_PRESETS
+from silisocs.studies.evaluation_presets import EVAL_PRESETS
 from tests.evaluations._runs import index_run
 
 
@@ -212,12 +212,12 @@ def test_modes_presets_and_plotters_are_generated_from_the_kinds() -> None:
     assert set(_KIND_HANDLERS) == set(PROBE_ANALYSIS_KINDS)
     assert set(_BUCKET_PLOTTERS) == set(RECORD_BUCKETS)
     for mode in PROBE_FILTER_BY_MODE:
-        preset = BUILTIN_EVAL_PRESETS[f"builtin.{mode}_detailed"]
+        preset = EVAL_PRESETS[f"builtin.{mode}_detailed"]
         assert preset["command"][-2:] == ["--mode", mode]
         assert preset["output_subpath"] == f"{mode}_detailed.json"
     # Existing preset names are unchanged.
-    assert "builtin.probe_freetext_detailed" in BUILTIN_EVAL_PRESETS
-    assert "builtin.action_metrics_detailed" in BUILTIN_EVAL_PRESETS
+    assert "builtin.probe_freetext_detailed" in EVAL_PRESETS
+    assert "builtin.action_metrics_detailed" in EVAL_PRESETS
 
 
 def test_an_unknown_kind_filter_is_rejected(tmp_path: Path) -> None:

@@ -150,7 +150,14 @@ class EventRecorder:
 
     @property
     def episode(self) -> int:
-        """The current episode (0 until the engine stamps one)."""
+        """The current episode (0 until the engine stamps one).
+
+        While replaying a logged action whose episode is known, that action's
+        original episode.
+        """
+        replay = _REPLAY_EPISODE.get()
+        if replay is not None and replay[0] is not None:
+            return int(replay[0])
         return self._episode
 
     # ---- recording -------------------------------------------------------- #
@@ -192,7 +199,9 @@ class EventRecorder:
         """Re-execute already-logged actions (checkpoint replay) without re-logging them.
 
         Inside the block, committed actions update the in-memory record, stamped
-        with their original ``episode``, but write nothing to the action log.
+        with their original ``episode`` (which :attr:`episode` also reports, so an
+        action reading the clock sees the one it first ran in), but write nothing to
+        the action log.
         """
         token = _REPLAY_EPISODE.set((episode,))
         try:

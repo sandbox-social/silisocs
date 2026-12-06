@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from silisocs.agents.base_agent import Agent
 from silisocs.environments.backends.social.app import SocialBackendApp
@@ -23,7 +23,7 @@ class SocialMediaGameMasterInitializer(GameMasterInitializer):
     here and passed to the backend's ``setup_social_state``.
     """
 
-    required_backend = SocialBackendApp
+    required_backend: ClassVar[type | None] = SocialBackendApp
 
     def __init__(self, *, graph: Mapping[str, Any] | None = None) -> None:
         self.graph = dict(graph or {})

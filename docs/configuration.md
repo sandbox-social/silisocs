@@ -296,7 +296,7 @@ live in `sim.llm`, and they have opposite rules:
 |-----------|---------|-------------|
 | `sim.max_concurrent_actions` | `1000` | Max parallel LLM calls per step |
 | `sim.engine.loop.built_in` | `fixed_steps` | Episode-loop strategy. `fixed_steps` (the only built-in) runs steps from `start_step` up to `num_steps`, firing probe anchors, interventions, and checkpoints at each boundary; `class_path` swaps in a custom `LoopStrategy` (see [Interactive Stepping](#interactive-stepping)) |
-| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot gets `generic_action`; a social backend's custom verbs resolve with `parsed_action`, set explicitly. A game master acting in text (tool calling `none`) in `custom` mode needs an action prompt (`action_prompt.params.action_prompt`, or agent/flow templates, or a `class_path` prompt component); without one it fails at build, since nothing would show agents which actions exist |
+| `sim.action_mode` | `custom` | Prompt style: `custom` (world prompt) or `generic` (backend-generated). An omitted `resolve` slot gets `generic_action`; a social backend's custom verbs resolve with `parsed_action`, set explicitly. A game master acting in text (tool calling `none`) in `custom` mode needs an action prompt (`action_prompt.params.action_prompt`, or agent/flow templates, or a `class_path` prompt component); without one it fails at build, since nothing would show agents which actions exist. The check is per agent, once agents are built, against the action-prompt component that serves the agent's flow (its per-agent and per-flow templates count); an agent that does not read the prompt (`FixedAgent`) needs none |
 | `sim.tool_calling.mode` | `single` | Tool dispatch mode: `none`, `single`, or `multi` |
 | `sim.prompt_additions.action_count_guidance` | `true` | Add `[ActNum]` marker and action count guidance to prompt |
 | `sim.checkpoint.every_n_steps` | `null` | Save checkpoints every N steps when set (a positive integer; any other value fails at startup) |
@@ -1578,8 +1578,7 @@ needed. In addition, every observe component (built-in or a custom subclass of
 receive that observation instead of the component's own. The list is empty by
 default: no flow is short-circuited by name. `episode_only` returns only that observation: to every agent routed
 to it when the list is unset, or to the listed flows only (others get an empty
-observation). The singular `episode_observation_flow: <flow>` is a deprecated
-alias (a `DeprecationWarning`), accepted by every observe component.
+observation).
 
 #### Component compatibility {#component-compatibility}
 
@@ -1592,19 +1591,21 @@ chronological timeline). The richer social built-ins — `initialize: social_med
 `update: social_recommendation` — are chosen explicitly.
 
 The game master checks every component against its backend when it builds it (and
-at a `swap_component` hot-swap), by reading the component class's code: each
-attribute it uses on its backend (`self.backend.x`, `self._backend.x`, a local
-`backend.x`, `gm_context.backend.x`) must exist there, or the build fails with a
-`TypeError` naming what is missing. A name read through
-`getattr(backend, "x", default)` or `hasattr(backend, "x")` is optional. With
+at a `swap_component` hot-swap), by reading the methods the component class runs:
+each attribute they use on the game master's backend as the framework hands it over
+(`self.backend.x`, `self._backend.x`, the constructor's `backend` / `context.backend`,
+`gm_context.backend.x`, and local aliases or helper-method params holding one of
+these; not any other object's `.backend`) must exist there, or the build fails with
+a `TypeError` naming what is missing. A name a method reads through
+`getattr(backend, "x", default)` or `hasattr(backend, "x")` is optional in that
+method; a name the backend could create at run time (its class defines
+`__getattr__` or assigns `self.x`) counts as present. With
 several backends the check also picks the backend a component runs on (see
 [Several backends](#several-backends)). A component may still declare the interface
 it needs as `required_backend = SocialBackendApp` (any class); the check then also
-requires the backend to be an instance of it. The older
-`requires_social_backend = True` flag still means `required_backend = SocialBackendApp`
-but is deprecated (a `DeprecationWarning` at class definition). What the code does
-not show — a name built at run time, a call inside a helper elsewhere — is not
-checked; with several backends, such a call on the set fails with an error naming
+requires the backend to be an instance of it. What the code does
+not show — a name built at run time, a call inside a helper outside the class — is
+not checked; with several backends, such a call on the set fails with an error naming
 the backends to choose from.
 
 ### Social Setup and Participation
@@ -2292,10 +2293,15 @@ Every run makes one fresh-start-vs-resume decision before it writes anything:
   to extend it, or use a new `output_dir`.
 - **In-place resume from checkpoint N** (auto-resume, or `source_run` pointing at the
   run itself — a deliberate rewind): once the checkpoint is restored, the abandoned
-  timeline is dropped — checkpoints later than N, and event-log rows for episodes
-  `>= N` (`action`/`exposure`/`probe`/`harness` events and
+  timeline leaves the working files — checkpoints later than N, and event-log rows
+  for episodes `>= N` (`action`/`exposure`/`probe`/`harness` events and
   `prompts_and_responses.jsonl`, plus the old `run_end` probe rows; rows with no
-  episode, such as harness-proxy prompt rows, stay). The resumed segment continues
+  episode, such as harness-proxy prompt rows, stay); on a rewind (later checkpoints
+  exist) also the live interventions applied at steps `>= N`, which therefore do
+  not fire again. **Nothing is deleted:** what is removed is moved to
+  `<output>/abandoned_timelines/step_<N>_<UTC time>/` at the same run-relative
+  paths, one folder per resume that removes something (a `timeline_archived` run
+  event names it); a resume that removes nothing writes no folder. The resumed segment continues
   `sim_metrics.json`: health counters accumulate, earlier episodes stay, and earlier
   segments' token usage is kept under `meta.llm_usage_previous_segments`.
 
@@ -2418,6 +2424,14 @@ naming the replacement.
 
 ### Restore robustness
 
+- **Replay sees the history it had**: before the built-in replay strategy
+  re-executes a game master's logged actions, that game master's committed events
+  are rewound to the rows replay does not rebuild, and `current_episode()` reports
+  each replayed action's original episode, so a backend rule that reads its own
+  history ("one vote per episode") accepts exactly what it accepted the first
+  time. The checkpointed record is put back afterwards. A logged action the
+  backend refuses during replay fails the resume (`Replaying '<label>' by
+  '<agent>' (episode N) was rejected: ...`) instead of leaving state behind.
 - **Identity reconciliation**: restoring a checkpoint object onto a runtime
   object of a different `class_path`/`compat` is rejected, and an object that
   saved non-empty state but only inherits the no-op `set_state()` raises rather

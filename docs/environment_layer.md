@@ -276,21 +276,28 @@ for component-local cursors, caches, or policy state.
 
 **The game master checks a component against its backend by reading its code.**
 At build time (and on a `swap_component` hot-swap) `components/backend_use.py`
-parses the component class's source, once per class, and collects every attribute
-it uses on its backend (`self.backend.x`, `self._backend.x`, a local `backend.x`,
-`gm_context.backend.x`; `backend.backends["feed"].x` is checked on that backend).
-Each must exist on the backend, or the build fails with a `TypeError` naming what is
-missing — instead of an `AttributeError` mid-run. A name read through
-`getattr(backend, "x", default)` or `hasattr(backend, "x")` is optional, so guard an
-optional capability that way. With several backends the same reading picks the
-backend a component runs on. Nothing to declare; a component may still name the
+parses the methods the component class runs (each from the class that defines it,
+once per class) and collects every attribute they use on the game master's backend
+as the framework hands it over: `self.backend.x` / `self._backend.x`, the
+constructor's `backend` param and `context.backend`, `gm_context.backend` (also
+`backend_for_context(gm_context)`), a param of the class's own method it passes the
+backend to (`self._helper(self.backend)`), and a local alias (`b = self.backend`).
+Anything else named `backend` (`agent.memory.backend`) is not the game master's.
+A member reached as `backend.backends["feed"]` (directly or through a local) is
+checked on that backend; one picked at run time (`.backends[name]`, `.get(...)`,
+`.items()`, `.values()`) is not checked, and reaching `.backends` is no requirement
+itself. Each used name must exist on the backend, or the build fails with a
+`TypeError` naming what is missing — instead of an `AttributeError` mid-run. A name
+a method reads through `getattr(backend, "x", default)` or `hasattr(backend, "x")`
+is optional in that method only, so guard an optional capability that way where
+you use it. A name the backend could still have at run time (its class defines
+`__getattr__`, or assigns `self.x` somewhere) counts as present. With several
+backends the same reading picks the backend a component runs on. Nothing to declare; a component may still name the
 interface it needs (`required_backend = SocialBackendApp`, or any class), which the
-check also enforces. The older `requires_social_backend = True` still means
-`required_backend = SocialBackendApp` but warns as deprecated; an explicit
-`requires_social_backend = False` on a subclass of a social component opts it out
-unless the same class also sets `required_backend`, which wins. What the code does
-not show (a name built at run time, a call inside a helper elsewhere) is not
-checked.
+check also enforces (a subclass of a social component opts out with
+`required_backend = None`). What the code does
+not show (a name built at run time, a call inside a helper outside the class) is
+not checked.
 
 Use built-ins under `src/silisocs/environments/gm/components/` as templates.
 
@@ -402,7 +409,8 @@ Probes are decoupled from step/turn policies: a `LoopStrategy` is the sole owner
 of probe *timing*. The default `FixedStepsLoopStrategy` calls the module helper
 `loops.run_probe_phase(engine, step=..., anchor=..., anchor_aware=...)` at three
 anchors — `pre_step`, `post_step`, and once `run_end` after the loop — deploying
-only the probes configured for each (via the runner's `anchors_in_use()`). A
+only the probes configured for each (via the runner's `anchors_in_use()`, which a
+custom runner must provide, with `deploy(..., anchor=...)`). A
 **custom loop strategy owns calling that helper**: reuse `run_probe_phase` (it
 brackets the probe retry-telemetry bucket for you) at whatever boundaries you want
 probes to fire, or a loop that never calls it simply runs without probes. Deciding

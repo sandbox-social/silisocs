@@ -72,7 +72,10 @@ def _isolate_panel_registry():
 
     A test that ``@register_panel``s a throwaway panel (one that raises, to test
     isolation) would otherwise leak it into later tests that open every panel.
+    The built-ins register on import, which happens once per process, so they are
+    loaded before the snapshot: restoring an earlier one would drop them for good.
     """
+    analysis_panel._load_builtins()
     snapshot = dict(analysis_panel._PANELS)
     try:
         yield

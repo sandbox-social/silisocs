@@ -8,6 +8,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from silisocs.initialization.context import InitializationContext
 from silisocs.runtime.construction.agent_builders.common import normalize_memories
+from silisocs.runtime.construction.game_masters import require_action_prompts
 from silisocs.runtime.construction.specs import RuntimeSpec
 from silisocs.runtime.types import DEFAULT_FLOW_TAG
 
@@ -126,3 +127,5 @@ def populate_agent_data(
     for game_master in configured_gms:
         game_master.params["sim_roles"] = dict(sim_roles)
         game_master.params["agent_flow_tags"] = dict(agent_flow_tags)
+    # The earliest point that knows which agents reach which game master.
+    require_action_prompts(configured_gms, agent_configs, agent_flow_tags)

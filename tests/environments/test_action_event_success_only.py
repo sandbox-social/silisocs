@@ -256,7 +256,7 @@ def test_reddit_noop_family_logs_no_event(reddit: Any) -> None:
             {"post_id": "3", "status": "take"},
         ),
         ("update_profile", {"new_bio": "bio text"}, "update_profile", {"bio": "bio text"}),
-        ("unlike_post", {"post_id": "3"}, "unlike_post", {"post_id": "3"}),
+        ("unlike_post", {"post_id": "3"}, "unlike_tweet", {"post_id": "3"}),
         ("dislike_post", {"post_id": "3"}, "dislike_post", {"post_id": "3"}),
         ("undo_dislike_post", {"post_id": "3"}, "undo_dislike_post", {"post_id": "3"}),
         ("mute_user", {"target_user": "Bob"}, "mute_user", {"target_user": "Bob"}),
@@ -286,6 +286,19 @@ def test_every_replayed_action_is_a_twitter_like_action(twitter: Any) -> None:
     app, _logger = twitter
     catalog = {entry["name"] for entry in app.action_catalog()}
     assert {action for action, _args in _REPLAY.values()} <= catalog
+
+
+def test_twitter_offers_one_unlike_action_logged_as_unlike(twitter: Any) -> None:
+    """``unlike_tweet`` is the one unlike (``unlike_post`` was a same-effect duplicate)."""
+    app, logger = twitter
+    catalog = {entry["name"] for entry in app.action_catalog()}
+    assert "unlike_tweet" in catalog
+    assert "unlike_post" not in catalog
+    app.create_tweet("Bob", "hello")
+    app.like_tweet("Alice", 1)
+    logger.rows.clear()
+    app.unlike_tweet("Alice", 1)
+    assert logger.labels() == ["unlike"]
 
 
 # --------------------------------------------------------------------------- #

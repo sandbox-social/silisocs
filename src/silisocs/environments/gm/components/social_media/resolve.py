@@ -88,7 +88,7 @@ def find_and_parse_action_data(
 class ParsedActionResolveComponent(_BaseResolveComponent):
     """Resolve ACTION TYPE/TARGET ID/CONTENT output through the backend's custom verbs."""
 
-    required_backend = SocialBackendApp
+    required_backend: ClassVar[type | None] = SocialBackendApp
     # Filters may name a verb literally (matched with a warning when the backend
     # declares no such verb or action).
     literal_filter_tokens: ClassVar[bool] = True

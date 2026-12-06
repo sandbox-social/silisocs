@@ -10,9 +10,6 @@ from silisocs.initialization.game_masters.runtime import (
     SocialMediaGameMasterInitializer,
     build_game_master_initializer_strategy,
 )
-from silisocs.initialization.game_masters.runtime import (
-    __getattr__ as __getattr__,  # the removed builder's migration error
-)
 
 __all__ = [
     "AppInitializeGameMasterInitializer",

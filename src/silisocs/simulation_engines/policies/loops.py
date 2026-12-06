@@ -37,9 +37,8 @@ def _collect_models(game_masters: list[Any], agents: list[Any]) -> list[Any]:
 
 
 def _probe_anchors_in_use(runner: Any) -> set[str]:
-    """Return the loop anchors a probe runner uses (legacy runners: pre_step only)."""
-    getter = getattr(runner, "anchors_in_use", None)
-    return set(getter()) if callable(getter) else {"pre_step"}
+    """Return the loop anchors a probe runner uses (none without a runner)."""
+    return set(runner.anchors_in_use()) if runner is not None else set()
 
 
 def await_step_permission(engine: Any, step: int) -> bool:
@@ -131,30 +130,19 @@ def run_probe_phase(
     boundaries it wants probes to fire (the default strategy uses
     pre_step/post_step/run_end); nothing else is required. Brackets the deploy so
     probe tokens/retries land in the "probe" telemetry bucket, and returns a
-    probe_phase dict (empty if no runner is configured). A legacy runner without
-    ``anchors_in_use`` is driven only at ``pre_step`` with the pre-anchor signature.
+    probe_phase dict (empty if no runner is configured).
     """
     probe_phase = probe_empty(len(agents))
     runner = getattr(engine, "probe_runner", None)
     if runner is None:
         return probe_phase
-    anchor_aware = callable(getattr(runner, "anchors_in_use", None))
     probe_start = time.time()
     before = capture_retry_counters(models)
     set_model_retry_phase(models, "probe")
     try:
-        if anchor_aware:
-            deployed, selected = runner.maybe_run(
-                step=step,
-                agents=agents,
-                worker_limit=None,
-                agent_flows=agent_flows,
-                anchor=anchor,
-            )
-        else:
-            deployed, selected = runner.maybe_run(
-                step=step, agents=agents, worker_limit=None, agent_flows=agent_flows
-            )
+        deployed, selected = runner.maybe_run(
+            step=step, agents=agents, worker_limit=None, agent_flows=agent_flows, anchor=anchor
+        )
     finally:
         set_model_retry_phase(models, "other")
     probe_phase["deployed"] = deployed

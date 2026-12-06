@@ -105,28 +105,11 @@ def _installed_visualizer(
     return spec if isinstance(spec, VisualizerSpec) else None
 
 
-def _legacy_database(root: Path, gm_name: str, backend_type: str) -> Path | None:
-    """``<backend_type>.db`` of a run whose manifest predates recorded databases.
-
-    Manifests written before game masters recorded ``database`` (mid-2026) name no
-    file; the SQLite backends wrote ``<backend_type>.db`` in the game master's
-    directory (multi-GM layouts) or the run directory. Only that one conventional
-    name is tried — never a glob.
-    """
-    for folder in (root / gm_name, root) if gm_name else (root,):
-        candidate = folder / f"{backend_type}.db"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) -> list[RunViewer]:
     """Viewable game masters of a run, as its manifest declares them.
 
     A recorded database must exist inside the run directory; a game master
-    without one is viewable only when its visualizer does not require one. A
-    manifest predating recorded databases (no ``database`` key at all) falls back
-    to the conventional ``<backend_type>.db`` (:func:`_legacy_database`).
+    without one is viewable only when its visualizer does not require one.
     """
     root = Path(run_dir).resolve()
     if not is_run_dir(root):
@@ -135,10 +118,7 @@ def run_viewers(run_dir: str | Path, installed_classes: Collection[str] = ()) ->
     for gm in load_run(root).game_masters:
         if not gm.backend_type:
             continue
-        database = gm.database
-        if database is None and not gm.database_recorded:
-            database = _legacy_database(root, gm.name, gm.backend_type)
-        database = database.resolve() if database is not None else None
+        database = gm.database.resolve() if gm.database is not None else None
         if database is not None and not (database.is_relative_to(root) and database.is_file()):
             continue
         spec = _installed_visualizer(gm.backend_type, gm.backend_class_path, installed_classes)

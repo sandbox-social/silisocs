@@ -9,8 +9,12 @@ run makes, before it writes anything into its output directory:
 - an auto-resume refuses a config that drifted from the run it would continue, and
   a run whose checkpoint already covers ``num_steps``;
 - once an in-place resume from checkpoint ``N`` has restored, the abandoned
-  timeline is discarded (:func:`discard_abandoned_timeline`): event-log rows for
-  episodes ``>= N`` and checkpoints later than ``N``.
+  timeline leaves the working files (:func:`discard_abandoned_timeline`): event-log
+  rows for episodes ``>= N`` and, on a rewind, the live interventions applied at
+  ``>= N`` and the checkpoints later than ``N``. Nothing is deleted: what leaves is
+  moved to ``abandoned_timelines/step_<N>_<UTC time>/``;
+- a resume into another directory (a branch, or a plain ``source_run``) copies the
+  source run's live interventions before ``N`` (:func:`inherit_live_interventions`).
 
 The resulting :class:`ResumePlan` names the checkpoint (if any) to restore from, the
 start step, the restore strategy and its action-event logs, and which game masters
@@ -19,10 +23,13 @@ carry an authoritative snapshot.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
-from collections.abc import Collection, Mapping
+import os
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +37,7 @@ import yaml
 
 from silisocs.evaluations.action_events import (
     EVENT_STREAMS,
+    RUN_ARTIFACT_FILES,
     resolve_action_event_files,
     resolve_stream_files,
 )
@@ -44,12 +52,18 @@ from silisocs.runtime.checkpointing import (
     checkpoint_schedule,
     discard_checkpoints_after,
     has_checkpoints,
+    list_checkpoint_steps,
     load_checkpoint_file,
     resolve_checkpoint_source,
     select_resume_source,
 )
 from silisocs.runtime.execution.config_drift import config_drift
-from silisocs.runtime.io import close_jsonl_writers, rewrite_jsonl
+from silisocs.runtime.io import close_jsonl_writers, iter_jsonl, rewrite_jsonl
+from silisocs.simulation_engines.control import (
+    LIVE_INTERVENTIONS_FILE,
+    append_live_intervention,
+    read_live_interventions,
+)
 
 EFFECTIVE_CONFIG_FILENAME = "effective_config.yaml"
 PROMPTS_FILENAME = "prompts_and_responses.jsonl"
@@ -184,37 +198,109 @@ def plan_checkpoint_resume(
     )
 
 
-def discard_abandoned_timeline(run_dir: str | Path, *, step: int) -> None:
-    """After an in-place restore to ``step``, drop what came after it.
+def inherit_live_interventions(source_run: str | Path, output_dir: str | Path, step: int) -> None:
+    """Give a resume from ``step`` into ``output_dir`` the live interventions applied before it.
 
-    Called only once the checkpoint has been applied, so a failed restore leaves
-    the previous timeline intact.
+    They already happened in ``source_run`` (left untouched), so they are the new
+    directory's history too (its resumes replay them); the source's later ones are
+    its own future. A directory that already has a record (a re-launch) must agree.
     """
-    truncate_event_logs(run_dir, before_episode=step)
-    discard_checkpoints_after(run_dir, step)
+    inherited = [row for row in read_live_interventions(source_run) if int(row["at_step"]) < step]
+    present = [row for row in read_live_interventions(output_dir) if int(row["at_step"]) < step]
+    if present:
+        if present != inherited:
+            raise ValueError(
+                f"The live interventions before checkpoint step {step} in {output_dir} differ "
+                f"from those of {source_run}: they already happened there and cannot change."
+            )
+        return
+    for row in inherited:
+        append_live_intervention(output_dir, row)
 
 
-def truncate_event_logs(run_dir: str | Path, *, before_episode: int) -> None:
-    """Drop event-log rows for episodes ``>= before_episode``.
+def discard_abandoned_timeline(run_dir: str | Path, *, step: int) -> Path | None:
+    """After an in-place restore to ``step``, move what came after it out of the working files.
+
+    Event-log rows for episodes ``>= step`` always leave (the resumed run re-executes
+    those episodes). On a rewind — checkpoints later than ``step`` exist — the live
+    interventions applied at ``>= step`` and those checkpoints leave too; a resume
+    from the latest checkpoint keeps its live record, whose rows for the re-run
+    steps fire again. Nothing is deleted: what leaves goes, at its run-relative
+    path, to one new ``abandoned_timelines/step_<step>_<UTC time>/`` folder, which
+    is returned (None when nothing left). Logs and record go before checkpoints, so
+    a crash midway still reads as a rewind when relaunched. Called only once the
+    checkpoint has been applied, so a failed restore leaves the timeline intact.
+    """
+    run = Path(run_dir)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = run / RUN_ARTIFACT_FILES["abandoned_timelines"] / f"step_{step}_{stamp}"
+    moved = truncate_event_logs(run, before_episode=step, archive=archive)
+    if any(saved > step for saved in list_checkpoint_steps(run)):
+        record = run / LIVE_INTERVENTIONS_FILE
+        moved |= _move_rows(record, lambda row: int(row["at_step"]) < step, run, archive)
+        moved |= bool(discard_checkpoints_after(run, step, move_to=archive / "checkpoints"))
+    return archive if moved else None
+
+
+def truncate_event_logs(run_dir: str | Path, *, before_episode: int, archive: Path) -> bool:
+    """Move event-log rows for episodes ``>= before_episode`` to ``archive``.
 
     A resumed run re-executes those episodes; the rows an earlier attempt logged for
     them would otherwise duplicate the re-run's. Rows without an episode (setup rows,
     and harness-proxy prompt rows, which sit outside the engine's per-turn context)
     stay. ``run_end`` probe rows go: the resumed run takes its own terminal measurement.
+    Returns whether any row moved.
     """
-    close_jsonl_writers(run_dir)
+    run = Path(run_dir)
+    close_jsonl_writers(run)
     # Every registered event stream (a new stream is truncated with no edit here).
-    event_files = [path for key in EVENT_STREAMS for path in resolve_stream_files(run_dir, key)]
-    for path in event_files:
-        rewrite_jsonl(
-            path,
-            lambda row: (
-                _before(row.get("episode"), before_episode) and row.get("anchor") != "run_end"
-            ),
-        )
-    prompts = Path(run_dir) / PROMPTS_FILENAME
-    if prompts.is_file():
-        rewrite_jsonl(prompts, lambda row: _before(row.get("episode_idx"), before_episode))
+    event_files = [path for key in EVENT_STREAMS for path in resolve_stream_files(run, key)]
+
+    def keep_event(row: dict[str, Any]) -> bool:
+        return _before(row.get("episode"), before_episode) and row.get("anchor") != "run_end"
+
+    def keep_prompt(row: dict[str, Any]) -> bool:
+        return _before(row.get("episode_idx"), before_episode)
+
+    moved = [_move_rows(path, keep_event, run, archive) for path in event_files]
+    return _move_rows(run / PROMPTS_FILENAME, keep_prompt, run, archive) or any(moved)
+
+
+def _move_rows(
+    path: Path, keep: Callable[[dict[str, Any]], bool], run: Path, archive: Path
+) -> bool:
+    """Move the rows of ``path`` that ``keep`` refuses to its run-relative path in ``archive``.
+
+    The copy is on disk (fsync) before ``path`` is rewritten, so a crash between the
+    two loses nothing. A file that loses no rows is not copied, and is rewritten only
+    to cut a torn last line (a killed writer's), which the run's appends would follow.
+    """
+    if not path.is_file():
+        return False
+    leaving = (row for row in iter_jsonl(path, tolerate_torn_tail=True) if not keep(row))
+    first = next(leaving, None)
+    if first is None:
+        if _torn(path):
+            rewrite_jsonl(path, keep)
+        return False
+    target = archive / path.relative_to(run)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("x", encoding="utf-8") as handle:
+        for row in itertools.chain([first], leaving):
+            handle.write(json.dumps(row, ensure_ascii=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    rewrite_jsonl(path, keep)
+    return True
+
+
+def _torn(path: Path) -> bool:
+    """Whether ``path`` ends mid-line (its writer was killed mid-append)."""
+    with path.open("rb") as handle:
+        if handle.seek(0, os.SEEK_END) == 0:
+            return False
+        handle.seek(-1, os.SEEK_END)
+        return handle.read(1) != b"\n"
 
 
 def _before(episode: Any, limit: int) -> bool:
